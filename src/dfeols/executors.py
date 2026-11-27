@@ -25,6 +25,7 @@ import contextlib
 import functools
 import logging
 import os
+import threading
 import time
 import uuid
 from collections import deque
@@ -90,6 +91,17 @@ class Reduce:
     # one task per worker (36011018: ~970 combines a pass, 4-thread workers)
     combine_gb: float | None = None
     trees: int = 1
+    # Durable sums (docs/idea_execution_layer.md, on DaskExecutor): with `store` (a directory
+    # every worker and the coordinator see), each worker adds its tasks' parts into one running
+    # sum per tree in its own memory, `fold(acc, part, j)` (None: combine(acc, part)), and
+    # writes it to the store, `seal(acc)` (None: as it is), at least every `flush_s` seconds
+    # (0: only at the end of the pass) and at the end of the pass. The coordinator sums the
+    # files. A lost worker then costs only the shards it ran since its last write, which run
+    # again; nothing waits in a worker's memory for the coordinator.
+    store: str | None = None
+    fold: Callable | None = None
+    seal: Callable | None = None
+    flush_s: float = 0.0
 
     def part(self, res, j: int = 0):
         return _take_part(self.get, self.trees, res, j)
@@ -283,6 +295,99 @@ def _same(x):
     """A copy of a shared argument on one worker (DaskExecutor._spread): the object itself,
     which the worker fetched from the copy above it in the tree."""
     return x
+
+
+# Durable sums (Reduce.store), on each worker: (store dir, tree) -> [running sum, task ids in
+# it], the store dir's last write, and a sequence number so a worker's files never collide
+_ACC: dict = {}
+_ACC_T: dict = {}
+_ACC_SEQ = [0]
+_ACC_LOCK = threading.Lock()
+
+
+def _fold_combine(combine, acc, part, j):
+    """Reduce.fold's default: the running sum by the Reduce's own combine."""
+    return part if acc is None else combine(acc, part)
+
+
+def _acc_write(store: str, seal, trees: int) -> str | None:
+    """Write this worker's running sums for `store` (all trees) to one file and start them
+    again (under _ACC_LOCK). The file holds the task ids first, then the sums, so the
+    coordinator can choose files by their ids before loading any sums."""
+    import pickle
+    from pathlib import Path
+
+    slots = [_ACC.get((store, j)) for j in range(trees)]
+    tids = slots[0][1] if slots[0] else []
+    if not tids:
+        return None
+    try:
+        from distributed import get_worker
+
+        tag = get_worker().name
+    except Exception:  # noqa: BLE001
+        tag = "local"
+    _ACC_SEQ[0] += 1
+    d = Path(store)
+    d.mkdir(parents=True, exist_ok=True)
+    name = f"{str(tag).replace('/', '_')}-{os.getpid()}-{_ACC_SEQ[0]:06d}.pkl"
+    tmp = d / (name + ".tmp")
+    with open(tmp, "wb") as fh:
+        pickle.dump(sorted(tids), fh, protocol=pickle.HIGHEST_PROTOCOL)
+        pickle.dump([s[0] if seal is None else seal(s[0]) for s in slots], fh,
+                    protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp, d / name)
+    for j in range(trees):
+        _ACC.pop((store, j), None)
+    _ACC_T[store] = time.monotonic()
+    return str(d / name)
+
+
+def _run_fold(fn, get, strip, trees, fold, seal, store, flush_s, tid, *args):
+    """On a worker: run a task, add its part(s) to this worker's running sums for `store`, and
+    return the rest (Reduce.strip). The sums are written when the last write is flush_s old."""
+    res = fn(*args)
+    with _ACC_LOCK:
+        _ACC_T.setdefault(store, time.monotonic())
+        for j in range(trees):
+            slot = _ACC.setdefault((store, j), [None, []])
+            slot[0] = fold(slot[0], _take_part(get, trees, res, j), j)
+            if j == 0:
+                slot[1].append(tid)
+        if flush_s and time.monotonic() - _ACC_T[store] >= flush_s:
+            _acc_write(store, seal, trees)
+    return strip(res)
+
+
+def _acc_flush(store: str, seal, trees: int):
+    """On every worker at the end of a pass: write what is left of the running sums."""
+    with _ACC_LOCK:
+        out = _acc_write(store, seal, trees)
+        _ACC_T.pop(store, None)
+    return out
+
+
+def _acc_drop(store: str, trees: int):
+    """On every worker: forget a store's running sums (a pass that failed)."""
+    with _ACC_LOCK:
+        for j in range(trees):
+            _ACC.pop((store, j), None)
+        _ACC_T.pop(store, None)
+
+
+def select_sum_files(headers: list) -> tuple[list, set]:
+    """Files whose task ids don't overlap, in order, and the ids they cover. headers: [(file,
+    ids)]. A task's part counted in two files (Dask ran it again after its worker had already
+    written it, or a copy) keeps the first; the later file is left out and its other tasks are
+    run again, so every part is summed exactly once."""
+    keep, covered = [], set()
+    for f, ids in headers:
+        s = set(ids)
+        if s & covered:
+            continue
+        keep.append(f)
+        covered |= s
+    return keep, covered
 
 
 def _on_worker(fn, *args):
@@ -795,6 +900,8 @@ class DaskExecutor:
 
         if reduce and local_help:
             raise ValueError("reduce and local_help together are not supported")
+        if reduce is not None and reduce.store:  # its passes come back through here
+            return self._run_durable(fn, tasks, on_result, progress, stage, reduce, affinity, affinity_prune)
         self._retire_due(stage)
         t_pass = time.monotonic()
         ordered = _order(tasks)
@@ -1135,6 +1242,74 @@ class DaskExecutor:
                 time.perf_counter() - (last_task or time.perf_counter()),
             )
         self._pass_done(stage, time.monotonic() - t_pass)
+
+    MAX_DURABLE_ROUNDS = 4  # a pass plus reruns of shards whose sums were lost
+
+    def _run_durable(self, fn, tasks, on_result, progress, stage, reduce: Reduce, affinity, affinity_prune):
+        """A pass with durable sums (Reduce.store): each worker folds its tasks' parts into its
+        own running sums and writes them to the store (_run_fold, _acc_flush); the coordinator
+        then sums the files that cover every task once (select_sum_files) and runs again the
+        tasks no file covers (their worker was lost before writing them). Copies of late tasks
+        are off: a copy's part would be counted twice and cost a whole file."""
+        import functools
+        import pickle
+        import shutil
+        from pathlib import Path
+
+        run_dir = str(Path(reduce.store) / f"{stage}-{uuid.uuid4().hex[:8]}")
+        fold = reduce.fold or functools.partial(_fold_combine, reduce.combine)
+        wrapped = functools.partial(_run_fold, fn, reduce.get, reduce.strip, reduce.trees, fold, reduce.seal,
+                                    run_dir, float(reduce.flush_s))
+        all_tasks = [(tid, rows, (tid, *args)) for tid, rows, args in tasks]
+        want = {tid for tid, _r, _a in tasks}
+        todo, cb, copy_s = all_tasks, on_result, self.copy_after_s
+        keep: list = []
+        self.copy_after_s = 0.0
+        try:
+            for rnd in range(self.MAX_DURABLE_ROUNDS):
+                self.run(wrapped, todo, cb, progress, stage, affinity=affinity, affinity_prune=affinity_prune)
+                try:
+                    self.client.run(_acc_flush, run_dir, reduce.seal, reduce.trees)
+                except Exception as e:  # noqa: BLE001 (a worker leaving now: its tasks run again)
+                    log.warning("%s: writing the workers' sums: %r", stage, e)
+                headers = []
+                for f in sorted(Path(run_dir).glob("*.pkl")) if Path(run_dir).exists() else []:
+                    with open(f, "rb") as fh:
+                        headers.append((f, pickle.load(fh)))
+                keep, covered = select_sum_files(headers)
+                missing = want - covered
+                if not missing:
+                    break
+                log.warning("%s: the sums of %d shard(s) were lost with their worker before it wrote "
+                            "them; running them again (round %d)", stage, len(missing), rnd + 2)
+                todo = [t for t in all_tasks if t[0] in missing]
+                cb = lambda tid, res: None  # noqa: E731 (their rest was seen already)
+                for f, _ids in headers:  # files left out (overlaps) would be chosen again: drop them
+                    if f not in keep:
+                        f.unlink(missing_ok=True)
+            else:
+                raise RuntimeError(f"{stage}: sums still missing for {len(missing)} shard(s) after "
+                                   f"{self.MAX_DURABLE_ROUNDS} rounds")
+            t0 = time.perf_counter()
+            sums = [None] * reduce.trees
+            for f in keep:
+                with open(f, "rb") as fh:
+                    pickle.load(fh)
+                    parts = pickle.load(fh)
+                for j, p in enumerate(parts):
+                    sums[j] = p if sums[j] is None else reduce.combine(sums[j], p)
+            reduce.done(sums[0] if reduce.trees == 1 else sums)
+            log.info("%s %s: sums of %d shards from %d files written by the workers, summed in %.0f s",
+                     stage, progress.label, len(want), len(keep), time.perf_counter() - t0)
+        except BaseException:
+            try:
+                self.client.run(_acc_drop, run_dir, reduce.trees)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        finally:
+            self.copy_after_s = copy_s
+            shutil.rmtree(run_dir, ignore_errors=True)
 
     def _pool(self, reduce: Reduce, stage: str, run_id: str, priority: int, on_done=None) -> _Pools:
         """Combine tasks, each summing fan_in parts as soon as they exist, ahead of the shards

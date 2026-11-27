@@ -864,6 +864,26 @@ def _tss(plan: Plan, acc: dict, m: int, collin_tol: float, cols=None) -> np.ndar
 CG_CHECKPOINT_EVERY_S = 300.0
 
 
+def _durable_cg_sums(plan, P: int, n_trees: int) -> dict:
+    """Reduce fields for durable CG step sums (executors.Reduce.store), when DFEOLS_DURABLE_CG
+    is set and the fit has a work directory (its CG checkpoint's): each worker writes its sum
+    to `<work dir>/cg_sums/` at least every DFEOLS_DURABLE_FLUSH_S (default 1800) seconds and
+    at the end of the step. Off by default: the extra /scratch writes are being measured
+    (docs/idea_execution_layer.md, IO budget)."""
+    from . import crossing as cx
+
+    ck = getattr(plan, "cg_checkpoint", None)
+    if not os.environ.get("DFEOLS_DURABLE_CG") or not ck:
+        return {}
+    bounds = None if n_trees == 1 else cx.tree_bounds(P, n_trees)
+    return {
+        "store": str(Path(ck).parent / "cg_sums"),
+        "fold": functools.partial(cx.step_fold, P=P, bounds=bounds),
+        "seal": cx.step_seal,
+        "flush_s": float(os.environ.get("DFEOLS_DURABLE_FLUSH_S", "1800")),
+    }
+
+
 def _cg_scale(acc: dict, diag: np.ndarray, act: np.ndarray, c: int) -> np.ndarray | None:
     """Per column of the CG right-hand side R = D~'W [Z~ Y~]: the size it would have without
     cancellation, sqrt(max diag A) x sqrt(the column's Z~'W Z~ or Y~'W Y~), an upper bound on
@@ -1048,6 +1068,7 @@ def _crossing_cg(
                 done=done,
                 combine_gb=cx.step_combine_gb(P, c) / n_trees,
                 trees=n_trees,
+                **_durable_cg_sums(plan, P, n_trees),
             )
             executor.run(shard_matvec, tasks, lambda tid, res: None, prog, name, reduce=red, **affinity)
         else:

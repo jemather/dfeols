@@ -1230,6 +1230,32 @@ def step_combine(*parts, P: int | None = None):
     return uniq, out
 
 
+def step_fold(acc, part, j: int, P: int, bounds=None):
+    """Durable sums (executors.Reduce.fold): add a CG step's part into a worker's running sum,
+    a dense block over its tree's level range (all P levels with one tree) and the levels seen,
+    so each shard costs its own levels, not a pass over the union. The block is (P / trees) x c
+    doubles a worker holds for the whole step (D11 H L3: 36.5M x c)."""
+    if part is None:
+        return acc
+    idx, S = part
+    if acc is None:
+        lo, hi = (0, int(P)) if bounds is None else (int(bounds[j]), int(bounds[j + 1]))
+        acc = (lo, np.zeros((hi - lo, S.shape[1])), np.zeros(hi - lo, bool))
+    lo, out, seen = acc
+    out[idx - lo] += S  # idx sorted and distinct (step_combine), so no np.add.at
+    seen[idx - lo] = True
+    return acc
+
+
+def step_seal(acc):
+    """A worker's running sum (step_fold) as a part, (levels, sums), for its file."""
+    if acc is None:
+        return None
+    lo, out, seen = acc
+    u = np.flatnonzero(seen)
+    return u + lo, out[u]
+
+
 def step_combine_gb(P: int, c: int, fan_in: int = FAN_IN) -> float:
     """Most memory a step_combine needs: fan_in parts and the sum over at most P levels, the
     dense block and its gathered copy (8 bytes a value, 8 an index)."""
