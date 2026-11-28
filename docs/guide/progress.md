@@ -1,16 +1,24 @@
 # Progress and ETA
 
 Each fit writes `status.json` and `history.jsonl` to its run directory. Before the first
-stage starts, the log lists the stages:
+stage starts, every model fit (`fit`, `fit_glm`, `lpm_dthazard`, a session's build, created
+variables and models) lists its steps:
 
 ```
 09:00:02 fit H:L3: plan
+  - data: 787,451,027 rows in 27,011 shards, up to 40 workers; FEs: 1 nested in the shards (cell), 2 crossing them (donor 1,234,000 levels, dataset 567 levels)
   - drop singletons: passes over the shards until one drops nothing (the last fit of these FEs took 7 passes)
   - demean + X'X: one pass over the 27,011 shards, demeaning within the local FEs and summing the cross-products
-  - FE solve: conjugate gradient for the crossing FEs (cell, donor; 1,234,567 levels) to a residual of 1e-08; on the coordinator if their matrix fits, else a pass over the shards per step (the last fit of these FEs took 14 steps)
+  - FE solve: conjugate gradient for the crossing FEs (donor, dataset; 1,234,567 levels) to a residual of 1e-08; on the coordinator if their matrix fits, else a pass over the shards per step (the last fit of these FEs took 14 steps)
   - residuals + SEs: one pass, each shard's residuals and its share of the standard errors
   - the last fit of these FEs (2026-11-20T04:12:00Z) took 9:12:40 at 40 workers
+  - estimate: 4:10:00 to 31:00:00 (fit to 122 earlier runs (9 on this path, iterate fallback), 40 workers; their 5-95% misses)
 ```
+
+`fit_glm` lists the separation passes, the working columns, the IRLS iterations and step
+halving, and quotes the last run of the same model (separation passes, rows dropped,
+iterations, time). Each iteration is a weighted `fit` labelled `<label>:itN`; iteration 1
+lists its stages, and its `all left` covers that iteration only.
 
 The "last fit" notes come from the timings record (`timings.py`), when an earlier fit
 absorbed the same FEs on the same data. Then a row per milestone:
@@ -26,6 +34,13 @@ cellxgene:H:L3  14/15 FE solve step 4  8911/27011  33.0%    23/40    29.33M     
 | `demean + X'X` | each shard demeans within its local FEs and sums the cross-products |
 | `FE solve step N` | a conjugate-gradient step for the crossing FEs, when each step is a pass over the shards |
 | `residuals + SEs` | each shard's residuals and its share of the standard errors |
+| `cell sums` | the cells path's one pass: each cell's moments |
+| `separation pass N` | `fit_glm`: drops FE groups whose outcome never varies (and singletons) |
+| `working columns` | `fit_glm`: each shard's starting working response and weights |
+| `step halving N (iteration K)` | `fit_glm`: an iteration raised the deviance; its step is halved |
+| `hazard sample` | `lpm_dthazard`: the rows at risk and their differences |
+| `demean`, `partial out <column>` | a session's build or created variables |
+| `SEs (cluster sums)` | a session model's pass for robust or clustered SEs |
 
 While stages are still to come whose count is unknown (the singleton passes, and the CG
 steps until three steps give an estimate of the steps left), the row shows no stage count,

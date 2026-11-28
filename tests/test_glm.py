@@ -185,3 +185,30 @@ def test_warm_start_and_step_halving(data, tmp_path, monkeypatch):
     h = bad.options["glm"]["step_halvings"]
     assert h[1] > 0 and bad.options["glm"]["converged"], h
     np.testing.assert_allclose(bad.coef(), cold.coef(), rtol=1e-8)
+
+
+def test_plan_and_one_progress_for_the_glm_passes(ds, tmp_path, caplog):
+    """fit_glm lists its steps first; the separation passes are one Progress with a row per
+    pass (OSCER 36487273: each pass printed only '0/158 0.0% calibrating' and a header), the
+    iterations' fits are labelled <label>:itN and only iteration 1 lists its stages, and the
+    next run's plan quotes the last one's passes and iterations (Ted 2026-11-28)."""
+    import logging
+
+    kw = dict(cluster="id_a", workdir=tmp_path / "g", label="pois", log_every=1e9)
+    with caplog.at_level(logging.INFO, logger="dfeols"):
+        dfeols.fit_glm(ds, "cnt ~ feat + posts | spell + week", **kw)
+    msgs = [r.getMessage() for r in caplog.records]
+    plan = next(m for m in msgs if m.startswith("fit_glm pois: plan"))
+    heads = [i.split(":")[0].split(" until")[0].split(",")[0] for i in plan.split("\n")[1:]]
+    want = ["  - data", "  - separation", "  - working columns", "  - IRLS iterations", "  - step halving"]
+    assert heads == want, plan
+    rows = [m for m in msgs if m.startswith("pois  ")]
+    assert rows and all(" 0.0%" not in m for m in rows if "separation pass" in m), rows
+    assert any("separation pass 1" in m and "rows left" in m for m in rows), rows
+    fits = [m for m in msgs if m.startswith("fit pois:it") and ": plan" in m]
+    assert len(fits) == 1 and fits[0].startswith("fit pois:it1: plan"), fits
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="dfeols"):
+        dfeols.fit_glm(ds, "cnt ~ feat + posts | spell + week", **kw)
+    plan = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("fit_glm pois: plan"))
+    assert "the last run took" in plan and "iterations" in plan and "the last run of this model" in plan, plan

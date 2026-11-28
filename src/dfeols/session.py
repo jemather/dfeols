@@ -774,6 +774,58 @@ class Demeaned:
         return sum(p.stat().st_size for p in self.root.rglob("part-*.parquet"))
 
 
+def _demean_plan(plan, ds, label, names, create, base, executor, tol, estimate, basis) -> str:
+    """A session build's steps (demeaning the declared variables, or creating variables),
+    before the first (Ted 2026-11-28: a plan for every model fit)."""
+    from .progress import plan_text, plural
+
+    try:
+        running, most = executor.slots()
+        workers = int(most or running or 0) or None
+    except Exception:
+        workers = None
+    data = f"data: {ds.n_rows:,} rows in {plural(len(ds.shards), 'shard')}"
+    if workers:
+        data += f", up to {plural(workers, 'worker')}"
+    fe_bits = []
+    if plan.local_fes:
+        fe_bits.append(f"{', '.join(str(n) for n, *_ in plan.local_fes)} nested in the shards")
+    if plan.global_fes:
+        fe_bits.append(", ".join(f"{n} ({L:,} levels)" for n, *_, L in plan.global_fes) + " crossing them")
+    data += "; FEs " + "; ".join(fe_bits)
+    cols, n_show, word = (names, 6, "variable") if create is None else (create, 3, "new column")
+    what = f"{plural(len(cols), word)}: {', '.join(cols[:n_show])}" + (
+        f" and {len(cols) - n_show} more" if len(cols) > n_show else ""
+    )
+    items: list = [data + "; " + what]
+    if plan.keep_dir and create is None:
+        items.append("drop singletons: passes over the shards until one drops nothing")
+    t = "demean: one pass over the shards, demeaning within the local FEs"
+    if create is not None:
+        t += (
+            " on the session's rows, and summing the cross-products with its "
+            + plural(len(base.names), "column")
+        )
+    items.append(t)
+    if plan.crossing_iterate:
+        levels = sum(L for *_, L in plan.global_fes)
+        items.append(
+            f"FE solve: conjugate gradient for the crossing FEs ({levels:,} levels) to a residual of "
+            f"{tol:g}; on the coordinator if their matrix fits, else a pass over the shards per step; "
+            "steps left are estimated from step 3"
+        )
+    elif plan.global_fes:
+        items.append(f"FE solve: the crossing FEs' {plan.n_dummy:,} dummy columns, solved on the coordinator")
+    if plan.global_fes:
+        items.append("partial out: one pass, subtracting the crossing FEs' part from each column")
+    if estimate:
+        from .progress import fmt_td
+
+        t = f"estimate: {fmt_td(estimate[0])} to {fmt_td(estimate[1])}"
+        items.append(t + (f" ({basis})" if basis else ""))
+    return plan_text(label, items)
+
+
 def demean_once(
     spec: Spec,
     ds: Dataset,
@@ -784,6 +836,8 @@ def demean_once(
     progress_dir: Path | None = None,
     create: str | None = None,
     base: Demeaned | None = None,
+    estimate: tuple[float, float] | None = None,
+    estimate_basis: str | None = None,
 ):
     """Demean every declared variable on all the session's FEs; write out/shards and
     out/manifest.json (last, so a manifest means the data are complete).
@@ -830,6 +884,10 @@ def demean_once(
     prog = Progress(progress_dir or out, label=label, every=log_every)
     prog.settle_frac = 0.10  # one pass a stage: its first rows/s are the quick shards'
     rows = {s["id"]: max(s["rows"], 1) for s in ds.shards}
+    steps = _demean_plan(
+        plan, ds, label, names, create, base, executor, spec.iter_tol, estimate, estimate_basis
+    )
+    log.info("%s", steps)
     sing = {"passes": 0, "seconds": 0.0}
     if plan.keep_dir and create is None:
         sing = _drop_singletons(plan, ds, executor, prog, rows, label)
@@ -938,7 +996,7 @@ def demean_once(
         (s["id"], rows[s["id"]], (plan, clusters, s["id"], ds.shard_paths(s), str(out), others))
         for s in ds.shards
     ]
-    prog.add_stage("demean", rows)
+    prog.add_stage("demean", rows, title="demean")
     prog.more = bool(plan.global_fes)  # partial_out follows (and plan C's CG steps): no total yet
     prog.start("demean")
     if reduce is not None and "reduce" in inspect.signature(executor.run).parameters:
@@ -1214,6 +1272,44 @@ def _cluster_names(cluster) -> list[str]:
     return out
 
 
+def _model_plan(label, formula, m, vcov, cls, executor, est, has_x) -> str:
+    """A session model's steps before the first (Ted 2026-11-28: a plan for every model fit)."""
+    from .progress import fmt_td, plan_text, plural
+
+    shards = len(m.get("shards") or []) or None
+    rows = int(m.get("rows") or 0)
+    data = f"data: {rows:,} rows of the session's demeaned data (every FE already absorbed)"
+    if shards:
+        data += f" in {plural(shards, 'shard')}"
+    try:
+        running, most = executor.slots() if executor is not None else (1, 1)
+        if most or running:
+            data += f", up to {plural(int(most or running), 'worker')}"
+    except Exception:
+        pass
+    items: list = [f"{formula}; {data}"]
+    meat = any(v in ("hetero", "CRV1") for v in vcov) and has_x
+    items.append(
+        "solve: the coefficients"
+        + ("" if meat else " and standard errors")
+        + " from the session's cross-products on the coordinator, no pass over the data"
+    )
+    if meat:
+        who = " and ".join(c["name"] for c in cls if "pair" not in c) if cls else ""
+        t = "SEs (cluster sums): one pass over the shards, " + (
+            f"each shard's sums of the scores by {who}" if who else "each shard's share of the robust meat"
+        )
+        if est and est.get("columns"):
+            t += f", reading {plural(est['columns'], 'column')}"
+            if est.get("cold") is not None:
+                t += f" ({est['cold']} not read recently)"
+        items.append(t)
+    if est and est.get("estimate_range"):
+        lo, hi = est["estimate_range"]
+        items.append(f"estimate: {fmt_td(lo)} to {fmt_td(hi)} ({est.get('basis', '')})")
+    return plan_text(f"session model {label}", items)
+
+
 def fit_model(
     d: Demeaned,
     formula: str,
@@ -1230,6 +1326,7 @@ def fit_model(
     fuller: float | None = None,
     factors: dict | None = None,
     cat_levels: dict | None = None,
+    estimate: dict | None = None,
 ) -> Result:
     """OLS of `formula` (y ~ x1 + x2, declared or created variables) on the demeaned data,
     or IV (`y ~ x | d ~ z1 + z2`: 2SLS, or LIML with `estimator="liml"`, Fuller with
@@ -1342,6 +1439,8 @@ def fit_model(
             }
         )
     cl = cls if len(cls) > 1 else (cls[0] if cls else None)
+    has_x = bool(groups[0][2].shape[1])
+    log.info("%s", _model_plan(label or "model", formula, m, vcov, cls, executor, estimate, has_x))
     passes = 0
     meat_seconds = None
     rss_gb = 0.0
@@ -1769,6 +1868,8 @@ class Manager:
                 label=f"session {self.name}",
                 log_every=self.progress_every,
                 progress_dir=self.dir / "progress" / "demean",
+                estimate=est,
+                estimate_basis="from earlier session builds on this site" if est else None,
             )
             self.state_extra.pop("progress", None)
         self.event(
@@ -1999,6 +2100,7 @@ class Manager:
             fuller=req.get("fuller"),
             factors=factors,
             cat_levels=cat_levels,
+            estimate=est,
         )
         if res.timing.get("meat_seconds"):
             self._log_pass(est, res.timing["meat_seconds"])
@@ -2146,6 +2248,8 @@ class Manager:
                         progress_dir=prog_dir,
                         create=[t for _, t, _ in build],
                         base=d,
+                        estimate=tuple(self._create_estimate(len(build))["estimate_range"]),
+                        estimate_basis=self._create_estimate(len(build))["basis"],
                     )
                     _write_json(where / "variable.json", info)
                     built = {g for *_, g in build}

@@ -9,14 +9,27 @@ break the API).
 
 ### Added
 
-- A fit lists its stages in the log before the first one starts ("fit <label>: plan" and a
-  bullet per stage: drop singletons, demean + X'X, FE solve, residuals + SEs), with what is
-  known ahead of time: the crossing FEs, their levels and the CG tolerance, an earlier run's
-  singleton masks or round 1 checkpoint in the workdir, and, from the timings record, the
-  singleton passes, CG steps and time of the latest fit of the same FEs on the same data.
+- Every model fit lists its steps in the log before the first one starts (`<what> <label>:
+  plan` and a bullet per step), with what is known ahead of time. `fit`: the data, workers and
+  FEs (nested or crossing, with levels); drop singletons, demean + X'X, FE solve, residuals +
+  SEs (or the cell sums on the cells path); an earlier run's singleton masks or round 1
+  checkpoint in the workdir; from the timings record, the singleton passes, CG steps and time
+  of the latest fit of the same FEs on the same data, and a wall-time range from earlier runs
+  on the site. `fit_glm`: the family and link, separation passes, working columns, IRLS
+  iterations (tolerance, cap) and step halving, quoting the last run of the same model
+  (`glm_last.json` in its workdir: passes, rows dropped, iterations and time); iteration 1's
+  fit lists its own stages, later iterations don't. `lpm_dthazard`: the hazard sample (or
+  that it is reused) and the IV, first-difference and OLS fits. Sessions: a build's or a
+  created variable's singletons, demean, FE solve and partial out with the estimate, and each
+  model's solve, its SE pass (columns read, how many not read recently) and estimate.
+- `fit_glm`'s separation passes, working columns and step halvings share one progress table,
+  a row at each pass's end with the rows left (was a new table a pass, showing only its first
+  status, `0/158 0.0% calibrating`, OSCER 36487273); its iterations' fits are labelled
+  `<label>:it1`, `<label>:it2`, ... (`label=`, default `glm_<family>`; was the spec hash), and
+  each iteration's log line gives the deviance change against the tolerance.
 - Progress lines name stages in words: `demean + X'X` (was `round1`), `FE solve step N`
   (`cgN`), `residuals + SEs` (`round2`), and in sessions `partial out <column>`,
-  `SEs (cluster sums)` and `cross-products`; the CG note reads
+  `SEs (cluster sums)` and `cross-products`, and `hazard sample` and `cell sums`; the CG note reads
   `solve step N: residual R, stops at T`. status.json keeps the short names. While CG steps
   are to come and not yet estimated (round 1, and a fit's first CG steps), the line shows no
   stage count or total, as in the singleton passes (was `5/6` in round 1, then `36/36`).

@@ -258,18 +258,74 @@ def _halve_diag(spec, sid, y, ep, en, fam, top=200):
         shutil.copyfile(sidecar_path(spec["prev"], sid), d / f"{spec['tag']}-{sid:05d}-input.parquet")
 
 
-def _run(executor, fn, ds, args_of, wd, label):
-    from .progress import Progress
+LAST = "glm_last.json"  # the last run of this model in its workdir: what the next plan quotes
 
-    prog = Progress(wd, label=label, every=60)
+
+def _run(executor, fn, ds, args_of, prog, name, title, *, more=False, note=None):
+    """One pass over the shards as stage `name` of `prog` (one Progress for the GLM's own
+    passes, so its rows follow on from each other: a Progress a pass printed only the pass's
+    first status, '0/158 calibrating', and a header each time). `note(res)` goes on the pass's
+    last row."""
     rows = {s["id"]: max(s["rows"], 1) for s in ds.shards}
-    prog.add_stage(label, rows)
-    prog.start(label)
+    prog.add_stage(name, rows, title=title)
+    prog.more = more
+    prog.start(name)
     res = {}
     tasks = [(s["id"], rows[s["id"]], (s["id"], ds.shard_paths(s), args_of(s["id"]))) for s in ds.shards]
-    executor.run(fn, tasks, lambda tid, r: res.__setitem__(tid, r), prog, label)
-    prog.finish(label, log=False)
+    executor.run(fn, tasks, lambda tid, r: res.__setitem__(tid, r), prog, name)
+    if note is not None:
+        prog.note = note(res)
+    prog.finish(name)
+    prog.note = ""
     return res
+
+
+def _plan(label, family, fam, y, fes, ds, executor, tol, maxiter, separation, drop_singletons, last) -> str:
+    from .progress import fmt_td, plan_text, plural
+
+    try:
+        running, most = executor.slots()
+        workers = int(most or running or 0) or None
+    except Exception:
+        workers = None
+    data = f"data: {ds.n_rows:,} rows in {plural(len(ds.shards), 'shard')}"
+    if workers:
+        data += f", up to {plural(workers, 'worker')}"
+    link = "log" if family == "poisson" else "complementary log-log"
+    data += f"; {family} ({link} link) of {y}; FEs {', '.join(fes) or 'none'}"
+    items: list = [data]
+    if separation:
+        never = "is 0 throughout" if not fam.binary else "never varies (all 0 or all 1)"
+        t = (
+            f"separation: passes over the shards dropping FE groups whose outcome {never}"
+            + (" and singleton groups" if drop_singletons else "")
+            + ", until a pass drops nothing"
+        )
+        if last and last.get("separation_passes"):
+            t += (
+                f" (the last run took {last['separation_passes']} passes and dropped "
+                f"{last.get('separated_rows', 0):,} rows)"
+            )
+        items.append(t)
+    items.append("working columns: one pass writing each shard's starting working response and weights")
+    t = (
+        f"IRLS iterations until the deviance changes by less than {tol:g} of it (at most {maxiter}), "
+        "each a weighted fit of the working response on the same regressors and FEs, labelled "
+        f"{label}:it1, {label}:it2, ...; its stages are listed when iteration 1 starts, and its "
+        "'all left' is that iteration's"
+    )
+    if last and last.get("iterations"):
+        t += f" (the last run took {last['iterations']} iterations"
+        t += f", {fmt_td(last['seconds'] / last['iterations'])} each)" if last.get("seconds") else ")"
+    items.append(t)
+    items.append("step halving, only when an iteration raises the deviance: a pass over the shards each time")
+    if last and last.get("seconds"):
+        w = last.get("workers")
+        items.append(
+            f"the last run of this model ({last.get('when', '?')}) took {fmt_td(last['seconds'])}"
+            + (f" at {plural(int(w), 'worker')}" if w else "")
+        )
+    return plan_text(f"fit_glm {label}", items)
 
 
 # ---------------------------------------------------------------------------- driver
@@ -364,6 +420,11 @@ def fit_glm(
     ).hexdigest()[:12]
     wd = Path(workdir) if workdir else ds.root / "runs" / f"glm-{tag}"
     sides = [wd / "side0", wd / "side1"]
+    label = fit_kw.pop("label", None) or f"glm_{family}"
+    try:
+        last = json.loads((wd / LAST).read_text())
+    except (OSError, ValueError):
+        last = None
     for d in sides:
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True)
@@ -375,9 +436,22 @@ def fit_glm(
     dead: dict[str, np.ndarray] = {c: np.zeros(0, np.int64) for c in fes}
     passes, n0, n_prev = 0, None, None
     spec = {"family": family, "y": y, "vars": xvars, "fes": fes, "dead": dead, "mode": "scan", "subset": subset}
+    fe_names = [t.base for t in f.fe_terms]
+    plan = _plan(
+        label, family, fam, y, fe_names, ds, executor, tol, maxiter, separation, drop_singletons, last
+    )
+    log.info("%s", plan)
+    from .progress import Progress, fmt_td
+
+    prog = Progress(wd, label=label, every=fit_kw.get("log_every", 30.0))
+    prog.settle_frac = 0.10  # one pass a stage: its first rows/s are the quick shards'
     while True:
         passes += 1
-        res = _run(executor, shard_glm_init, ds, lambda sid: spec, wd, "glm_scan")
+        res = _run(
+            executor, shard_glm_init, ds, lambda sid: spec, prog, f"separation{passes}",
+            f"separation pass {passes}", more=separation,
+            note=lambda res: f"{sum(r['n'] for r in res.values()):,} rows left",
+        )  # fmt: skip
         n_alive = sum(r["n"] for r in res.values())
         if n0 is None:
             n0 = n_alive
@@ -387,8 +461,6 @@ def fit_glm(
                 "were dropped; the shards' FE ids don't match the dropped levels"
             )
         n_prev = n_alive
-        if passes > 1:
-            log.info("fit_glm %s: separation pass %d, %s rows left", family, passes, f"{n_alive:,}")
         changed = False
         if not separation:
             break
@@ -409,10 +481,10 @@ def fit_glm(
     ybar = sum(r["sum_y"] for r in res.values()) / max(n_alive, 1)
     if n_alive == 0:
         raise ValueError(f"fit_glm: no rows left after the separation check ({passes} passes)")
-    log.info("fit_glm %s: %s rows, %s dropped as separated (%d passes)", family, f"{n_alive:,}",
+    log.info("fit_glm %s: %s rows, %s dropped as separated (%d passes)", label, f"{n_alive:,}",
              f"{n0 - n_alive:,}", passes)  # fmt: skip
     wspec = dict(spec, mode="write", ybar=ybar, out=str(sides[0]))
-    _run(executor, shard_glm_init, ds, lambda sid: wspec, wd, "glm_init")
+    _run(executor, shard_glm_init, ds, lambda sid: wspec, prog, "glm_init", "working columns")
 
     zf = f"{Z} ~{rhs}|{fe_part}" if fe_part else f"{Z} ~{rhs}"
     dev_prev, it, converged, r, history, halvings = None, 0, False, None, [], []
@@ -424,8 +496,9 @@ def fit_glm(
             old.unlink()
         r = fit(
             ds, zf, weights=W, cluster=cluster, vcov=vcov, executor=executor, workdir=wd / "fit",
-            record=False, predict=wd / "pred", predict_keep=[y],
-            _glm={"cols": (Z, W), "read": read, "write": write, "family": family, "y": y, "warm": _WARM}, **fit_kw,
+            record=False, predict=wd / "pred", predict_keep=[y], label=f"{label}:it{it}",
+            _glm={"cols": (Z, W), "read": read, "write": write, "family": family, "y": y, "warm": _WARM,
+                  "plan": it == 1}, **fit_kw,
         )  # fmt: skip
         dev = _deviance(write)
         # step halving (fixest, ppmlhdfe): a step that raises the deviance, or makes it
@@ -439,21 +512,24 @@ def fit_glm(
                 )
             nh += 1
             log.info("fit_glm %s: iteration %d, deviance %.10g rose; halving the step (%d)",
-                     family, it, dev, nh)  # fmt: skip
+                     label, it, dev, nh)  # fmt: skip
             hspec = {"family": family, "y": y, "prev": str(read), "cur": str(write),
                      "diag": os.environ.get("DFEOLS_GLM_DIAG"), "tag": f"it{it:03d}_h{nh}"}  # fmt: skip
-            _run(executor, shard_glm_halve, ds, lambda sid, h=hspec: h, wd, "glm_halve")
+            _run(executor, shard_glm_halve, ds, lambda sid, h=hspec: h, prog, f"halve{it}_{nh}",
+                 f"step halving {nh} (iteration {it})")  # fmt: skip
             dev = _deviance(write)
         halvings.append(nh)
         history.append(dev)
-        log.info("fit_glm %s: iteration %d, deviance %.10g", family, it, dev)
+        rel = None if dev_prev is None else abs(dev - dev_prev) / (0.1 + abs(dev))
+        change = "" if rel is None else f", change {rel:.1e} (stops below {tol:g})"
+        log.info("fit_glm %s: iteration %d, deviance %.10g%s", label, it, dev, change)
         # not on a halved step: r is the fit before halving, so iterate once more from it
         if nh == 0 and dev_prev is not None and abs(dev - dev_prev) / (0.1 + abs(dev)) < tol:
             converged = True
             break
         dev_prev = dev
     if not converged:
-        log.warning("fit_glm %s: not converged after %d iterations (deviance %s)", family, it, history[-3:])
+        log.warning("fit_glm %s: not converged after %d iterations (deviance %s)", label, it, history[-3:])
     if not keep_sidecars:
         for d in sides + [wd / "pred"]:
             shutil.rmtree(d, ignore_errors=True)
@@ -480,6 +556,17 @@ def fit_glm(
         "separation_passes": passes,
         "seconds": round(time.time() - t0, 2),
     }
+    try:  # for the next run's plan
+        running, most = executor.slots()
+        (wd / LAST).write_text(json.dumps({
+            "when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            **{k: r.options["glm"][k]
+               for k in ("iterations", "separation_passes", "separated_rows", "seconds")},
+            "workers": int(running or most or 1),
+        }))  # fmt: skip
+    except Exception as e:  # a hint for the next plan; never fails the fit
+        log.debug("fit_glm %s: %s not written (%r)", label, LAST, e)
+    log.info("fit_glm %s: done in %s, %d iterations", label, fmt_td(time.time() - t0), it)
     return r
 
 

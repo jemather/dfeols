@@ -462,9 +462,10 @@ def test_a_fit_lists_its_plan_and_titles_its_stages(tmp_path, caplog):
         plan = next(r.getMessage() for r in caplog.records if ": plan\n" in r.getMessage())
         items = plan.split("\n")[1:]
         assert [i.split(":")[0] for i in items] == [
-            "  - drop singletons", "  - demean + X'X", "  - FE solve", "  - residuals + SEs"
+            "  - data", "  - drop singletons", "  - demean + X'X", "  - FE solve", "  - residuals + SEs"
         ], plan
-        assert "cw" in items[2] and "1e-10" in items[2]
+        assert "1 crossing them (cw " in items[0] and "spell" in items[0]
+        assert "cw" in items[3] and "1e-10" in items[3]
         st = json.loads((tmp_path / "a" / "status.json").read_text())
         titles = {s["stage"]: s.get("title") for s in st["stages"]}
         assert titles["round1"] == "demean + X'X" and titles["round2"] == "residuals + SEs"
@@ -478,5 +479,13 @@ def test_a_fit_lists_its_plan_and_titles_its_stages(tmp_path, caplog):
             dfeols.fit(ds, "eng ~ feat | spell + cw", workdir=tmp_path / "b", **kw)
         plan = next(r.getMessage() for r in caplog.records if ": plan\n" in r.getMessage())
         assert "the last fit of these FEs took" in plan and "steps)" in plan and "passes)" in plan, plan
+        assert "  - estimate: " in plan, plan  # from the first fit's timings record
     finally:
         del os.environ["DFEOLS_TIMINGS"]
+
+
+def test_plan_text_nests_items():
+    from dfeols.progress import plan_text
+
+    want = "fit x: plan\n  - a\n  - b:\n    - c\n    - d"
+    assert plan_text("fit x", ["a", ("b:", ["c", "d"]), None]) == want

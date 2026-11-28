@@ -258,6 +258,10 @@ def test_sample_reused(ds, tmp_path, caplog):
     with caplog.at_level("INFO", logger="dfeols"):
         lpm_dthazard(ds, "y ~ x1 + x2", unit="uid", time="t", workdir=tmp_path / "b", log_every=1e9)
     assert "sample reused" in caplog.text
+    msgs = [r.getMessage() for r in caplog.records]
+    plan = [m for m in msgs if m.startswith("lpm_dthazard ") and ": plan" in m][-1]
+    assert "already built" in plan and "1st difference" in plan, plan  # the plan says it is reused
+    assert "dthazard:iv" in plan and "dthazard:fd" in plan and "dthazard:ols" in plan, plan
 
 
 def test_record_validates_and_carries_the_sample_rules(ds, tmp_path):

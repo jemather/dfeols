@@ -555,6 +555,27 @@ def _current(stages: list[dict]) -> int:
     return i
 
 
+def plan_text(head: str, items: list) -> str:
+    """A model fit's plan for the log, before its first stage: '<head>: plan' and a bullet
+    per item; an item is a string or (string, [sub-items]) (Ted 2026-11-28: the same plan for
+    every model fit, so each progress row's stage names something already said)."""
+    out = [f"{head}: plan"]
+
+    def add(its, depth):
+        for it in its:
+            text, sub = (it, None) if isinstance(it, str) else it
+            out.append("  " * (depth + 1) + "- " + text)
+            if sub:
+                add(sub, depth + 1)
+
+    add([i for i in items if i], 0)
+    return "\n".join(out)
+
+
+def plural(n: int, word: str) -> str:
+    return f"{n:,} {word}{'' if n == 1 else 's'}"
+
+
 def milestone(snap: dict, now: float) -> dict:
     """What decides whether verbosity 1 logs a line: the current stage, its state (waiting
     for workers, calibrating, running), the share of its rows done and the note. Also used by

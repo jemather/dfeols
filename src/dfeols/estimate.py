@@ -1215,7 +1215,7 @@ def _fit_cells(
         if r.get("row_key"):
             acc["row_key"].append(r["row_key"])
 
-    prog.add_stage("cells", rows)
+    prog.add_stage("cells", rows, title=TITLES["cells"])
     tasks = [(s["id"], rows[s["id"]], (plan, s["id"], ds.shard_paths(s))) for s in ds.shards]
     prog.start("cells")
     executor.run(shard_cells, tasks, on, prog, "cells")
@@ -1359,63 +1359,139 @@ def _fe_key(plan: Plan, ds: Dataset) -> str:
 
 
 # the stages' names in the progress lines (status.json keeps the short names)
-TITLES = {"round1": "demean + X'X", "round2": "residuals + SEs"}
+TITLES = {"round1": "demean + X'X", "round2": "residuals + SEs", "cells": "cell sums"}
+
+
+def _fit_path(plan: Plan, cells: bool) -> tuple[str, str | None]:
+    """The fit's path and plan C's solve as the timings record names them (solve: a guess
+    before CG, from whether level space is on)."""
+    dense = bool(plan.global_fes) and not plan.sparse_global
+    path = (
+        "cells"
+        if cells
+        else "iterate"
+        if plan.crossing_iterate
+        else "sparse"
+        if plan.sparse_global
+        else "dense"
+        if dense
+        else "local"
+    )
+    solve = ("level" if plan.level_nnz else "fallback") if plan.crossing_iterate else None
+    return path, solve
 
 
 def _plan_text(
-    plan: Plan, ds: Dataset, wd: Path, label: str, tol: float, runs: list[dict] | None = None
+    plan: Plan,
+    ds: Dataset,
+    wd: Path,
+    label: str,
+    tol: float,
+    executor=None,
+    *,
+    cells: bool = False,
+    columns: int | None = None,
+    runs: list[dict] | None = None,
+    head: str | None = None,
 ) -> str:
     """The fit's stages as a list, before the first one starts, so each progress line's stage
     names something already said (Ted 2026-11-27: 'round 1' and 'cg' said nothing), with what
-    earlier runs say of each: the latest fit of these FEs on these data (timings record)."""
+    is known ahead of each: the data and workers, a wall-time range from earlier runs on this
+    site, and the latest fit of these FEs on these data (timings record)."""
     from . import timings
+    from .progress import plan_text, plural
 
     try:
+        runs = timings.history() if runs is None else runs
         key = _fe_key(plan, ds)
-        same = [e for e in (timings.history() if runs is None else runs) if e.get("fe_key") == key]
+        same = [e for e in runs if e.get("fe_key") == key]
     except Exception:  # the record is a hint; never fails the fit
-        same = []
+        runs, same = [], []
     last = same[-1] if same else None
     sing_last = next((e["singleton_passes"] for e in reversed(same) if e.get("singleton_passes")), None)
     cg_last = next((e["cg_steps"] for e in reversed(same) if e.get("cg_steps")), None)
-    n_sh = f"{len(ds.shards):,} shards"
-    out = []
-    if plan.drop_singletons and any(plan.fe_intercept(n) for n, *_ in plan.global_fes):
-        t = "drop singletons: passes over the shards until one drops nothing"
-        if plan.keep_dir and (Path(plan.keep_dir) / SINGLETONS_DONE).exists():
-            t += "; an earlier run's masks are in the workdir (reused if they match)"
-        elif sing_last:
-            t += f" (the last fit of these FEs took {sing_last} passes)"
-        out.append(t)
-    r1 = f"{TITLES['round1']}: one pass over the {n_sh}, demeaning within the local FEs"
-    if plan.global_fes and not plan.crossing_iterate:
-        r1 += f" (crossing FEs as {plan.n_dummy:,} dummy columns)"
-    r1 += " and summing the cross-products"
-    if _round1_checkpointed(plan) and (wd / ROUND1_CHECKPOINT).exists():
-        r1 += "; an earlier run's checkpoint is in the workdir (used if it matches)"
-    out.append(r1)
-    if plan.crossing_iterate:
-        names = ", ".join(str(n) for n, *_ in plan.global_fes)
-        levels = sum(L for *_, L in plan.global_fes)
-        t = (
-            f"FE solve: conjugate gradient for the crossing FEs ({names}; {levels:,} levels) to a "
-            f"residual of {tol:g}; on the coordinator if their matrix fits, else a pass over the "
-            "shards per step"
+    n_sh = plural(len(ds.shards), "shard")
+    workers = None
+    if executor is not None:
+        try:
+            running, most = executor.slots()
+            workers = int(most or running or 0) or None
+        except Exception:
+            workers = None
+    data = f"data: {ds.n_rows:,} rows in {n_sh}"
+    if workers:
+        data += f", up to {plural(workers, 'worker')}"
+    fe_bits = []
+    if plan.local_fes:
+        local = ", ".join(str(n) for n, *_ in plan.local_fes)
+        fe_bits.append(f"{len(plan.local_fes)} nested in the shards ({local})")
+    if plan.global_fes:
+        fe_bits.append(
+            f"{len(plan.global_fes)} crossing them ("
+            + ", ".join(f"{n} {L:,} levels" for n, *_, L in plan.global_fes)
+            + ")"
         )
-        t += (
-            f" (the last fit of these FEs took {cg_last} steps)"
-            if cg_last
-            else "; steps left are estimated from step 3"
+    if fe_bits:
+        data += "; FEs: " + ", ".join(fe_bits)
+    out: list = [data]
+    if cells:
+        out.append(
+            "cell sums: one pass over the shards, summing each cell's moments (the cells absorb "
+            "every FE); the coefficients and standard errors are then solved on the coordinator"
         )
-        out.append(t)
-    out.append(f"{TITLES['round2']}: one pass, each shard's residuals and its share of the standard errors")
+    else:
+        if plan.drop_singletons and any(plan.fe_intercept(n) for n, *_ in plan.global_fes):
+            t = "drop singletons: passes over the shards until one drops nothing"
+            if plan.keep_dir and (Path(plan.keep_dir) / SINGLETONS_DONE).exists():
+                t += "; an earlier run's masks are in the workdir (reused if they match)"
+            elif sing_last:
+                t += f" (the last fit of these FEs took {sing_last} passes)"
+            out.append(t)
+        r1 = f"{TITLES['round1']}: one pass over the {n_sh}, demeaning within the local FEs"
+        if plan.global_fes and not plan.crossing_iterate:
+            r1 += f" (crossing FEs as {plan.n_dummy:,} dummy columns)"
+        r1 += " and summing the cross-products"
+        if _round1_checkpointed(plan) and (wd / ROUND1_CHECKPOINT).exists():
+            r1 += "; an earlier run's checkpoint is in the workdir (used if it matches)"
+        out.append(r1)
+        if plan.crossing_iterate:
+            names = ", ".join(str(n) for n, *_ in plan.global_fes)
+            levels = sum(L for *_, L in plan.global_fes)
+            t = (
+                f"FE solve: conjugate gradient for the crossing FEs ({names}; {levels:,} levels) to a "
+                f"residual of {tol:g}; on the coordinator if their matrix fits, else a pass over the "
+                "shards per step"
+            )
+            t += (
+                f" (the last fit of these FEs took {cg_last} steps)"
+                if cg_last
+                else "; steps left are estimated from step 3"
+            )
+            out.append(t)
+        out.append(
+            f"{TITLES['round2']}: one pass, each shard's residuals and its share of the standard errors"
+        )
     if last:
         w = int(last.get("workers") or 1)
         out.append(
             f"the last fit of these FEs ({last.get('when', '?')}) took {fmt_td(last['seconds'])} "
-            f"at {w} worker{'s' if w > 1 else ''}"
+            f"at {plural(w, 'worker')}"
         )
-    return f"fit {label}: plan\n" + "\n".join(f"  - {t}" for t in out)
+    if runs and columns and workers:
+        try:
+            path, solve = _fit_path(plan, cells)
+            est = timings.estimate_fit(
+                ds.n_rows, columns, path, solve=solve, crossing=bool(plan.global_fes),
+                workers=workers, shards=len(ds.shards), runs=runs,
+            )  # fmt: skip
+        except Exception:
+            est = None
+        if est:
+            t = f"estimate: {fmt_td(est['low'])} to {fmt_td(est['high'])} ({est['basis']})"
+            if est.get("unknown"):
+                t += f", {est['unknown']}"
+            out.append(t)
+    return plan_text(head or f"fit {label}", out)
 
 
 def _record_timing(res, plan, ds, executor, acc, sing, cells, f) -> None:
@@ -1427,17 +1503,7 @@ def _record_timing(res, plan, ds, executor, acc, sing, cells, f) -> None:
     try:
         cg = acc.get("cg") or {}
         dense = bool(plan.global_fes) and not plan.sparse_global
-        path = (
-            "cells"
-            if cells
-            else "iterate"
-            if plan.crossing_iterate
-            else "sparse"
-            if plan.sparse_global
-            else "dense"
-            if dense
-            else "local"
-        )
+        path = _fit_path(plan, cells)[0]
         solve = ("level" if cg.get("mode") == "level" else "fallback") if plan.crossing_iterate else None
         passes = 1 if cells else 2 + int(sing.get("passes", 0)) + int(cg.get("passes") or 0)
         running, most = executor.slots()
@@ -1788,7 +1854,11 @@ def fit(
     prog.task_gb = need_gb  # workers run as many shards at once as this fits
     rows = {s["id"]: max(s["rows"], 1) for s in ds.shards}
     sing = {"passes": 0, "seconds": 0.0}
+    dense = bool(plan.global_fes) and not plan.sparse_global
+    plan_cols = mY + plan.k_x + (plan.n_dummy if dense else 0)  # as the timings record counts them
     if cells:
+        if not _glm or _glm.get("plan", True):
+            log.info("%s", _plan_text(plan, ds, wd, label, iter_tol, executor, cells=True, columns=plan_cols))
         cres = _fit_cells(
             plan,
             ds,
@@ -1814,7 +1884,8 @@ def fit(
     else:
         if plan.drop_singletons and any(plan.fe_intercept(n) for n, *_ in plan.global_fes):
             plan.keep_dir = str(wd / "singletons")
-        log.info("%s", _plan_text(plan, ds, wd, label, iter_tol))
+        if not _glm or _glm.get("plan", True):
+            log.info("%s", _plan_text(plan, ds, wd, label, iter_tol, executor, columns=plan_cols))
         if plan.drop_singletons and any(plan.fe_intercept(n) for n, *_ in plan.global_fes):
             sing = _drop_singletons(plan, ds, executor, prog, rows, label)
         prog.add_stage("round1", rows, title=TITLES["round1"])

@@ -567,3 +567,24 @@ def test_estimate_counts_cold_and_warm_columns():
     m.passes = [(6, 0, 87.0)]  # one pass: COLD_RATIO between them, no range
     cold, warm, spread = m._column_costs()
     assert spread is None and abs(cold / warm - S.COLD_RATIO) < 1e-9 and abs(6 * cold - 87) < 1e-9
+
+
+def test_build_and_model_list_their_plans(ds, tmp_path, caplog):
+    """A session's build and each model log their steps first (Ted 2026-11-28: the same plan
+    for every model fit)."""
+    import logging
+
+    roots = {"root": tmp_path / "sessions", "demeaned": tmp_path / "demeaned"}
+    with caplog.at_level(logging.INFO, logger="dfeols"):
+        s = _start("plans", ds, roots)
+        try:
+            s.fit("eng ~ feat + posts", cluster="id_a")
+        finally:
+            s.stop()
+    msgs = [r.getMessage() for r in caplog.records]
+    build = next(m for m in msgs if m.startswith("session plans: plan"))
+    assert "5 variables: eng, eng2, posts, feat, wt" in build and "  - demean: one pass" in build, build
+    assert "  - FE solve: the crossing FEs'" in build and "  - partial out: one pass" in build, build
+    model = next(m for m in msgs if m.startswith("session model m1: plan"))
+    assert "  - solve: the coefficients from" in model and "  - SEs (cluster sums): one pass" in model, model
+    assert "by id_a" in model and "  - estimate: " in model, model

@@ -609,6 +609,7 @@ def lpm_dthazard(
     ).hexdigest()[:16]
     sample_dir = Path(ds.root) / "_dthazard" / key
     warnings: list[str] = []
+    log.info("%s", _plan(ds, f, label or "dthazard", unit, time, diff, levels, compare, sample_dir, executor))
     built = _build_sample(ds, spec, sample_dir, executor, label or "dthazard")
     sds = Dataset.open(sample_dir)
     info = sds.meta["dthazard"]
@@ -841,6 +842,47 @@ def time_now() -> float:
     return time.time()
 
 
+def _plan(ds, f, label, unit, time_col, diff, levels, compare, sample_dir, executor) -> str:
+    """The hazard model's steps, before the first (Ted 2026-11-28: a plan for every model fit)."""
+    from .progress import plan_text, plural
+
+    nth = f"{diff}{'th' if 10 <= diff % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(diff % 10, 'th')}"
+    try:
+        running, most = executor.slots() if executor is not None else (1, 1)
+        workers = int(most or running or 0) or None
+    except Exception:
+        workers = None
+    data = f"data: {ds.n_rows:,} rows in {plural(len(ds.shards), 'shard')}"
+    if workers:
+        data += f", up to {plural(workers, 'worker')}"
+    data += f"; unit {unit}, period {time_col}; FEs {', '.join(f.fes) or 'none'}"
+    sample = (
+        f"hazard sample: one pass over the shards, keeping each unit's rows at risk with {diff} "
+        f"predecessor{'s' if diff != 1 else ''} and adding the {nth} differences as instruments"
+    )
+    if (sample_dir / META).exists():
+        sample += f"; already built ({sample_dir}), so reused with no pass"
+    fits = [
+        f"{label}:iv, the Farbmacher-Tauchmann IV: each term"
+        + (f" (but {', '.join(levels)})" if levels else "")
+        + f" instrumented by its own {nth} difference"
+    ]
+    if compare:
+        fits += [
+            f"{label}:fd, the first-difference estimator (the IV's reduced form)",
+            f"{label}:ols, pooled OLS",
+        ]
+    items = [
+        data,
+        sample,
+        (
+            f"{plural(len(fits), 'fit')} on the sample, each listing its own stages when it starts:",
+            fits,
+        ),
+    ]
+    return plan_text(f"lpm_dthazard {label}", items)
+
+
 def _build_sample(ds: Dataset, spec: dict, out: Path, executor, label: str) -> bool:
     """Build (or reuse) the derived dataset at `out`; True if built now."""
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -868,7 +910,7 @@ def _build_sample(ds: Dataset, spec: dict, out: Path, executor, label: str) -> b
             results[tid] = r
 
         prog = Progress(None, label=f"{label}:sample", every=60)
-        prog.add_stage("sample", {tid: rows for tid, rows, _ in tasks})
+        prog.add_stage("sample", {tid: rows for tid, rows, _ in tasks}, title="hazard sample")
         prog.start("sample")
         executor.run(_build_task, tasks, on_result, prog, "sample")
         prog.finish("sample")
