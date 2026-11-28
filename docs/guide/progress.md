@@ -2,7 +2,8 @@
 
 Each fit writes `status.json` and `history.jsonl` to its run directory. Before the first
 stage starts, every model fit (`fit`, `fit_glm`, `lpm_dthazard`, a session's build, created
-variables and models) lists its steps:
+variables and models) lists its steps. A session's plans are in the server's log and are
+printed by the client (Python or R) too, before the request's first progress row:
 
 ```
 09:00:02 fit H:L3: plan
@@ -17,8 +18,15 @@ variables and models) lists its steps:
 
 `fit_glm` lists the separation passes, the working columns, the IRLS iterations and step
 halving, and quotes the last run of the same model (separation passes, rows dropped,
-iterations, time). Each iteration is a weighted `fit` labelled `<label>:itN`; iteration 1
-lists its stages, and its `all left` covers that iteration only.
+iterations, time). Then it logs a line for the separation and one per iteration:
+
+```
+11:39:43 fit_glm pois: iteration 7, deviance 1.685872074e+12 after 2 step halvings (the full step's deviance was 4.125e+29), change 2.1e-01 (stops below 1e-08) (0:08:31)
+```
+
+Each iteration is a weighted `fit` labelled `<label>:itN`, shown on the live line; iteration
+1's fit logs its setup and stages, later iterations' don't, and an iteration's `all left`
+covers that iteration only.
 
 The "last fit" notes come from the timings record (`timings.py`), when an earlier fit
 absorbed the same FEs on the same data. Then a row per milestone:

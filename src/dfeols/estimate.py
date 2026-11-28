@@ -1851,6 +1851,7 @@ def fit(
 
     prog = Progress(wd, label=label, every=log_every, round2_recomputes=not cache)
     prog.settle_frac = 0.10  # one pass a stage: its first rows/s are the quick shards' (H:L3)
+    prog.quiet = bool(_glm)  # an IRLS iteration: fit_glm logs a line for it; rows on the live line
     prog.task_gb = need_gb  # workers run as many shards at once as this fits
     rows = {s["id"]: max(s["rows"], 1) for s in ds.shards}
     sing = {"passes": 0, "seconds": 0.0}

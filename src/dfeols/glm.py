@@ -258,6 +258,41 @@ def _halve_diag(spec, sid, y, ep, en, fam, top=200):
         shutil.copyfile(sidecar_path(spec["prev"], sid), d / f"{spec['tag']}-{sid:05d}-input.parquet")
 
 
+class _IterationLines(logging.Filter):
+    """While on, drops the INFO lines of the iterations' fits (`fit <label>:itN: ...`, their
+    progress rows and headers, the crossing-FE setup): from iteration 2 they repeat iteration
+    1's, and each iteration gets one line of fit_glm's own (OSCER 36487273: 22 iterations,
+    3,000 lines). Warnings pass; fit_glm's own lines are dfeols.glm's, which a filter on the
+    "dfeols" logger does not see."""
+
+    def __init__(self, label: str):
+        super().__init__()
+        self.label = label
+
+    def filter(self, record):
+        if record.levelno >= logging.WARNING:
+            return True
+        m = record.getMessage()
+        return not (
+            m.startswith((f"fit {self.label}:it", f"{self.label}:it", "crossing FE ", "run "))
+        )
+
+    def on(self, active: bool):
+        import contextlib
+
+        @contextlib.contextmanager
+        def ctx():
+            lg = logging.getLogger("dfeols")
+            if active:
+                lg.addFilter(self)
+            try:
+                yield
+            finally:
+                lg.removeFilter(self)
+
+        return ctx()
+
+
 LAST = "glm_last.json"  # the last run of this model in its workdir: what the next plan quotes
 
 
@@ -444,6 +479,7 @@ def fit_glm(
     from .progress import Progress, fmt_td
 
     prog = Progress(wd, label=label, every=fit_kw.get("log_every", 30.0))
+    prog.quiet = True  # a line a step from fit_glm itself; the passes on the live line
     prog.settle_frac = 0.10  # one pass a stage: its first rows/s are the quick shards'
     while True:
         passes += 1
@@ -481,26 +517,30 @@ def fit_glm(
     ybar = sum(r["sum_y"] for r in res.values()) / max(n_alive, 1)
     if n_alive == 0:
         raise ValueError(f"fit_glm: no rows left after the separation check ({passes} passes)")
-    log.info("fit_glm %s: %s rows, %s dropped as separated (%d passes)", label, f"{n_alive:,}",
-             f"{n0 - n_alive:,}", passes)  # fmt: skip
+    log.info("fit_glm %s: %s rows, %s dropped as separated (%d passes, %s)", label, f"{n_alive:,}",
+             f"{n0 - n_alive:,}", passes, fmt_td(time.time() - t0))  # fmt: skip
     wspec = dict(spec, mode="write", ybar=ybar, out=str(sides[0]))
     _run(executor, shard_glm_init, ds, lambda sid: wspec, prog, "glm_init", "working columns")
 
     zf = f"{Z} ~{rhs}|{fe_part}" if fe_part else f"{Z} ~{rhs}"
     dev_prev, it, converged, r, history, halvings = None, 0, False, None, [], []
+    hush = _IterationLines(label)  # iteration 2 on: their fits' lines are said by the plan
     for it in range(1, maxiter + 1):
+        t_it = time.time()
         read, write = sides[(it - 1) % 2], sides[it % 2]
         for old in write.glob("glm-*.json"):
             old.unlink()
         for old in write.glob("warm-*.npz"):  # this step's round 1 writes its own
             old.unlink()
-        r = fit(
-            ds, zf, weights=W, cluster=cluster, vcov=vcov, executor=executor, workdir=wd / "fit",
-            record=False, predict=wd / "pred", predict_keep=[y], label=f"{label}:it{it}",
-            _glm={"cols": (Z, W), "read": read, "write": write, "family": family, "y": y, "warm": _WARM,
-                  "plan": it == 1}, **fit_kw,
-        )  # fmt: skip
+        with hush.on(it > 1):
+            r = fit(
+                ds, zf, weights=W, cluster=cluster, vcov=vcov, executor=executor, workdir=wd / "fit",
+                record=False, predict=wd / "pred", predict_keep=[y], label=f"{label}:it{it}",
+                _glm={"cols": (Z, W), "read": read, "write": write, "family": family, "y": y, "warm": _WARM,
+                      "plan": it == 1}, **fit_kw,
+            )  # fmt: skip
         dev = _deviance(write)
+        dev_full = dev
         # step halving (fixest, ppmlhdfe): a step that raises the deviance, or makes it
         # non-finite, goes halfway back toward the previous linear predictor until it doesn't
         nh = 0
@@ -511,8 +551,8 @@ def fit_glm(
                     f"did not fall after {MAX_HALVINGS} step halvings"
                 )
             nh += 1
-            log.info("fit_glm %s: iteration %d, deviance %.10g rose; halving the step (%d)",
-                     label, it, dev, nh)  # fmt: skip
+            log.debug("fit_glm %s: iteration %d, deviance %.10g rose; halving the step (%d)",
+                      label, it, dev, nh)  # fmt: skip
             hspec = {"family": family, "y": y, "prev": str(read), "cur": str(write),
                      "diag": os.environ.get("DFEOLS_GLM_DIAG"), "tag": f"it{it:03d}_h{nh}"}  # fmt: skip
             _run(executor, shard_glm_halve, ds, lambda sid, h=hspec: h, prog, f"halve{it}_{nh}",
@@ -522,7 +562,13 @@ def fit_glm(
         history.append(dev)
         rel = None if dev_prev is None else abs(dev - dev_prev) / (0.1 + abs(dev))
         change = "" if rel is None else f", change {rel:.1e} (stops below {tol:g})"
-        log.info("fit_glm %s: iteration %d, deviance %.10g%s", label, it, dev, change)
+        halved = (
+            f" after {nh} step halving{'s' if nh > 1 else ''} (the full step's deviance was {dev_full:.4g})"
+            if nh
+            else ""
+        )
+        log.info("fit_glm %s: iteration %d, deviance %.10g%s%s (%s)", label, it, dev, halved, change,
+                 fmt_td(time.time() - t_it))  # fmt: skip
         # not on a halved step: r is the fit before halving, so iterate once more from it
         if nh == 0 and dev_prev is not None and abs(dev - dev_prev) / (0.1 + abs(dev)) < tol:
             converged = True

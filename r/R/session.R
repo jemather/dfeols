@@ -73,13 +73,11 @@ attach_session <- function(name, root = NULL, profile = NULL, timeout = NULL, pr
            if (!is.null(st$error)) paste0(": ", st$error), call. = FALSE)
     if (!is.null(timeout) && as.numeric(Sys.time() - t0, units = "secs") > timeout)
       stop("session ", name, " not ready after ", timeout, " s", call. = FALSE)
-    if (!is.null(st)) {
+    if (!is.null(st) && !is.null(st$progress)) {
       est <- st$demean_estimate_seconds
-      if (!is.null(est) && !"demean_estimate" %in% s$shown) {
-        s$shown <- c(s$shown, "demean_estimate")
-        .say(s, "demeaning: estimated ", .secs(est[[1]]), " to ", .secs(est[[2]]))
-      }
-      if (!is.null(st$progress)) .show_status(s, file.path(s$dir, st$progress))
+      old <- if (!is.null(est)) paste0("demeaning: estimated ", .secs(est[[1]]), " to ", .secs(est[[2]]))
+      .show_plan(s, dirname(file.path(s$dir, st$progress)), "demean_estimate", old)
+      .show_status(s, file.path(s$dir, st$progress))
     }
     Sys.sleep(0.5)
   }
@@ -98,7 +96,7 @@ attach_session <- function(name, root = NULL, profile = NULL, timeout = NULL, pr
   st <- snap$stages[[length(snap$stages)]]
   done <- st$done %||% st$tasks_done %||% NA
   total <- st$total %||% st$tasks %||% NA
-  .say(s, sprintf("[%s] %s/%s shards", st$name %||% "stage", done, total))
+  .say(s, sprintf("[%s] %s/%s shards", st$title %||% st$stage %||% st$name %||% "stage", done, total))
 }
 
 # Workers running and requested, as the Python client shows them (Ted 2026-11-09).
@@ -114,21 +112,41 @@ attach_session <- function(name, root = NULL, profile = NULL, timeout = NULL, pr
   paste0("; on ", .workers_text(w))
 }
 
-.watch <- function(s, rid) {
+# The request's plan (the server's plan.json beside its status.json), printed once before its
+# first progress row, in place of the estimate line it contains (Ted 2026-11-28: the session
+# reports the plan too); a server older than plan.json writes none, and the estimate line is
+# printed once a status (or the response) shows it never will.
+.show_plan <- function(s, folder, key, old, final = FALSE, extra = NULL) {
+  if (key %in% s$shown) return(invisible())
+  p <- file.path(folder, "plan.json")
+  if (dir.exists(folder) && .appeared(p)) {
+    pl <- .read_json(p)
+    if (is.null(pl$text)) return(invisible())
+    s$shown <- c(s$shown, key)
+    .say(s, pl$text, if (!is.null(extra)) paste0("\n  - ", extra))
+  } else if (final || .appeared(file.path(folder, "status.json"))) {
+    s$shown <- c(s$shown, key)
+    if (!is.null(old)) .say(s, old)
+  }
+  invisible()
+}
+
+.watch <- function(s, rid, final = FALSE) {
   acc <- file.path(s$dir, "responses", paste0(rid, ".accepted.json"))
   if (!file.exists(acc)) return(invisible())
   a <- .read_json(acc)
   if (is.null(a)) return(invisible())
-  key <- paste0("est:", rid)
+  key <- paste0("est:", rid, ":", a$model_dir)  # creation first, then the fit
   if (!key %in% s$shown) {
-    s$shown <- c(s$shown, key)
     rng <- a$estimate_range
     e <- if (!is.null(rng) && .secs(rng[[1]]) != .secs(rng[[2]]))
       paste(.secs(rng[[1]]), "to", .secs(rng[[2]])) else .secs(a$estimate_seconds %||% 0)
     w <- .workers_note(a$workers)
-    if (!is.null(a$what)) .say(s, a$what, ": estimated ", e, " (", a$basis, ")", w)
-    else if (!isTRUE(a$passes > 0)) .say(s, "no pass over the data (from the Gram matrix)")
-    else .say(s, "estimated ", e, ": ", a$passes, " pass over ", a$columns, " columns (", a$basis, ")", w)
+    old <- if (!is.null(a$what)) paste0(a$what, ": estimated ", e, " (", a$basis, ")", w)
+    else if (!isTRUE(a$passes > 0)) "no pass over the data (from the Gram matrix)"
+    else paste0("estimated ", e, ": ", a$passes, " pass over ", a$columns, " columns (", a$basis, ")", w)
+    extra <- if (nzchar(w) && isTRUE(a$passes > 0)) paste0("workers: ", sub("^on ", "", substring(w, 3)))
+    .show_plan(s, file.path(s$dir, a$model_dir), key, old, final = final, extra = extra)
   }
   .show_status(s, file.path(s$dir, a$model_dir, "status.json"))
 }
@@ -153,7 +171,7 @@ attach_session <- function(name, root = NULL, profile = NULL, timeout = NULL, pr
     if (.watch) .watch(s, rid)
     Sys.sleep(0.1)
   }
-  if (.watch) .watch(s, rid)
+  if (.watch) .watch(s, rid, final = TRUE)
   r <- NULL
   for (i in 1:50) {  # the manager renames the file into place; read until it parses
     r <- .read_json(resp)

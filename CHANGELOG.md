@@ -21,12 +21,22 @@ break the API).
   fit lists its own stages, later iterations don't. `lpm_dthazard`: the hazard sample (or
   that it is reused) and the IV, first-difference and OLS fits. Sessions: a build's or a
   created variable's singletons, demean, FE solve and partial out with the estimate, and each
-  model's solve, its SE pass (columns read, how many not read recently) and estimate.
-- `fit_glm`'s separation passes, working columns and step halvings share one progress table,
-  a row at each pass's end with the rows left (was a new table a pass, showing only its first
-  status, `0/158 0.0% calibrating`, OSCER 36487273); its iterations' fits are labelled
-  `<label>:it1`, `<label>:it2`, ... (`label=`, default `glm_<family>`; was the spec hash), and
-  each iteration's log line gives the deviance change against the tolerance.
+  model's solve, its SE pass (columns read, how many not read recently) and estimate. The
+  session server also writes each plan to `plan.json` beside the request's `status.json`, and
+  the Python and R clients print it before the first progress row, in place of the estimate
+  line (the plan holds the estimate; a model with a pass adds the workers still to come); with
+  a server older than `plan.json`, the clients print the estimate line as before.
+- The R session client's progress line names the stage (was `[stage] 1/9 shards`).
+- `fit_glm`'s log: its plan, a line for the separation (rows kept and dropped, passes,
+  time) and one line per IRLS iteration (deviance, step halvings and the full step's
+  deviance, the change against the tolerance, time), with the passes in between on the live
+  line only. OSCER 36487273 printed about 3,000 lines for 22 iterations: a header and
+  `0/158 0.0% calibrating` for each separation pass and halving, every iteration's fit setup,
+  plan and progress rows, and a line per halving. Iteration 1's fit still logs its setup and
+  plan; later iterations' fit lines are dropped (warnings pass). Iterations' fits are labelled
+  `<label>:it1`, `<label>:it2`, ... (`label=`, default `glm_<family>`; was the spec hash).
+  `Progress.quiet`: no printed row at a stage change, every 5% or a stage's end, only the live
+  line, the heartbeat and a change in waiting for workers.
 - Progress lines name stages in words: `demean + X'X` (was `round1`), `FE solve step N`
   (`cgN`), `residuals + SEs` (`round2`), and in sessions `partial out <column>`,
   `SEs (cluster sums)` and `cross-products`, and `hazard sample` and `cell sums`; the CG note reads

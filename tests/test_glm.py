@@ -188,25 +188,30 @@ def test_warm_start_and_step_halving(data, tmp_path, monkeypatch):
 
 
 def test_plan_and_one_progress_for_the_glm_passes(ds, tmp_path, caplog):
-    """fit_glm lists its steps first; the separation passes are one Progress with a row per
-    pass (OSCER 36487273: each pass printed only '0/158 0.0% calibrating' and a header), the
-    iterations' fits are labelled <label>:itN and only iteration 1 lists its stages, and the
-    next run's plan quotes the last one's passes and iterations (Ted 2026-11-28)."""
+    """fit_glm lists its steps first, then logs a line for the separation and one for each
+    iteration (OSCER 36487273, Ted 2026-11-28: 22 iterations printed 3,000 lines, each pass a
+    header and '0/158 0.0% calibrating'): its own passes and the iterations' fits are quiet
+    (the live line only), only iteration 1's fit logs its setup and plan, later iterations' fit
+    lines are dropped, and the next run's plan quotes the last one's passes and iterations."""
     import logging
 
     kw = dict(cluster="id_a", workdir=tmp_path / "g", label="pois", log_every=1e9)
     with caplog.at_level(logging.INFO, logger="dfeols"):
-        dfeols.fit_glm(ds, "cnt ~ feat + posts | spell + week", **kw)
+        r = dfeols.fit_glm(ds, "cnt ~ feat + posts | spell + week", **kw)
     msgs = [r.getMessage() for r in caplog.records]
     plan = next(m for m in msgs if m.startswith("fit_glm pois: plan"))
     heads = [i.split(":")[0].split(" until")[0].split(",")[0] for i in plan.split("\n")[1:]]
     want = ["  - data", "  - separation", "  - working columns", "  - IRLS iterations", "  - step halving"]
     assert heads == want, plan
-    rows = [m for m in msgs if m.startswith("pois  ")]
-    assert rows and all(" 0.0%" not in m for m in rows if "separation pass" in m), rows
-    assert any("separation pass 1" in m and "rows left" in m for m in rows), rows
-    fits = [m for m in msgs if m.startswith("fit pois:it") and ": plan" in m]
-    assert len(fits) == 1 and fits[0].startswith("fit pois:it1: plan"), fits
+    assert not [m for m in msgs if m.startswith(("pois  ", "run "))], msgs  # no progress rows
+    assert any(m.startswith("fit_glm pois: ") and "dropped as separated" in m for m in msgs), msgs
+    n = r.options["glm"]["iterations"]
+    its = [m for m in msgs if m.startswith("fit_glm pois: iteration ")]
+    assert len(its) == n and all(m.endswith(")") for m in its), its  # one line each, with its time
+    assert "change " in its[1] and "stops below 1e-08" in its[1], its
+    fits = [m for m in msgs if m.startswith("fit pois:it")]
+    assert fits and all(m.startswith("fit pois:it1: ") for m in fits), fits  # iteration 1 only
+    assert sum(": plan" in m for m in fits) == 1, fits
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="dfeols"):
         dfeols.fit_glm(ds, "cnt ~ feat + posts | spell + week", **kw)

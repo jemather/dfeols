@@ -364,14 +364,16 @@ def test_export_table(ds, tmp_path, capsys):
 
 
 def test_factor_creation_progress_shown(ds, tmp_path, capsys):
-    """A fit whose i() columns are new shows the creation's estimate, then the fit's."""
+    """A fit whose i() columns are new shows the creation's plan and estimate, then the fit's."""
     r = _roots(tmp_path)
     with _start("facp", ds, r, progress=True) as s:
         capsys.readouterr()
         s.fit("eng ~ posts + i(tbin)", cluster="id_a")
         err = capsys.readouterr().err
-    assert "creating tbin::" in err
-    assert err.index("creating tbin::") < err.index("estimated", err.index("creating tbin::") + 1)
+    # the creation's plan (with its estimate), then the fit's (Ted 2026-11-28: plans in the client)
+    assert "session facp: creating tbin::" in err and "session model m1: plan" in err, err
+    assert err.index("session facp: creating tbin::") < err.index("session model m1: plan")
+    assert err.count("  - estimate: ") == 2, err
 
 
 @pytest.mark.parametrize("spec", [{}, {"max_dummy_levels": 10, "iter_tol": 1e-12}], ids=["dense", "iterate"])

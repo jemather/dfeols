@@ -109,6 +109,9 @@ def _now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+PLAN = "plan.json"  # a request's plan beside its status.json, for the client to print
+
+
 def _write_json(path: Path, obj: Any) -> None:
     """Write atomically: readers on another node see the old file or the new one."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -823,7 +826,11 @@ def _demean_plan(plan, ds, label, names, create, base, executor, tol, estimate, 
 
         t = f"estimate: {fmt_td(estimate[0])} to {fmt_td(estimate[1])}"
         items.append(t + (f" ({basis})" if basis else ""))
-    return plan_text(label, items)
+    head = label
+    if create is not None:  # "session s: tbin::1 (+4)" -> "session s: creating tbin::1 (+4)"
+        a, _, b = label.partition(": ")
+        head = f"{a}: creating {b}" if b else f"{label}: creating"
+    return plan_text(head, items)
 
 
 def demean_once(
@@ -888,6 +895,7 @@ def demean_once(
         plan, ds, label, names, create, base, executor, spec.iter_tol, estimate, estimate_basis
     )
     log.info("%s", steps)
+    _write_json((progress_dir or out) / PLAN, {"text": steps})  # the client prints it too
     sing = {"passes": 0, "seconds": 0.0}
     if plan.keep_dir and create is None:
         sing = _drop_singletons(plan, ds, executor, prog, rows, label)
@@ -1281,14 +1289,14 @@ def _model_plan(label, formula, m, vcov, cls, executor, est, has_x) -> str:
     data = f"data: {rows:,} rows of the session's demeaned data (every FE already absorbed)"
     if shards:
         data += f" in {plural(shards, 'shard')}"
+    meat = any(v in ("hetero", "CRV1") for v in vcov) and has_x
     try:
-        running, most = executor.slots() if executor is not None else (1, 1)
-        if most or running:
+        running, most = executor.slots() if executor is not None and meat else (0, 0)
+        if most or running:  # workers only matter for a pass
             data += f", up to {plural(int(most or running), 'worker')}"
     except Exception:
         pass
     items: list = [f"{formula}; {data}"]
-    meat = any(v in ("hetero", "CRV1") for v in vcov) and has_x
     items.append(
         "solve: the coefficients"
         + ("" if meat else " and standard errors")
@@ -1307,6 +1315,8 @@ def _model_plan(label, formula, m, vcov, cls, executor, est, has_x) -> str:
     if est and est.get("estimate_range"):
         lo, hi = est["estimate_range"]
         items.append(f"estimate: {fmt_td(lo)} to {fmt_td(hi)} ({est.get('basis', '')})")
+    elif est and est.get("passes") and est.get("estimate_seconds") is not None:
+        items.append(f"estimate: {fmt_td(est['estimate_seconds'])} ({est.get('basis', '')})")
     return plan_text(f"session model {label}", items)
 
 
@@ -1440,7 +1450,9 @@ def fit_model(
         )
     cl = cls if len(cls) > 1 else (cls[0] if cls else None)
     has_x = bool(groups[0][2].shape[1])
-    log.info("%s", _model_plan(label or "model", formula, m, vcov, cls, executor, estimate, has_x))
+    steps = _model_plan(label or "model", formula, m, vcov, cls, executor, estimate, has_x)
+    log.info("%s", steps)
+    _write_json(Path(workdir) / PLAN, {"text": steps})  # the client prints it too
     passes = 0
     meat_seconds = None
     rss_gb = 0.0
@@ -3094,9 +3106,9 @@ class Session:
                 raise TimeoutError(f"session {self.name} not ready after {timeout:g} s")
             if st:
                 est = st.get("demean_estimate_seconds")
-                if est and self._once("demean_estimate"):
-                    self._say(f"demeaning: estimated {fmt_td(est[0])} to {fmt_td(est[1])}")
+                old = f"demeaning: estimated {fmt_td(est[0])} to {fmt_td(est[1])}" if est else None
                 if st.get("progress"):
+                    self._show_plan((self.dir / st["progress"]).parent, "demean_estimate", old)
                     self._show_status(self.dir / st["progress"])
             time.sleep(0.5)
         r = self._request(
@@ -3187,7 +3199,30 @@ class Session:
             _clear_live()
         self._live.clear()
 
-    def _watch_fit(self, rid: str) -> None:
+    def _show_plan(
+        self, folder: Path, key: str, old: str | None, final: bool = False, extra: str | None = None
+    ) -> None:
+        """Print the request's plan (the server's PLAN beside its status.json) once, before its
+        first progress row (Ted 2026-11-28: the session reports the plan too). It holds the
+        estimate, so it replaces the estimate line; a server older than PLAN writes none, and
+        the estimate line is printed instead once a status (or the response) shows it never
+        will."""
+        if key in self._shown or not self.progress:
+            return
+        p = folder / PLAN
+        if _appeared(folder) and _appeared(p):
+            try:
+                text = _read_json(p)["text"]
+            except (OSError, ValueError, KeyError, TypeError):
+                return
+            self._shown[key] = True
+            self._say(text + (f"\n  - {extra}" if extra else ""))
+        elif final or _appeared(folder / "status.json"):
+            self._shown[key] = True
+            if old:
+                self._say(old)
+
+    def _watch_fit(self, rid: str, final: bool = False) -> None:
         acc = self.dir / "responses" / f"{rid}.accepted.json"
         if not acc.exists():
             return
@@ -3195,7 +3230,8 @@ class Session:
             a = _read_json(acc)
         except (OSError, json.JSONDecodeError):
             return
-        if self._once(f"est:{rid}:{a.get('model_dir')}"):  # creation first, then the fit
+        key = f"est:{rid}:{a.get('model_dir')}"  # creation first, then the fit
+        if key not in self._shown:
             rng = a.get("estimate_range")
             e = (
                 f"{_secs(rng[0])} to {_secs(rng[1])}"
@@ -3204,13 +3240,16 @@ class Session:
             )
             w = workers_note(a.get("workers"))
             if a.get("what"):
-                self._say(f"{a['what']}: estimated {e} ({a['basis']}){w}")
+                old = f"{a['what']}: estimated {e} ({a['basis']}){w}"
             else:
-                self._say(
+                old = (
                     "no pass over the data (from the Gram matrix)"
                     if not a["passes"]
                     else f"estimated {e}: {a['passes']} pass over {a['columns']} columns ({a['basis']}){w}"
                 )
+            # beyond the plan's 'up to N workers', for a pass (none without one)
+            extra = f"workers: {w[2:].removeprefix('on ')}" if w and a.get("passes") else None
+            self._show_plan(self.dir / a["model_dir"], key, old, final=final, extra=extra)
         self._show_status(self.dir / a["model_dir"] / "status.json")
 
     def _request(self, type: str, timeout: float | None = None, watch=None, **payload) -> dict:
@@ -3229,7 +3268,7 @@ class Session:
                 watch(rid)
             time.sleep(0.1)
         if watch:  # a quick request may finish before the first look
-            watch(rid)
+            watch(rid, final=True)
             self._settle()
         resp = _read_json(resp_path)
         self.last_trip = {k: resp.get(k) for k in ("sent", "received", "finished")} | {"seen": _now()}

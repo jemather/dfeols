@@ -489,3 +489,24 @@ def test_plan_text_nests_items():
 
     want = "fit x: plan\n  - a\n  - b:\n    - c\n    - d"
     assert plan_text("fit x", ["a", ("b:", ["c", "d"]), None]) == want
+
+
+def test_quiet_prints_no_rows_at_stage_changes(tmp_path, caplog):
+    """A quiet Progress (fit_glm's passes and iterations) prints no row at a stage's start,
+    every 5% or its end, only on the live line; the heartbeat still prints one."""
+    prog = Progress(tmp_path, label="q", every=0.0)
+    prog.quiet = True
+    prog.add_stage("a", {i: 100 for i in range(10)})
+    prog.add_stage("b", {i: 100 for i in range(10)})
+    with caplog.at_level(logging.INFO, logger="dfeols"):
+        for name in ("a", "b"):
+            prog.start(name)
+            for i in range(10):
+                prog.task_done(name, i, 0.01)
+                prog.tick(force=True)
+            prog.finish(name)
+    assert not [r for r in caplog.records if r.getMessage().startswith("q ")], caplog.text
+    prog._printed = {**prog._printed, "t": prog._printed["t"] - 3600}  # an hour since the last row
+    with caplog.at_level(logging.INFO, logger="dfeols"):
+        prog.tick(force=True)
+    assert [r for r in caplog.records if r.getMessage().startswith("q ")], caplog.text

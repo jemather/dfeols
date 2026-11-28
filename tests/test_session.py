@@ -461,7 +461,8 @@ def test_estimates_and_progress(ds, tmp_path, capsys):
         assert "no pass over the data" in capsys.readouterr().err
         s.fit("eng ~ feat + posts", cluster="id_a", label="b")
         err = capsys.readouterr().err
-        assert "estimated" in err and "read rate of" in err and "b: done in" in err
+        assert "session model b: plan" in err and "  - estimate: " in err and "read rate of" in err
+        assert "b: done in" in err
         # after a pass: cold and warm columns, fitted to this session's passes
         s.fit("eng ~ posts", vcov="hetero", label="c")
         err = capsys.readouterr().err
@@ -550,7 +551,7 @@ def test_worker_counts_shown(ds, tmp_path, capsys):
         assert "0 of 40 workers running yet" in capsys.readouterr().err
         ex.up = 25
         a.fit("eng ~ feat", vcov="hetero", label="m2")
-        assert "; on 25 of 40 running (15 queued or starting)" in capsys.readouterr().err
+        assert "  - workers: 25 of 40 running (15 queued or starting)" in capsys.readouterr().err
         a.fit("eng ~ feat", vcov="iid", label="m3")  # no pass: nothing about workers
         assert "workers" not in capsys.readouterr().err
 
@@ -569,14 +570,14 @@ def test_estimate_counts_cold_and_warm_columns():
     assert spread is None and abs(cold / warm - S.COLD_RATIO) < 1e-9 and abs(6 * cold - 87) < 1e-9
 
 
-def test_build_and_model_list_their_plans(ds, tmp_path, caplog):
+def test_build_and_model_list_their_plans(ds, tmp_path, caplog, capsys):
     """A session's build and each model log their steps first (Ted 2026-11-28: the same plan
-    for every model fit)."""
+    for every model fit), and the client prints them too (Ted: the session reports the plan)."""
     import logging
 
     roots = {"root": tmp_path / "sessions", "demeaned": tmp_path / "demeaned"}
     with caplog.at_level(logging.INFO, logger="dfeols"):
-        s = _start("plans", ds, roots)
+        s = _start("plans", ds, roots, progress=True)
         try:
             s.fit("eng ~ feat + posts", cluster="id_a")
         finally:
@@ -588,3 +589,8 @@ def test_build_and_model_list_their_plans(ds, tmp_path, caplog):
     model = next(m for m in msgs if m.startswith("session model m1: plan"))
     assert "  - solve: the coefficients from" in model and "  - SEs (cluster sums): one pass" in model, model
     assert "by id_a" in model and "  - estimate: " in model, model
+    # the client prints the server's plan from plan.json (unstamped, unlike the server's log);
+    # an in-process build is done before the client's first look, so its plan is checked on file
+    err = capsys.readouterr().err
+    assert ("\n" + model) in ("\n" + err), err
+    assert json.loads((s.dir / "progress" / "demean" / "plan.json").read_text())["text"] == build

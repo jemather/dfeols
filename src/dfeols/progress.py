@@ -326,6 +326,11 @@ class Progress:
         # drops nothing, then the rounds): no total is shown, nor a stage count (cellxgene H:L3
         # singletons7 said "7/7" and 'all left' 2:28 for that pass alone)
         self.more = False
+        # quiet: no printed row at a new stage, a stage's end or every LOG_PCT%, only the live
+        # line, plus a row on the heartbeat or when workers are waited for (or no longer): a
+        # fit inside another (fit_glm's iterations: 22 of them printed 3,000 lines, OSCER
+        # 36487273), whose caller logs a line a step
+        self.quiet = False
         self.run_id = next(_RUN_IDS)  # tells one fit from the next in PASSES
 
     # --- bookkeeping -----------------------------------------------------
@@ -527,7 +532,14 @@ class Progress:
             self._log_line(snap)
             return
         m, last = self._milestone(snap, now), self._printed
-        if force or milestone_due(m, last, now):
+        if self.quiet:
+            if last is None:
+                self._printed = last = m  # the start: shown on the live line only
+            waiting = (m["state"] == "waiting") != (last["state"] == "waiting")
+            due = waiting or now - last["t"] >= HEARTBEAT_S
+        else:
+            due = force or milestone_due(m, last, now)
+        if due:
             # the note (CG step, residual, tolerance) on every line, not once a stage: a CG step
             # runs for hours, and `tail` shows only the last lines (cellxgene H:L3, Ted)
             self._log_line(snap)
