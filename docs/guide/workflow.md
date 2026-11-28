@@ -23,7 +23,11 @@ Edit the profile in that file:
 
 Smaller, shorter worker jobs start sooner on a busy queue. Workers are released only after
 `idle_minutes` (default 15) with nothing to do, so a pause between fits doesn't hand back
-workers that waited in the queue. A pool on a shared filesystem can outgrow it: past some
+workers that waited in the queue. While `fit`, `fit_glm`, `lpm_dthazard` or `prep` runs, the
+pool keeps the size its busiest pass wanted, however long one pass's last shards take: idle
+workers are released only `idle_minutes` after the call returns. Around several calls in a
+row, `with ex.keep_pool():` does the same, and counts the work as lasting, so workers about to
+retire are replaced ahead. A pool on a shared filesystem can outgrow it: past some
 size, more workers wait on reads and add no rows/s. With `io_ceiling` (default on), dfeols
 compares the rows/s of pools of different sizes within the same pass type as the pool drifts.
 When a pool at least 20% larger (`io_ceiling_larger`) gained under 5% (`io_ceiling_gain`), it

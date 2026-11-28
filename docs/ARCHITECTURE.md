@@ -96,6 +96,9 @@ Small-sample corrections follow fixest/pyfixest (`vcov.py`).
 - Retries handle lost workers.
 - Scale-down is lazy (`idle_minutes`), so workers that waited in the queue
   are not thrown away between fits.
+- Multi-pass drivers (`fit`, `fit_glm`, `lpm_dthazard`, `prep`; `executors.holds_pool`) hold
+  the pool while they run (`cluster.PoolHold`): adapt's target stays at its peak since the
+  hold began, so one pass's long tail doesn't release workers the next pass waits for.
 - The coordinator runs read-only scan tasks itself while no workers are
   connected.
 - Site profiles (TOML) hold everything scheduler-specific. Built-in fixes:

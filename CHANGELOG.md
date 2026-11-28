@@ -37,6 +37,17 @@ break the API).
   `<label>:it1`, `<label>:it2`, ... (`label=`, default `glm_<family>`; was the spec hash).
   `Progress.quiet`: no printed row at a stage change, every 5% or a stage's end, only the live
   line, the heartbeat and a change in waiting for workers.
+- `fit`, `fit_glm`, `lpm_dthazard` and `prep` keep their worker pool while they run
+  (`cluster.PoolHold`): adaptive scaling's target stays at the highest it reached since the
+  call began, so workers idle in one pass's tail or between passes aren't released and asked
+  for again. OSCER 36487273 (fit_glm Poisson on BACI, 158 shards): IRLS iteration 1's last
+  shards ran 15+ min, adaptive scaling released the idle workers after `idle_minutes`, and the
+  next iteration would have waited ~30 min in the queue for them, at each of ~20 iterations.
+  Workers that retire at their lifetime are still replaced, the IO ceiling still caps the
+  pool, and idle workers go `idle_minutes` after the call returns, as before. `ex.keep_pool()`
+  (also `dfeols.keep_pool(ex)`) holds it across several calls. fit_glm's and lpm_dthazard's
+  holds count the work as lasting past each inner fit's progress report, so replace-ahead
+  still asks for replacements of workers retiring near the end of one IRLS iteration.
 - Progress lines name stages in words: `demean + X'X` (was `round1`), `FE solve step N`
   (`cgN`), `residuals + SEs` (`round2`), and in sessions `partial out <column>`,
   `SEs (cluster sums)` and `cross-products`, and `hazard sample` and `cell sums`; the CG note reads

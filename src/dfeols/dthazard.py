@@ -35,7 +35,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from .executors import SerialExecutor
+from .executors import SerialExecutor, holds_pool
 from .formula import Term, _term, fe_components, parse
 from .lock import DirLock
 from .prep import META, Dataset, remove_dir
@@ -420,6 +420,7 @@ COMPARISON_ROLES = {
 ROLE_FILE = {"iv": "result", "first_differences": "fd", "pooled_ols": "ols"}
 
 
+@holds_pool(open_ended=True)
 def lpm_dthazard(
     ds: Dataset | str,
     formula: str,

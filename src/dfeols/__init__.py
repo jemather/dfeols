@@ -7,7 +7,7 @@ import logging as _logging
 from .cluster import executor
 from .dthazard import lpm_dthazard
 from .estimate import build_plan, fit
-from .executors import DaskExecutor, SerialExecutor
+from .executors import DaskExecutor, SerialExecutor, keep_pool
 from .glm import fit_glm
 from .lock import LockedError
 from .planner import plan
@@ -29,6 +29,7 @@ __all__ = [
     "build_plan",
     "plan",
     "executor",
+    "keep_pool",
     "profile",
     "LockedError",
     "write_collection",

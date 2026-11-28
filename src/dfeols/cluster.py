@@ -381,6 +381,8 @@ def executor(
             interval=f"{interval}s",
             wait_count=wait,
         )
+        # innermost, so replace-ahead and the IO ceiling see the held target as adapt's own
+        _pool_hold(cl)
         if w.get("replace_ahead", True):
             _replace_ahead(cl, w["max_workers"], 60 * float(w.get("queue_wait_minutes", 30)),
                            max_spares=w.get("replace_ahead_max"),
@@ -749,8 +751,12 @@ def _replace_ahead(cl, max_workers: int, prior_wait: float, clock=time.time,
                     del st[d][x]
             wl = progress.WORK_LEFT
             # None (no run reporting, or its total not known yet, e.g. in the singleton passes)
-            # counts as work to come
+            # counts as work to come; so does a driver that runs more fits after this one
+            # (PoolHold.open_ended: fit_glm's IRLS iterations each report only their own fit)
+            hold = getattr(cl, "dfeols_pool_hold", None)
             work_left = wl[1] - (now - wl[0]) if wl and wl[1] is not None and now - wl[0] < 600 else None
+            if hold is not None and hold.open_ended:
+                work_left = None
             waiting = [now - st["planned"][x] for x in plan - seen if x in st["planned"]]
             pending = max(waiting, default=0.0)  # the oldest worker still in the queue
             lead = queue_lead(st["waits"], prior_wait, life, pending)
@@ -789,6 +795,87 @@ def _replace_ahead(cl, max_workers: int, prior_wait: float, clock=time.time,
 
     ad.safe_target = safe_target
     cl.dfeols_replace_ahead = st
+
+
+class PoolHold:
+    """Keep the workers a multi-pass driver asked for while it runs (DaskExecutor.keep_pool).
+
+    Adaptive scaling releases a worker that has been idle `idle_minutes`. In one pass's tail
+    (fewer tasks left than workers) the idle ones go, and the next pass waits in the queue for
+    them again. OSCER 36487273 (2026-11-28, fit_glm Poisson on BACI, 158 shards): IRLS iteration
+    1's last few shards ran 15+ min, the pool fell from 17 to 14 and on, while the replacements
+    then waited ~30 min in the queue, and fit_glm runs ~20 such iterations.
+
+    While a hold is in place, adapt's target is at least the highest it has been since the
+    outermost hold began (`peak`, within max_workers as adapt's own is), so the pool keeps
+    the size the fit's busiest pass wanted, between passes and across the fits of a driver
+    such as fit_glm. Workers that leave at their lifetime are replaced as before (the target
+    still counts them); the IO ceiling still clips it (PoolCeiling.clip: never refills above
+    the ceiling). When the last hold ends, `peak` is forgotten and idle workers are released
+    after `idle_minutes` again.
+
+    A hold is `open_ended` when the driver runs more fits than the current progress report
+    knows of (fit_glm, lpm_dthazard, a caller's own `keep_pool()`): replace-ahead then counts
+    the work as lasting, instead of letting retiring workers go at the end of one IRLS fit."""
+
+    def __init__(self):
+        self.holds: list[bool] = []  # one per active hold: open_ended
+        self.peak = 0
+        self.held = 0  # workers above adapt's own target on the last tick, for the log
+
+    @property
+    def active(self) -> bool:
+        return bool(self.holds)
+
+    @property
+    def open_ended(self) -> bool:
+        return any(self.holds)
+
+    def enter(self, open_ended: bool = False) -> None:
+        self.holds.append(bool(open_ended))
+
+    def exit(self) -> None:
+        if self.holds:
+            self.holds.pop()
+        if not self.holds:
+            if self.held:
+                log.info("cluster: the fit is done; idle workers are released again after idle_minutes")
+            self.peak, self.held = 0, 0
+
+    def target(self, n: int) -> int:
+        """Adapt's target `n` under the hold."""
+        if not self.holds:
+            return n
+        self.peak = max(self.peak, int(n))
+        held = self.peak - n
+        if held > 0 and not self.held:
+            log.info("cluster: keeping %d idle worker(s) between passes (adapt alone wants %d of %d); "
+                     "the fit has more passes to run", held, n, self.peak)
+        self.held = max(held, 0)
+        return max(n, self.peak)
+
+
+def _pool_hold(cl) -> PoolHold | None:
+    """Install a PoolHold on an adaptive cluster (`cl.dfeols_pool_hold`), wrapping adaptive
+    scaling's target. Install it before replace-ahead and the IO ceiling, which wrap it."""
+    ad = getattr(cl, "_adaptive", None)
+    if ad is None or not hasattr(ad, "safe_target"):
+        log.warning("cluster: cannot hold the pool between passes (no adaptive scaling)")
+        return None
+    hold = PoolHold()
+    orig = ad.safe_target
+
+    async def safe_target():
+        n = await orig()
+        try:
+            return hold.target(n)
+        except Exception as e:  # noqa: BLE001 (never take adaptive scaling down)
+            log.warning("cluster: holding the pool failed: %r", e)
+            return n
+
+    ad.safe_target = safe_target
+    cl.dfeols_pool_hold = hold
+    return hold
 
 
 def _progress_passes() -> dict | None:

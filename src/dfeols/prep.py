@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
+from .executors import holds_pool
 from .formula import fe_column, fe_components, parse
 from .rowhash import ALGORITHM as ROWSET
 from .rowhash import column_bits, hexdigest, rowset
@@ -243,6 +244,7 @@ def source_info(source, checksum: bool = True) -> dict:
     return info
 
 
+@holds_pool(open_ended=False)
 def prep(
     source,
     *,

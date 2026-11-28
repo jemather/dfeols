@@ -22,7 +22,7 @@ from scipy.linalg import cho_factor, cho_solve
 
 from . import iv as _iv
 from . import rowhash
-from .executors import Reduce, SerialExecutor
+from .executors import Reduce, SerialExecutor, holds_pool
 from .formula import fe_components, parse
 from .linalg import absorbed, collinear_keep, reference_ss, solve_spd
 from .prep import Dataset
@@ -1541,6 +1541,7 @@ def _record_timing(res, plan, ds, executor, acc, sing, cells, f) -> None:
         log.debug("fit: timing not recorded", exc_info=True)
 
 
+@holds_pool(open_ended=False)
 def fit(
     ds: Dataset | str,
     formula: str,

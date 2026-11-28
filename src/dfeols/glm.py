@@ -51,6 +51,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
+from .executors import holds_pool
 from .formula import parse
 
 log = logging.getLogger(__name__)
@@ -364,6 +365,7 @@ def _plan(label, family, fam, y, fes, ds, executor, tol, maxiter, separation, dr
 
 
 # ---------------------------------------------------------------------------- driver
+@holds_pool(open_ended=True)
 def fit_glm(
     ds,
     formula: str,

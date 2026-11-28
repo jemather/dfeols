@@ -21,6 +21,8 @@ interface (map over shards, reduce on the coordinator, broadcast back).
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import logging
 import os
 import time
@@ -30,6 +32,40 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 log = logging.getLogger("dfeols")
+
+
+@contextlib.contextmanager
+def keep_pool(executor, open_ended: bool = True):
+    """Keep `executor`'s workers while the block runs, though they idle between passes or
+    fits (cluster.PoolHold); released as usual after the block. A no-op for executors without
+    an adaptive pool (SerialExecutor, a plain Client, a held session pool).
+
+    `open_ended` (the default for a caller's own block): more fits follow than any one fit's
+    progress report knows of, so workers about to retire are replaced ahead. Holds nest."""
+    hold = getattr(getattr(executor, "cluster", None), "dfeols_pool_hold", None)
+    if hold is None:
+        yield
+        return
+    hold.enter(open_ended)
+    try:
+        yield
+    finally:
+        hold.exit()
+
+
+def holds_pool(open_ended: bool):
+    """Decorator for a multi-pass driver taking `executor=`: its pool is kept while it runs
+    (keep_pool)."""
+
+    def deco(f):
+        @functools.wraps(f)
+        def g(*args, **kw):
+            with keep_pool(kw.get("executor"), open_ended=open_ended):
+                return f(*args, **kw)
+
+        return g
+
+    return deco
 
 
 @dataclass
@@ -550,6 +586,12 @@ class DaskExecutor:
         # first of the two to finish counts (_Feeder.stragglers). 0 turns copies off
         self.copy_after_s = float(os.environ.get("DFEOLS_COPY_AFTER_S", "30"))
         self.copy_factor = float(os.environ.get("DFEOLS_COPY_FACTOR", "4"))
+
+    def keep_pool(self, open_ended: bool = True):
+        """Context manager: keep this executor's workers while the block runs, between its
+        fits too (executors.keep_pool). fit, fit_glm, lpm_dthazard and prep hold the pool
+        themselves; use this around several calls in a row."""
+        return keep_pool(self, open_ended)
 
     def slots(self):
         try:
