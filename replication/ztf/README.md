@@ -93,10 +93,10 @@ Checks (valiant, 2026-11-27):
   validation dataset for dfeols, not a calibration study (decision 2026-11-27).
 - Exposures and visits from observation time (decision 2026-11-28). On base pixel 6 the hmjd
   definitions broke: fields 525 and 526 take exposures 10-20 s apart, so the 22 s gap merged 4,457
-  pairs of quadrant-exposures (mixed clrcoeff, 0.7% of detections), and the light-time correction
+  pairs of quadrant-exposures (mixed clrcoeff, 0.17% of detections), and the light-time correction
   varies across the focal plane by more than the gap between back-to-back exposures, so the 3 min
-  visits chained up to ~220 telescope exposures (59% of detections in visits holding two exposures
-  of one quadrant). `build.py` now removes that correction first (`obs_mjd`) and uses 5 s gaps for
+  visits chained up to ~220 telescope exposures (14.3% of detections in visits holding two
+  exposures of one quadrant). `build.py` now removes that correction first (`obs_mjd`) and uses 5 s gaps for
   both. On base pixel 6: 4,502,947 quadrant-exposures, spread at most 0.9 s, no 2-10 s gaps,
   clrcoeff constant in every one; 105,852 visits, at most 64 quadrants (one focal plane), spread at
   most 1.1 s, never two exposures of one quadrant. The build stops if either check fails.
@@ -105,6 +105,6 @@ Checks (valiant, 2026-11-27):
   partitions (88k rows per 34M detections), then one partition at a time. On the dial-in partition
   it reproduces the in-memory build exactly except `cc_loo`/`z_gr`, now summed in float64 (they
   moved by <= 2.6e-7 relative; S8 unchanged to the printed digits).
-- Middle step (decision 2026-11-27): HEALPix base pixel 6, 660 partitions, 2.77e9 detections
-  (the 1e10 estimate assumed the dial-in's 40.6 per light curve; RA ~135-225, Dec -42..+42;
-  includes the dial-in pixel and northern fields), fitted on OSCER.
+- Middle step (decision 2026-11-27): HEALPix base pixel 6, 660 partitions, 11,362,937,471
+  detections (RA ~135-225, Dec -42..+42; includes the dial-in pixel and northern fields), fitted
+  on OSCER.

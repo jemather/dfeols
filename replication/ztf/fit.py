@@ -12,6 +12,11 @@ OLS is attenuated because clrcoeff is fitted per quadrant-exposure and much of i
 fitting noise; the IV specs instrument it with the other quadrants' clrcoeff in the same visit
 (see build.py). On the dial-in partition: OLS -0.57, weighted IV -1.04 (0.026); README.md.
 
+On OSCER, from a dataset folder that ships this file (e.g. outbox ztf_base6_v1):
+
+    dfeols submit --profile oscer <folder>/fit.py -- --data '<folder>/data/*.parquet' --root <scratch dir> \
+        --partition objectid
+
 --partition fieldid nests every FE inside shards; objectid puts the exposure FE across shards
 (solved by CG), a check that the answer does not depend on sharding.
 """
@@ -20,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 
 import dfeols
@@ -47,7 +53,11 @@ def main() -> None:
     ap.add_argument("--data", required=True)
     ap.add_argument("--root", required=True, help="shards and work directories go here")
     ap.add_argument("--partition", default="fieldid")
-    ap.add_argument("--profile", default=None, help="dfeols site profile; omit to run serially")
+    ap.add_argument(
+        "--profile",
+        default=os.environ.get("DFEOLS_PROFILE"),
+        help="dfeols site profile (default $DFEOLS_PROFILE, set by dfeols submit); omit to run serially",
+    )
     ap.add_argument("--only", default=None, help="comma-separated spec ids")
     ap.add_argument("--target-rows", type=int, default=2_000_000)
     ap.add_argument("--out", default=None, help="results JSON (default <root>/results_<partition>.json)")
