@@ -20,7 +20,11 @@ gathered on the coordinator but each shard's deviance.
 Before the first iteration, rows in FE groups whose outcome never varies are dropped
 (separation: a Poisson group with y = 0 throughout, a binary one with all 0 or all 1; their
 FE runs to -inf/+inf and their rows carry no information), repeated until no group changes,
-as ppmlhdfe and fixest do. Regressor-induced separation is not checked.
+as ppmlhdfe and fixest do. Each shard runs that loop to convergence itself for the FEs nested in
+the partition (their groups are all in the shard) and sends back only the levels it dropped;
+FEs that cross partitions go through the coordinator, a pass at a time, and the shards settle
+the nested ones again after each. With every FE nested it is one pass. Regressor-induced
+separation is not checked.
 
 Standard errors are those of the converged weighted fit: its bread is (X~' W X~)^-1 and its
 CRV1 / HC1 meat is built from w * (z - eta) = (y - mu) mu' / V, the GLM score, so the
@@ -59,6 +63,7 @@ log = logging.getLogger(__name__)
 Z, W, ETA = "_glm_z", "_glm_w", "_glm_eta"
 MAX_HALVINGS = 20
 _WARM = True  # IRLS warm start of the local demeaning (tests switch it off to compare)
+_LOCAL_SEPARATION = True  # separation over FEs nested in the partition within each shard (tests compare)
 
 
 @dataclass(frozen=True)
@@ -126,12 +131,14 @@ FAMILIES = {"poisson": POISSON, "cloglog": CLOGLOG}
 
 
 # ---------------------------------------------------------------------------- shard tasks
-def shard_glm_init(sid: int, files: list[str], spec: dict) -> dict:
+def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = None) -> dict:
     """One pass over a shard's raw rows (the order dfeols's loader reads them in).
 
     mode "scan": per FE, the alive rows' levels with their outcome sums and counts
     (sparse), for the separation check. mode "write": the first working columns z0, w0
-    (null on rows that are missing, invalid or separated) as the shard's sidecar."""
+    (null on rows that are missing, invalid or separated) as the shard's sidecar. `mine`: this
+    shard's own dropped levels of FEs nested in the partition (spec["local"]), on top of
+    spec["dead"]; in scan mode the shard settles those FEs itself (_separate_local)."""
     t0 = time.perf_counter()
     fam = FAMILIES[spec["family"]]
     cols = sorted(set([spec["y"], *spec["vars"], *spec["fes"]]))
@@ -162,14 +169,20 @@ def shard_glm_init(sid: int, files: list[str], spec: dict) -> dict:
     # float64, so an id >= 2**63 never matched its own (wrapped) entry in the dead list and the
     # separation loop never ended (baci_byz_v1 p1, OSCER job 36480215: 800+ passes, needs 14)
     ids = {c: df[c].to_numpy().astype(np.int64, copy=False) for c in spec["fes"]}
+    dead_all = {**spec["dead"], **(mine or {})}
     for c in spec["fes"]:
-        dead = spec["dead"].get(c)
+        dead = dead_all.get(c)
         if dead is not None and len(dead):
             alive &= ~np.isin(ids[c], dead)
-    out = {"shard": sid, "n": int(alive.sum()), "sum_y": float(y[alive].sum())}
+    local = [c for c in spec.get("local", ()) if c in ids] if spec["mode"] == "scan" else []
+    dead_local = _separate_local(ids, y, alive, local, fam.binary, spec.get("singletons", True)) if local else {}
+    out = {"shard": sid, "n": int(alive.sum()), "sum_y": float(y[alive].sum()), "n_valid": int(valid.sum())}
     if spec["mode"] == "scan":
+        out["dead_local"] = dead_local
         out["levels"] = {}
         for c in spec["fes"]:
+            if c in local:  # settled in this shard: only its dropped levels go back
+                continue
             codes = ids[c][alive]
             lv, inv = np.unique(codes, return_inverse=True)
             out["levels"][c] = (lv, np.bincount(inv, weights=y[alive]), np.bincount(inv))
@@ -188,6 +201,48 @@ def shard_glm_init(sid: int, files: list[str], spec: dict) -> dict:
         path.with_suffix(".parquet.tmp").replace(path)
     out["timing"] = {"total": time.perf_counter() - t0}
     return out
+
+
+def _bad_groups(S, C, binary: bool, singletons: bool):
+    """FE groups to drop, from their outcome sums S and row counts C: an outcome that never
+    varies (Poisson: all 0; binary: all 0 or all 1), and with `singletons` a group of one row."""
+    bad = (S <= 0) | ((S >= C) if binary else False)
+    if singletons:
+        bad |= C == 1
+    return bad
+
+
+def _separate_local(ids: dict, y, alive, local: list, binary: bool, singletons: bool) -> dict:
+    """The separation loop, run to convergence within one shard over the FEs nested in the
+    partition (`local`): each of their groups has all its rows in this shard, so this is the
+    same as the coordinator's loop over those FEs. Updates `alive` in place; returns each local
+    FE's dropped levels (int64). Dropping is monotone (a group bad on some rows stays bad on
+    fewer), so the order does not matter and the result is the same fixed point.
+
+    BACI BYZ p1 (786,687,380 rows, 158 shards, every FE nested): 10-14 passes of ~25-30 s each in
+    the coordinator, which gathered every shard's levels (~70M) and np.unique'd them."""
+    rows = np.flatnonzero(alive)
+    yy = y[rows]
+    keep = np.ones(len(rows), bool)
+    lvs, invs, dead = {}, {}, {}
+    for c in local:
+        lvs[c], invs[c] = np.unique(ids[c][rows], return_inverse=True)
+        dead[c] = np.zeros(len(lvs[c]), bool)
+    changed = True
+    while changed:
+        changed = False
+        for c in local:
+            inv = invs[c][keep]
+            L = len(lvs[c])
+            S = np.bincount(inv, weights=yy[keep], minlength=L)
+            C = np.bincount(inv, minlength=L)
+            bad = _bad_groups(S, C, binary, singletons) & (C > 0)
+            if bad.any():
+                dead[c] |= bad
+                keep &= ~bad[invs[c]]
+                changed = True
+    alive[rows[~keep]] = False
+    return {c: lvs[c][dead[c]] for c in local}
 
 
 def shard_glm_halve(sid: int, files: list[str], spec: dict) -> dict:
@@ -303,11 +358,16 @@ def _run(executor, fn, ds, args_of, prog, name, title, *, more=False, note=None)
     first status, '0/158 calibrating', and a header each time). `note(res)` goes on the pass's
     last row."""
     rows = {s["id"]: max(s["rows"], 1) for s in ds.shards}
+
+    def args(sid):  # args_of gives the task's spec, or (spec, more args)
+        a = args_of(sid)
+        return a if isinstance(a, tuple) else (a,)
+
     prog.add_stage(name, rows, title=title)
     prog.more = more
     prog.start(name)
     res = {}
-    tasks = [(s["id"], rows[s["id"]], (s["id"], ds.shard_paths(s), args_of(s["id"]))) for s in ds.shards]
+    tasks = [(s["id"], rows[s["id"]], (s["id"], ds.shard_paths(s), *args(s["id"]))) for s in ds.shards]
     executor.run(fn, tasks, lambda tid, r: res.__setitem__(tid, r), prog, name)
     if note is not None:
         prog.note = note(res)
@@ -316,7 +376,8 @@ def _run(executor, fn, ds, args_of, prog, name, title, *, more=False, note=None)
     return res
 
 
-def _plan(label, family, fam, y, fes, ds, executor, tol, maxiter, separation, drop_singletons, last) -> str:
+def _plan(label, family, fam, y, fes, ds, executor, tol, maxiter, separation, drop_singletons, last,
+          local=False, all_local=False) -> str:
     from .progress import fmt_td, plan_text, plural
 
     try:
@@ -332,11 +393,14 @@ def _plan(label, family, fam, y, fes, ds, executor, tol, maxiter, separation, dr
     items: list = [data]
     if separation:
         never = "is 0 throughout" if not fam.binary else "never varies (all 0 or all 1)"
-        t = (
-            f"separation: passes over the shards dropping FE groups whose outcome {never}"
-            + (" and singleton groups" if drop_singletons else "")
-            + ", until a pass drops nothing"
-        )
+        what = f"FE groups whose outcome {never}" + (" and singleton groups" if drop_singletons else "")
+        if all_local:
+            t = (f"separation: one pass over the shards, each dropping {what} until none is left "
+                 "(every FE is nested in the partition, so each shard settles its own groups)")
+        else:
+            t = f"separation: passes over the shards dropping {what}, until a pass drops nothing"
+            if local:
+                t += " (FEs nested in the partition are settled within each shard on every pass)"
         if last and last.get("separation_passes"):
             t += (
                 f" (the last run took {last['separation_passes']} passes and dropped "
@@ -472,11 +536,23 @@ def fit_glm(
     drop_singletons = fit_kw.get("drop_singletons", True)
     dead: dict[str, np.ndarray] = {c: np.zeros(0, np.int64) for c in fes}
     passes, n0, n_prev = 0, None, None
-    spec = {"family": family, "y": y, "vars": xvars, "fes": fes, "dead": dead, "mode": "scan", "subset": subset}
     fe_names = [t.base for t in f.fe_terms]
+    # FEs nested in the partition: each shard runs the loop over them to convergence itself and
+    # sends back only the levels it dropped, kept per shard (no other shard has those groups)
+    local = [ds.fes[t.base]["column"] for t in f.fe_terms if ds.fes[t.base].get("nested_in_partition")]
+    local = list(dict.fromkeys(local)) if separation and _LOCAL_SEPARATION else []
+    glob = [c for c in dict.fromkeys(fes) if c not in local]
+    dead_local: dict[int, dict[str, np.ndarray]] = {}
+    spec = {"family": family, "y": y, "vars": xvars, "fes": fes, "dead": dead, "mode": "scan", "subset": subset,
+            "local": local, "singletons": drop_singletons}  # fmt: skip
+
+    def spec_of(sid, base=None):  # one shared spec (scattered once if large) and the shard's own levels
+        return (base or spec, dead_local.get(sid, {}))
+
     plan = _plan(
-        label, family, fam, y, fe_names, ds, executor, tol, maxiter, separation, drop_singletons, last
-    )
+        label, family, fam, y, fe_names, ds, executor, tol, maxiter, separation, drop_singletons, last,
+        local=bool(local), all_local=bool(local) and not glob,
+    )  # fmt: skip
     log.info("%s", plan)
     from .progress import Progress, fmt_td
 
@@ -486,13 +562,13 @@ def fit_glm(
     while True:
         passes += 1
         res = _run(
-            executor, shard_glm_init, ds, lambda sid: spec, prog, f"separation{passes}",
+            executor, shard_glm_init, ds, spec_of, prog, f"separation{passes}",
             f"separation pass {passes}", more=separation,
             note=lambda res: f"{sum(r['n'] for r in res.values()):,} rows left",
         )  # fmt: skip
         n_alive = sum(r["n"] for r in res.values())
-        if n0 is None:
-            n0 = n_alive
+        if n0 is None:  # before any drop (pass 1 already settled the local FEs in each shard)
+            n0 = sum(r.get("n_valid", r["n"]) for r in res.values())
         elif n_alive >= n_prev:  # the last pass dropped groups, so rows must have gone
             raise RuntimeError(
                 f"fit_glm: separation pass {passes} removed no rows ({n_alive:,} alive) after groups "
@@ -502,15 +578,21 @@ def fit_glm(
         changed = False
         if not separation:
             break
-        for c in fes:
+        for sid, r in res.items():
+            for c, lv in r.get("dead_local", {}).items():
+                if len(lv):
+                    have = dead_local.setdefault(sid, {}).get(c)
+                    dead_local[sid][c] = lv if have is None else np.union1d(have, lv)
+        # each shard is settled over the local FEs given `dead`; only the crossing FEs can drop
+        # more, and then the shards settle the local ones again on the next pass
+        for c in glob:
             lv = np.concatenate([r["levels"][c][0] for r in res.values()])
             sy = np.concatenate([r["levels"][c][1] for r in res.values()])
             ct = np.concatenate([r["levels"][c][2] for r in res.values()])
             u, inv = np.unique(lv, return_inverse=True)
             S, C = np.bincount(inv, weights=sy), np.bincount(inv, weights=ct)
-            bad = (S <= 0) | ((S >= C) if fam.binary else False)
-            if drop_singletons:  # in the same loop, so a singleton drop that leaves an all-zero group is caught (as fixest)
-                bad |= C == 1
+            # singletons in the same loop, so a singleton drop that leaves an all-zero group is caught (as fixest)
+            bad = _bad_groups(S, C, fam.binary, drop_singletons)
             if bad.any():
                 dead[c] = np.union1d(dead[c], u[bad])
                 changed = True
@@ -522,7 +604,7 @@ def fit_glm(
     log.info("fit_glm %s: %s rows, %s dropped as separated (%d passes, %s)", label, f"{n_alive:,}",
              f"{n0 - n_alive:,}", passes, fmt_td(time.time() - t0))  # fmt: skip
     wspec = dict(spec, mode="write", ybar=ybar, out=str(sides[0]))
-    _run(executor, shard_glm_init, ds, lambda sid: wspec, prog, "glm_init", "working columns")
+    _run(executor, shard_glm_init, ds, lambda sid: spec_of(sid, wspec), prog, "glm_init", "working columns")
 
     zf = f"{Z} ~{rhs}|{fe_part}" if fe_part else f"{Z} ~{rhs}"
     dev_prev, it, converged, r, history, halvings = None, 0, False, None, [], []

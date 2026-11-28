@@ -37,6 +37,13 @@ break the API).
   `<label>:it1`, `<label>:it2`, ... (`label=`, default `glm_<family>`; was the spec hash).
   `Progress.quiet`: no printed row at a stage change, every 5% or a stage's end, only the live
   line, the heartbeat and a change in waiting for workers.
+- fit_glm's separation check runs within each shard, to convergence, for the FEs nested in the
+  partition, and sends back only the levels it dropped; crossing FEs are still checked in the
+  coordinator, a pass at a time. With every FE nested it takes one pass. BACI BYZ p1
+  (786,687,380 rows, 158 shards, every FE nested): 10-14 passes of ~25-30 s each in the
+  coordinator, which gathered every shard's ~70M levels; now one pass of a few seconds a shard
+  on the workers (3.4 s for a 5M-row shard with 3 FEs on valiant). Same rows, coefficients and
+  SEs as before.
 - `fit`, `fit_glm`, `lpm_dthazard` and `prep` keep their worker pool while they run
   (`cluster.PoolHold`): adaptive scaling's target stays at the highest it reached since the
   call began, so workers idle in one pass's tail or between passes aren't released and asked

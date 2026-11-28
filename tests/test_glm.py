@@ -217,3 +217,96 @@ def test_plan_and_one_progress_for_the_glm_passes(ds, tmp_path, caplog):
         dfeols.fit_glm(ds, "cnt ~ feat + posts | spell + week", **kw)
     plan = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("fit_glm pois: plan"))
     assert "the last run took" in plan and "iterations" in plan and "the last run of this model" in plan, plan
+
+
+def _chains(seed=7, na=150):
+    """Groups of a (the partition) with b nested in a (a^b) and c crossing them. Separation
+    comes in chains: in a < 30, a^b = (a, 9) is a singleton holding the group's only y > 0, so
+    once it goes the rest of a is all zeros; a in [30, 40) has y = 0 throughout; c = 99 is a
+    crossing singleton whose drop leaves its row's a^b group a singleton in turn."""
+    rng = np.random.default_rng(seed)
+    a = np.repeat(np.arange(na), 6)
+    b = np.tile([0, 0, 1, 1, 2, 9], na)
+    c = rng.integers(0, 5, size=len(a))
+    x = rng.normal(size=len(a))
+    y = 1.0 + rng.poisson(np.exp(0.3 * x))
+    y[(a < 30) & (b != 9)] = 0.0
+    y[(a >= 30) & (a < 40)] = 0.0
+    b[(a == 50) & (b == 2)] = 3  # rows (50, 3) and (50, 2) singletons of a^b...
+    c[np.flatnonzero((a == 60) & (b == 2))[0]] = 99  # ...and a crossing singleton
+    yb = (y > np.median(y)).astype(float)
+    yb[(a >= 100) & (a < 110)] = 1.0  # all-1 groups for the binary family
+    return pl.DataFrame({"a": a, "b": b, "c": c, "x": x, "y": y, "yb": yb})
+
+
+@pytest.mark.parametrize("hashed", [False, True])
+@pytest.mark.parametrize(
+    "fml,family,one_pass",
+    [
+        ("y ~ x | a + a^b", "poisson", True),
+        ("yb ~ x | a + a^b", "cloglog", True),
+        ("y ~ x | a + a^b + c", "poisson", False),
+    ],
+)
+def test_separation_within_shards_equals_the_coordinator_loop(tmp_path, monkeypatch, hashed, fml, family, one_pass):
+    """FEs nested in the partition are separated within each shard, to convergence, and only
+    their dropped levels come back (BACI BYZ p1: 10-14 passes of ~25-30 s, all in the coordinator
+    gathering ~70M levels). Same rows, coefficients and SEs as the coordinator's loop; with every
+    FE nested it takes one pass, and crossing FEs still go through the coordinator."""
+    from dfeols import glm
+
+    df = _chains()
+    (tmp_path / "raw").mkdir()
+    df.write_parquet(tmp_path / "raw" / "p.parquet")
+    kw = dict(partition="a", fixed_effects=["a", "a^b", "c"], target_rows=200)
+    if hashed:
+        kw.update(executor=dfeols.SerialExecutor(), hash_levels=0)
+    ds = dfeols.prep(str(tmp_path / "raw" / "*.parquet"), shard_dir=tmp_path / "sh", **kw)
+    assert ds.fes["a^b"]["nested_in_partition"] and not ds.fes["c"]["nested_in_partition"]
+    assert len(ds.shards) > 3
+    fit = lambda w: dfeols.fit_glm(ds, fml, family, workdir=tmp_path / w, log_every=1e9, tol=1e-12)  # noqa: E731
+    r_local = fit("local")
+    monkeypatch.setattr(glm, "_LOCAL_SEPARATION", False)
+    r_coord = fit("coord")
+    gl, gc = r_local.options["glm"], r_coord.options["glm"]
+    assert r_local.N == r_coord.N and gl["separated_rows"] == gc["separated_rows"] > 0
+    assert (gl["separation_passes"] == 1) if one_pass else (gl["separation_passes"] <= gc["separation_passes"])
+    assert gc["separation_passes"] > 1
+    np.testing.assert_allclose(r_local.coef(), r_coord.coef(), rtol=1e-10)
+    np.testing.assert_allclose(r_local.vcov(), r_coord.vcov(), rtol=1e-8)
+    if not hashed and family == "poisson":
+        m = pf.fepois(fml, data=df.to_pandas(), iwls_tol=1e-12, fixef_tol=1e-13)
+        assert r_local.N == m._N
+        np.testing.assert_allclose(r_local.coef(), m.coef().to_numpy(), **TOL)
+
+
+def test_separate_local_against_a_brute_force_loop():
+    from dfeols.glm import _bad_groups, _separate_local
+
+    rng = np.random.default_rng(11)
+    n = 4000
+    ids = {"f": rng.integers(0, 600, n).astype(np.int64), "g": rng.integers(0, 900, n).astype(np.int64)}
+    y = np.where(rng.uniform(size=n) < 0.6, 0.0, rng.poisson(2.0, n).astype(float))
+    for binary in (False, True):
+        yy = (y > 0).astype(float) if binary else y
+        alive = rng.uniform(size=n) < 0.95
+        ref = alive.copy()
+        while True:  # the coordinator's rule, one FE at a time, on the whole rows
+            drop = np.zeros(n, bool)
+            for c in ids:
+                u, inv = np.unique(ids[c][ref], return_inverse=True)
+                bad = _bad_groups(np.bincount(inv, weights=yy[ref]), np.bincount(inv), binary, True)
+                drop[np.flatnonzero(ref)[bad[inv]]] = True
+            if not drop.any():
+                break
+            ref &= ~drop
+        got = alive.copy()
+        dead = _separate_local(ids, yy, got, ["f", "g"], binary, True)
+        assert (got == ref).all() and got.sum() < alive.sum()
+        # the dropped levels give the same rows back (as the write pass applies them), and each
+        # is one that lost all its rows (a level emptied by the other FE's drops is not listed)
+        again = alive & ~np.isin(ids["f"], dead["f"]) & ~np.isin(ids["g"], dead["g"])
+        assert (again == got).all()
+        for c in ids:
+            gone = np.setdiff1d(np.unique(ids[c][alive]), np.unique(ids[c][got]))
+            assert np.isin(dead[c], gone).all() and len(dead[c])
