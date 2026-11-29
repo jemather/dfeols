@@ -825,3 +825,93 @@ def test_run_retires_nothing_without_retire_at_pass():
         ex._pass_s["cg"] = 500.0
         ex.run(_task, [(0, 1, (0,))], lambda t, r: None, prog, "cg1")
         assert len(c.scheduler_info()["workers"]) == 2
+
+
+def _where_shared(i, big):
+    import time as _t
+
+    from distributed import get_worker
+
+    _t.sleep(0.05)
+    return {"w": get_worker().address, "x": float(big[0]) + i, "timing": {"total": 0.05}}
+
+
+def test_shared_argument_without_affinity_spreads_over_the_workers():
+    """A pass without affinity whose tasks share an argument over scatter_min_bytes (plan C's
+    round 2: lin2 with the crossing FEs' solution) goes through the feeder, each worker with
+    its own copy. Left to Dask, a task whose one dependency sits on one worker goes to that
+    worker (decide_worker: a single holder is the only candidate), and tasks with resources
+    are never root-ish, so D5 duration (36499181) ran all 4,427 round-2 tasks on one of 32
+    workers. Stealing off here, so the test does not depend on it to rebalance."""
+    import dask
+    import numpy as np
+
+    distributed = pytest.importorskip("distributed")
+    big = np.ones(300_000)  # over scatter_min_bytes
+    n = 24
+    with (
+        dask.config.set({"distributed.scheduler.work-stealing": False}),
+        distributed.LocalCluster(n_workers=3, threads_per_worker=2, processes=False,
+                                 resources={"MEMORY": 8e9}, dashboard_address=None) as lc,
+        distributed.Client(lc) as c,
+    ):
+        c.wait_for_workers(3)
+        ex = DaskExecutor(c, max_workers=3, tick=0.05, worker_memory=8e9)  # MEMORY, as on OSCER
+        got = {}
+        prog = Progress(None, label="t", every=1e9)
+        prog.add_stage("s", {i: 1 for i in range(n)})
+        prog.start("s")
+        prog.task_gb = 1.0
+        ex.run(_where_shared, [(i, 1, (i, big)) for i in range(n)], lambda t, r: got.setdefault(t, r), prog, "s")
+    assert {t: r["x"] for t, r in got.items()} == {i: 1.0 + i for i in range(n)}
+    assert len({r["w"] for r in got.values()}) == 3
+    assert ex._affinity == {}  # no placements recorded for a pass without affinity
+
+
+_R2_SEEN: set = set()
+
+
+def _round2_where(*args):
+    from distributed import get_worker
+
+    from dfeols import worker as _w
+
+    _R2_SEEN.add(get_worker().address)
+    return _w.shard_round2(*args)
+
+
+def test_plan_c_round2_spreads_over_the_workers(tmp_path, monkeypatch):
+    """Plan C's round 2 shares lin2 (the crossing FEs' solution) as one task, with no affinity:
+    it goes through the feeder, so its tasks run on every worker, not only the one holding
+    lin2 (D5 duration 36499181: 4,427 tasks on one of 32 workers). Stealing off, as nothing
+    should depend on it to rebalance."""
+    import dask
+    import polars as pl
+
+    import dfeols
+    from dfeols import estimate
+    from simdata import sim_panel
+
+    distributed = pytest.importorskip("distributed")
+    d = sim_panel().with_columns(cw=(pl.col("id_f") % 100) * 100 + pl.col("week"))
+    ds = dfeols.prep(
+        d, shard_dir=tmp_path / "s", partition="id_a", fixed_effects=["spell", "cw"], target_rows=1500
+    )
+    assert len(ds.shards) >= 8
+    monkeypatch.setattr(estimate, "shard_round2", _round2_where)
+    _R2_SEEN.clear()
+    with (
+        dask.config.set({"distributed.scheduler.work-stealing": False}),
+        distributed.LocalCluster(
+            n_workers=3, threads_per_worker=2, processes=False, resources={"MEMORY": 8e9},
+            dashboard_address=None,
+        ) as lc,
+        distributed.Client(lc) as c,
+    ):
+        c.wait_for_workers(3)
+        ex = DaskExecutor(c, max_workers=3, tick=0.05, worker_memory=8e9)  # tasks carry MEMORY, as on OSCER
+        ex.scatter_min_bytes = 1  # lin2 (only) goes as a shared task, as at scale; 0 would share plan2 too
+        res = dfeols.fit(ds, "eng ~ feat + posts | spell + cw", executor=ex, crossing_fe="iterate",
+                         log_every=1e9, level_space_gb=0, iter_tol=1e-10)
+    assert res.options["crossing_cg"]["steps"] > 0
+    assert len(_R2_SEEN) >= 2

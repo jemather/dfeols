@@ -331,6 +331,18 @@ The first release on PyPI. Late-task copies in round 1 and CG steps, row conditi
 
 ### Fixed
 
+- A pass whose tasks share a large argument (over `scatter_min_bytes`, 1 MiB) no longer runs
+  on one worker. Dask sends a task whose only dependency is held by one worker to that worker,
+  and tasks with the `MEMORY` resource are never root-ish, so all of them went to the worker
+  holding the shared argument unless work stealing moved them. On OSCER 36499181 (D5
+  duration), plan C's round 2 (its maps carry the crossing FEs' solution) ran all 4,427 tasks
+  on one of 32 workers, 4 at a time: 4,178 s against 207 s on 0.8.0. Exposed since the shared
+  task replaced broadcast scattering (2026-11-11). Such passes now go through the feeder, like
+  passes with affinity: tasks are handed to workers as they free up, each worker with its own
+  copy of the shared argument. Besides round 2, this covers singleton passes 2+ when the
+  crossing FEs have more than about 130k levels, a session's partial-out pass, and any other
+  pass with a large shared argument. Placements and paces of these passes are their own (CG
+  steps' are untouched), and late tasks aren't copied in them.
 - Progress rows keep their columns for the whole fit (OSCER 36513846, ZTF base 6: the header
   was reprinted and the columns shifted as CG steps were added). The `k/n` stage count is gone
   (CG steps are added as they run, so it read `8/9` with 57 steps to go); the stage column is

@@ -717,6 +717,14 @@ class DaskExecutor:
             )
         return out
 
+    def _shared_ids(self, tasks) -> set:
+        """ids of the arguments every task passes, of scatter_min_bytes or more."""
+        ids = None
+        for _tid, _rows, args in tasks:
+            mine = {id(a) for a in args if _nbytes(a) >= self.scatter_min_bytes}
+            ids = mine if ids is None else ids & mine
+        return ids or set()
+
     def _scatter_shared(
         self, tasks, run_id: str = "", spread: bool = False, workers: list | None = None
     ) -> dict:
@@ -736,12 +744,7 @@ class DaskExecutor:
 
         With `spread` (the tasks' workers are known), an argument of spread_min_bytes or more
         is also copied to every worker (_spread). {id(argument): (future, {worker: copy})}."""
-        if not tasks:
-            return {}
-        ids = None
-        for _tid, _rows, args in tasks:
-            mine = {id(a) for a in args if _nbytes(a) >= self.scatter_min_bytes}
-            ids = mine if ids is None else ids & mine
+        ids = self._shared_ids(tasks)
         if not ids:
             return {}
         shared = {id(a): a for a in tasks[0][2] if id(a) in ids}
@@ -784,8 +787,9 @@ class DaskExecutor:
         task to a worker without it. affinity_prune(affinity, {task id: worker}) runs on
         every worker after a run in which a task moved to another worker (_Feeder, or Dask
         stealing), so the old worker drops its stale copy (worker.iter_cache_keep). With
-        affinity and connected workers, tasks are submitted as workers free up (_Feeder),
-        at most queue_depth x a worker's threads at a time."""
+        connected workers and affinity, or a shared argument (_scatter_shared) and no
+        local_help, tasks are submitted as workers free up (_Feeder), at most queue_depth x a
+        worker's threads at a time, each with its worker's copy of the shared arguments."""
         import queue
         from concurrent.futures import ThreadPoolExecutor
 
@@ -801,8 +805,17 @@ class DaskExecutor:
         # every task given to a worker by the coordinator (and its worker's copy of the shared
         # block): a task left to Dask took the single root copy, so each miss fetched the
         # block from one worker again (36097628: ~2.5 min at the start of each pass)
-        threads = self._threads() if affinity else {}
-        feeder = _Feeder(ordered, where, threads, self.queue_depth, self._rates) if threads else None
+        # a pass without affinity whose tasks share a large argument goes through the feeder
+        # too: Dask sends a task whose one dependency is on one worker to that worker
+        # (decide_worker: the holders are the only candidates), and tasks with resources
+        # (MEMORY) are never root-ish, so all of them went to the worker holding the shared
+        # task. D5 duration (36499181): plan C's round 2 (lin2, the crossing FEs' solution) ran
+        # its 4,427 tasks on one of 32 workers, 4 at a time (4,178 s against 207 s on 0.8.0).
+        # Placements and paces are this run's own, and no late copies (these tasks write files)
+        fed = bool(affinity) or (not local_help and bool(self._shared_ids(ordered)))
+        threads = self._threads() if fed else {}
+        rates = self._rates if affinity else {}
+        feeder = _Feeder(ordered, where, threads, self.queue_depth, rates) if threads else None
         shared = self._scatter_shared(ordered, run_id, spread=feeder is not None, workers=sorted(threads))
         # finished futures arrive here from their done callbacks (run off the event loop), once
         # each: distributed.wait(FIRST_COMPLETED) over every pending future, called again after
@@ -1073,7 +1086,7 @@ class DaskExecutor:
                         feeder.workers(live)
                         for tid, w in feeder.fill():
                             submit(tid, w)
-                        if self.copy_after_s > 0 and not len(feeder) and len(per_row) >= 3:
+                        if affinity and self.copy_after_s > 0 and not len(feeder) and len(per_row) >= 3:
                             now = time.monotonic()
                             out = {
                                 futs[f]: (w, now - handed[futs[f]])
