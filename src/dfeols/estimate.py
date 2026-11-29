@@ -14,7 +14,6 @@ import os
 import shutil
 import time
 import uuid
-import warnings
 from pathlib import Path
 
 import numpy as np
@@ -27,7 +26,7 @@ from .executors import Reduce, SerialExecutor
 from .formula import fe_components, parse
 from .linalg import absorbed, collinear_keep, reference_ss, solve_spd
 from .prep import Dataset
-from .progress import Progress, fmt_td
+from .progress import Progress, fmt_td, warn_logged
 from .results import Result
 from .vcov import df_k as _df_k
 from .vcov import vcov_crv1, vcov_hetero, vcov_iid
@@ -947,8 +946,7 @@ def _crossing_cg(
             "A partition key that nests the largest crossing FE makes the system smaller "
             "(`dfeols plan` compares keys); level_space_gb raises the budget"
         )
-        log.warning(msg)
-        warnings.warn(msg, cx.SlowConvergenceWarning, stacklevel=3)
+        warn_logged(log, msg, cx.SlowConvergenceWarning, stacklevel=3)
     if level:
         diag = A.diagonal()
     elif blocks is not None:

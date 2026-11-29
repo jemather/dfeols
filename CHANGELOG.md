@@ -313,6 +313,10 @@ The first release on PyPI. Late-task copies in round 1 and CG steps, row conditi
 
 ### Fixed
 
+- The slow-convergence warning (crossing-FE system too large for the coordinator) prints
+  once, as its log line; it was printed again by Python's warnings module with the file and
+  source line. It is still raised as `SlowConvergenceWarning` for code that catches it.
+
 - A CG step's note (step, residual, tolerance, steps left) is on every printed line again,
   not only the first line of the step: a step runs for hours and `tail` shows the last lines
   (cellxgene H:L3). Between two steps, the line keeps naming the step just done instead of

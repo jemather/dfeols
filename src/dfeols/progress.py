@@ -201,11 +201,22 @@ def _draw_live(stream, text: str, stamp: bool = True):
 # warnings (SlowConvergenceWarning, ...) go straight to stderr, not through the handler:
 # a terminal's live line is erased first so a warning does not land on it
 _showwarning = warnings.showwarning
+# texts already logged by warn_logged: raised for code that catches them, not printed again
+_logged: set[str] = set()
 
 
-def _showwarning_clear(*args, **kwargs):
+def warn_logged(log: logging.Logger, msg: str, category: type[Warning], stacklevel: int = 2) -> None:
+    """Log `msg` as a warning and raise it as `category`, printing it once (the log line)."""
+    log.warning(msg)
+    _logged.add(msg)
+    warnings.warn(msg, category, stacklevel=stacklevel + 1)
+
+
+def _showwarning_clear(message, *args, **kwargs):
+    if str(message) in _logged:
+        return
     _clear_live()
-    _showwarning(*args, **kwargs)
+    _showwarning(message, *args, **kwargs)
 
 
 warnings.showwarning = _showwarning_clear

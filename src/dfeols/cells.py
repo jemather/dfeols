@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import logging
 import time
-import warnings
 
 import numpy as np
 import polars as pl
@@ -35,6 +34,7 @@ import scipy.sparse as sp
 
 from . import crossing as cx
 from .linalg import absorbed
+from .progress import warn_logged
 
 log = logging.getLogger("dfeols")
 
@@ -247,8 +247,7 @@ def absorb(
                 "each conjugate-gradient step is a product over the cells and convergence may be slow; "
                 "level_space_gb raises the budget"
             )
-            log.warning(msg)
-            warnings.warn(msg, cx.SlowConvergenceWarning, stacklevel=4)
+            warn_logged(log, msg, cx.SlowConvergenceWarning, stacklevel=4)
         solvers = None
         if blocks is not None and precond != "jacobi":
             solvers = [cx.BlockSolve(b, True, fe_names[i]) for b, i in zip(blocks, cross)]

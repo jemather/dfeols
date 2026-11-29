@@ -510,3 +510,27 @@ def test_quiet_prints_no_rows_at_stage_changes(tmp_path, caplog):
     with caplog.at_level(logging.INFO, logger="dfeols"):
         prog.tick(force=True)
     assert [r for r in caplog.records if r.getMessage().startswith("q ")], caplog.text
+
+
+def test_logged_warning_prints_once(caplog, capsys):
+    import warnings
+
+    from dfeols import progress as pr
+
+    class W(UserWarning):
+        pass
+
+    log = logging.getLogger("dfeols")
+    with caplog.at_level(logging.WARNING, logger="dfeols"):
+        with warnings.catch_warnings(record=True) as got:
+            warnings.simplefilter("always")
+            pr.warn_logged(log, "slow, once", W)
+        # still raised for code that catches it
+        assert [str(w.message) for w in got] == ["slow, once"] and got[0].category is W
+        # not caught: logged, and not printed a second time by the warnings module
+        with warnings.catch_warnings():
+            warnings.simplefilter("always")
+            warnings.showwarning = pr._showwarning_clear
+            pr.warn_logged(log, "slow, once", W)
+    assert [r.getMessage() for r in caplog.records].count("slow, once") == 2
+    assert "slow, once" not in capsys.readouterr().err
