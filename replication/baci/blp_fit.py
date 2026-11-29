@@ -66,7 +66,8 @@ def spec(name: str, h: int, last: int, extra: str | None = None) -> tuple[str, s
 def _spec(name: str, h: int, last: int) -> tuple[str, str]:
     win = f"t <= {last - h}"
     if name == "alltar":
-        return f"y{h} ~ dlv_l + dlt_l | {FE} | x{h} ~ x0", win
+        # at h = 0 the impulse instruments itself: OLS
+        return (f"y0 ~ x0 + dlv_l + dlt_l | {FE}" if h == 0 else f"y{h} ~ dlv_l + dlt_l | {FE} | x{h} ~ x0"), win
     sub = f"major == 0 & {win}"
     if name in CHECKS:
         sub += " & " + CHECKS[name].format(h=h)
