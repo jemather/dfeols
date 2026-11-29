@@ -1065,11 +1065,13 @@ def _crossing_cg(
         step["t"] = time.time()
         prog.extra_eta = None if left is None else left * dt
         prog.more = more or left is None
-        prog.note = f"solve step {it}: residual {rel.max():.1e}, stops at {tol:g}" + (
+        prog.note = f"step {it} residual {rel.max():.1e} (to {tol:g})" + (
             f", about {left} more steps" if left is not None else ""
         )
+        # a printed row each time the residual reaches a new power of ten, else the live line
+        prog.mark = str(int(np.floor(np.log10(max(min(hist), 1e-300)))))
         if it == 1 or it % (100 if level else 10) == 0:
-            log.info("fit %s: crossing-FE CG step %d, largest relative residual %.1e", label, it, rel.max())
+            log.debug("fit %s: crossing-FE CG step %d, largest relative residual %.1e", label, it, rel.max())
 
     # a pass per step can take hours: its state is kept after each step, and a rerun of the
     # same solve (same right-hand side, tolerance, preconditioner) resumes from it
@@ -2445,5 +2447,7 @@ def fit(
             log.info("fit %s: record %s", label, rpath)
         except Exception:  # the fit is done and saved; a record can be rewritten from result.json
             log.exception("fit %s: writing the estimation record failed", label)
-    log.info("fit %s: done in %s", label, fmt_td(res.seconds))
+    late, won = getattr(prog, "late_copies", (0, 0))
+    log.info("fit %s: done in %s%s", label, fmt_td(res.seconds),
+             f" ({late:,} late tasks copied to another worker; the copy finished first for {won:,})" if late else "")
     return res

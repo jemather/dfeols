@@ -41,6 +41,7 @@ from .site import Profile
 from .site import profile as load_profile
 
 log = logging.getLogger("dfeols")
+QUEUE_NOTE_S = 1800.0  # the 'worker has waited N min in the queue' line, at most this often
 
 THREAD_VARS = (
     "OMP_NUM_THREADS",
@@ -773,8 +774,15 @@ def _replace_ahead(cl, max_workers: int, prior_wait: float, clock=time.time,
                          else f"asking for replacements ahead again (at most {cap} at once)")
                 st["braked"] = brake
             if cap > st["cap"] and st["cap"]:
-                log.info("cluster: a worker has waited %.0f min in the queue: asking for replacements %.0f min "
-                         "ahead, at most %d at once", pending / 60, lead / 60, cap)
+                # the cap grows a step every few minutes while a worker waits (36513846: a line
+                # every ~4 min between the progress rows): printed the first time, then at most
+                # every QUEUE_NOTE_S
+                quiet = now - st.get("cap_said", -QUEUE_NOTE_S) < QUEUE_NOTE_S
+                (log.debug if quiet else log.info)(
+                    "cluster: a worker has waited %.0f min in the queue: asking for replacements %.0f min "
+                    "ahead, at most %d at once", pending / 60, lead / 60, cap)
+                if not quiet:
+                    st["cap_said"] = now
             st["cap"] = cap
             extra = 0 if brake else min(len(due), cap, max_workers)
             target = n + extra

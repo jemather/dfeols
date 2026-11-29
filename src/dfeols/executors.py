@@ -1100,17 +1100,21 @@ class DaskExecutor:
                 log.debug("%s: affinity prune failed: %r", stage, e)
         summ = diag.close()
         log.debug("%s %s: %s", stage, progress.label, summ)
-        if copied:
-            log.info(
+        if copied:  # summed over the fit for its last line (Progress.late_copies)
+            log.debug(
                 "%s %s: %d late tasks copied to another worker; the copy finished first for %d",
                 stage, progress.label, len(copied), n_won,
             )
+            lc = getattr(progress, "late_copies", None)
+            if lc is not None:
+                lc[0] += len(copied)
+                lc[1] += n_won
         if pool:
             sums = [
                 self._fetch(r, f"the sum of {stage}'s parts") if r is not None else None for r in pool.roots()
             ]
             reduce.done(sums[0] if reduce.trees == 1 else sums)
-            log.info(
+            log.debug(
                 "%s %s: parts summed on the workers in %d combines (%.0f s after the last task)",
                 stage,
                 progress.label,

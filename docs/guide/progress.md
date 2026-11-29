@@ -29,12 +29,24 @@ Each iteration is a weighted `fit` labelled `<label>:itN`, shown on the live lin
 covers that iteration only.
 
 The "last fit" notes come from the timings record (`timings.py`), when an earlier fit
-absorbed the same FEs on the same data. Then a row per milestone:
+absorbed the same FEs on the same data. Then a row per milestone, in columns that keep their
+widths for the whole fit:
 
 ```
-run             stage                   shards    rows  workers    rows/s  stage left  all left  done at
-cellxgene:H:L3  14/15 FE solve step 4  8911/27011  33.0%    23/40    29.33M     3:25:15  11:02:21    20:04  (1:58:01 at 40 workers)  solve step 3: residual 1.2e-04, stops at 1e-08, about 5 more steps
+run           stage                 shards    rows  workers    rows/s   stage left  all left    done at  at 40 workers
+4f6470f8bd9d  demean + X'X        1417/3209   44.2%    27/40    11.81M      0:05:03         -          -        0:03:13
+4f6470f8bd9d  FE solve step 12     716/3209   22.3%    31/40   113.24M      0:00:44   1:01:22      10:37        0:00:34  step 11 residual 3.1e-02 (to 1e-08), about 48 more steps
 ```
+
+A row is printed when a stage starts, every 5% of its rows (at least a minute apart), when it
+ends, when workers are waited for, and every 10 minutes; in between, the live line (the
+file's last line) moves. CG steps are short and may number hundreds, so they are one stage
+for this: a row when the residual reaches a new power of ten (and when the steps left are
+first estimated), not each step. `at 40 workers` is the stage's time left had all the
+workers come. Per-pass details (late tasks copied to another worker, the combines that sum
+the parts) are debug lines; the fit's `done in` line gives the late-task total. The cluster's
+"a worker has waited N min in the queue" line prints the first time and then at most every
+30 minutes.
 
 | Stage | What it does |
 |---|---|
@@ -50,9 +62,9 @@ cellxgene:H:L3  14/15 FE solve step 4  8911/27011  33.0%    23/40    29.33M     
 | `demean`, `partial out <column>` | a session's build or created variables |
 | `SEs (cluster sums)` | a session model's pass for robust or clustered SEs |
 
-While stages are still to come whose count is unknown (the singleton passes, and the CG
-steps until three steps give an estimate of the steps left), the row shows no stage count,
-and `all left` and `done at` show `-`. `status.json` names the stages `singletons1`,
+While stages are still to come whose number is unknown (the singleton passes, and the CG
+steps until three steps give an estimate of the steps left), `all left` and `done at` show
+`-`. A CG step or singleton pass starts at the previous one's rate, not `calibrating`. `status.json` names the stages `singletons1`,
 `round1`, `cgN` and `round2`.
 
 `dfeols status <run dir or shard dir> --watch 60` shows it from any login node.

@@ -331,6 +331,15 @@ The first release on PyPI. Late-task copies in round 1 and CG steps, row conditi
 
 ### Fixed
 
+- Progress rows keep their columns for the whole fit (OSCER 36513846, ZTF base 6: the header
+  was reprinted and the columns shifted as CG steps were added). The `k/n` stage count is gone
+  (CG steps are added as they run, so it read `8/9` with 57 steps to go); the stage column is
+  at least 20 wide; `at N workers` is a column, not a parenthesis. CG steps print a row when
+  the residual reaches a new power of ten, not every step; a step or singleton pass starts at
+  the previous one's rate instead of `calibrating`. The per-pass lines (late tasks copied,
+  parts summed in N combines) and the every-10-steps CG residual line are debug; the late-task
+  total is on the `done in` line. The cluster's queue-wait line prints at most every 30 min.
+
 - The slow-convergence warning (crossing-FE system too large for the coordinator) prints
   once, as its log line; it was printed again by Python's warnings module with the file and
   source line. It is still raised as `SlowConvergenceWarning` for code that catches it.

@@ -322,6 +322,12 @@ class Progress:
         self.running: dict[str, set[int]] = {}
         self.history: list[dict] = []  # (time, progress, ETA) per tick
         self.note = ""  # appended to the log line, e.g. the CG step and residual
+        # what decides a new printed row in place of the note, when the note changes too often
+        # (CG: the power of ten the residual has reached, not each step's residual)
+        self.mark: str | None = None
+        # late tasks copied to another worker over the fit, and how often the copy won
+        # (DaskExecutor; logged once in the fit's last line, not after every pass)
+        self.late_copies = [0, 0]
         # GB each task asks of its worker (DaskExecutor runs as many at once as fit its memory);
         # None: a whole worker, one task at a time (prep, and stages without an estimate)
         self.task_gb: float | None = None
@@ -408,12 +414,20 @@ class Progress:
         r1 = self.stages["round1"].rate() if "round1" in self.stages else None
         if r1 is None:  # round 1 came from a checkpoint: its rate as saved there
             r1 = self.round1_rate_prior
+        kind_rate: dict[str, float] = {}  # the latest measured rate of each repeated pass type
         for name in self.order:
             st = self.stages[name]
             rate = st.rate()
             projected = False
+            kind = stage_kind(name)
             if rate is None and name == "round2" and r1 is not None and self.stage2_prior_frac:
                 rate, projected = r1 * self.stage2_prior_frac, True
+            elif rate is None and kind in kind_rate:
+                # a CG step or singleton pass starts at the last one's rate: they cost the same
+                # per row (36513846 showed every CG step's first row as 'calibrating')
+                rate, projected = kind_rate[kind], True
+            elif rate is not None and kind != name:
+                kind_rate[kind] = rate
             thr = None if st.finished else st.throughput(now)
             if st.finished:
                 eta = 0.0
@@ -453,6 +467,7 @@ class Progress:
                     "settling": bool(
                         not st.finished
                         and st.settle
+                        and not projected
                         and len(st.done) < self.settle_frac * len(st.rows)
                         and (now - (st.started or now)) < SETTLE_MAX_S
                     ),
@@ -473,6 +488,7 @@ class Progress:
             "finish_time": _clock(now + total_eta) if total_known else None,
             "more_stages": bool(self.more),
             "note": self.note,
+            "mark": self.mark,
         }
 
     def line(self, snap: dict) -> str:
@@ -612,11 +628,15 @@ def milestone(snap: dict, now: float) -> dict:
         state = "calibrating"
     else:
         state = "running"
+    mark = snap.get("mark")
     return {
-        "stage": cur["stage"],
+        # a CG step is a short pass and there may be hundreds: the steps are one stage for
+        # printed rows, which come when the residual reaches a new power of ten (Progress.mark)
+        "stage": "cg" if stage_kind(cur["stage"]) == "cg" else cur["stage"],
         "state": state,
         "pct": float(cur["pct_rows"]),
-        "note": snap.get("note") or "",
+        "note": mark if mark is not None else (snap.get("note") or ""),
+        "known": snap.get("eta_total_seconds") is not None,
         "t": now,
     }
 
@@ -628,9 +648,11 @@ def milestone_due(m: dict, last: dict | None, now: float) -> bool:
     since = now - last["t"] if last is not None else 0.0
     return (
         last is None
-        or any(m[k] != last[k] for k in ("stage", "state", "note"))
-        or (m["pct"] - last["pct"] >= LOG_PCT and since >= MIN_GAP_S)  # all count from the
-        or since >= HEARTBEAT_S  # last line printed: a line at whichever comes first
+        or any(m[k] != last.get(k) for k in ("stage", "state", "note"))
+        # the CG steps left are first estimated (step 3): the first total time left
+        or (m["stage"] == "cg" and m.get("known") and not last.get("known"))
+        or (m["stage"] != "cg" and m["pct"] - last["pct"] >= LOG_PCT and since >= MIN_GAP_S)
+        or since >= HEARTBEAT_S  # all count from the last line printed: whichever comes first
     )
 
 
@@ -654,7 +676,8 @@ def stage_kind(name: str) -> str:
     return m.group(1) if m else name
 
 
-HEADER_EVERY = 10  # the column header repeats every this many status lines
+HEADER_EVERY = 20  # the column header repeats every this many status lines
+STAGE_WIDTH = 20  # the stage column's least width, so a run's rows line up as stages are added
 
 
 def _columns(snap: dict) -> list[tuple[str, str, str]]:
@@ -663,9 +686,9 @@ def _columns(snap: dict) -> list[tuple[str, str, str]]:
     stages = snap["stages"]
     i = _current(stages)
     cur = stages[i]
-    n = len(stages)
-    more = snap.get("more_stages")
-    wname = max(len(s.get("title") or s["stage"]) for s in stages)
+    # no 'k/n' stage count: CG steps are added as they run, so n kept changing (and the
+    # column's width with it; 36513846 showed '8/9 FE solve step 4' with 57 steps to go)
+    wname = max([STAGE_WIDTH] + [len(s.get("title") or s["stage"]) for s in stages])
     wn = len(str(max(s["tasks"] for s in stages)))
     mx = snap.get("max_workers")
     ww = len(str(mx or snap["workers"]))
@@ -678,15 +701,10 @@ def _columns(snap: dict) -> list[tuple[str, str, str]]:
     else:
         stage_left = fmt_td(eta)
     total = None if cur.get("settling") else snap["eta_total_seconds"]
-    return [
+    at_max = None if cur.get("settling") or cur["finished"] else cur.get("eta_seconds_at_max_workers")
+    cols = [
         ("run", snap["label"], "<"),
-        (
-            "stage",
-            f"{cur.get('title') or cur['stage']:<{wname}}"
-            if more
-            else f"{i + 1:>{len(str(n))}}/{n} {cur.get('title') or cur['stage']:<{wname}}",
-            "<",
-        ),
+        ("stage", f"{cur.get('title') or cur['stage']:<{wname}}", "<"),
         ("shards", f"{cur['tasks_done']:>{wn}}/{cur['tasks']:<{wn}}", ">"),
         ("rows", f"{float(cur['pct_rows']):.1f}%", ">"),
         ("workers", f"{snap['workers']:>{ww}}/{mx}" if mx else f"{snap['workers']}", ">"),
@@ -695,6 +713,9 @@ def _columns(snap: dict) -> list[tuple[str, str, str]]:
         ("all left", fmt_td(total) if total is not None else "-", ">"),
         ("done at", (None if cur.get("settling") else snap.get("finish_time")) or "-", ">"),
     ]
+    if mx and mx > 1:  # the stage's time left had all the workers come, a column of its own
+        cols.append((f"at {mx} workers", fmt_td(at_max) if at_max is not None and snap["workers"] < mx else "-", ">"))
+    return cols
 
 
 def _rows_per_sec(cur: dict, workers: int) -> str:
@@ -705,7 +726,7 @@ def _rows_per_sec(cur: dict, workers: int) -> str:
     return f"{rps * max(workers, 1) / 1e6:.2f}M" if rps else "-"
 
 
-_WIDTH = {"rows": 6, "rows/s": 8, "stage left": 10, "all left": 8, "done at": 9}
+_WIDTH = {"rows": 6, "rows/s": 8, "stage left": 11, "all left": 8, "done at": 9}
 
 
 def _render(snap: dict, header: bool) -> str:
@@ -717,14 +738,8 @@ def _render(snap: dict, header: bool) -> str:
             break
         out.append(f"{(h if header else v):{al}{w}}")
     line = "  ".join(out)
-    if not header:
-        cur = snap["stages"][_current(snap["stages"])]
-        at_max = None if cur.get("settling") else cur.get("eta_seconds_at_max_workers")
-        mx = snap.get("max_workers")
-        if at_max is not None and mx and snap["workers"] < mx:
-            line += f"  ({fmt_td(at_max)} at {mx} workers)"
-        if snap.get("note"):
-            line += f"  {snap['note']}"
+    if not header and snap.get("note"):
+        line += f"  {snap['note']}"
     return line.rstrip()
 
 

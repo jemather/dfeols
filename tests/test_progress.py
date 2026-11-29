@@ -79,11 +79,11 @@ def test_cg_steps_show_in_the_line(tmp_path):
     prog.task_done("cg1", 0, 0.5)
     prog.note, prog.extra_eta = "CG step 1, residual 3.1e-01 (tol 1e-10)", 600.0
     line = prog.line(prog.snapshot())
-    assert line.startswith("fit  2/3 cg1 ") and line.endswith("CG step 1, residual 3.1e-01 (tol 1e-10)")
+    assert line.split()[:2] == ["fit", "cg1"] and line.endswith("CG step 1, residual 3.1e-01 (tol 1e-10)")
     assert prog.snapshot()["eta_total_seconds"] >= 600
     prog.finish("cg1")  # between steps (cg2 not added yet): still cg1, not round 2 at 0%
     line = prog.line(prog.snapshot())
-    assert line.startswith("fit  2/3 cg1 ") and "CG step 1" in line, line
+    assert line.split()[:2] == ["fit", "cg1"] and "CG step 1" in line, line
     assert _cg_steps_left([1.0, 0.5, 0.2], 1e-10) is None  # too few steps
     assert _cg_steps_left([1e-1, 1e-2, 1e-3, 1e-4], 1e-10) == 6  # a decade a step
     assert _cg_steps_left([1e-4, 2e-4, 1e-4, 1e-4], 1e-10) is None  # stalled
@@ -91,7 +91,7 @@ def test_cg_steps_show_in_the_line(tmp_path):
 
 def test_status_lines_line_up_and_stay_short(tmp_path):
     """Successive lines of a run keep their columns under one header (padded fields) and fit
-    a terminal: run, stage k/n, shards, % rows, workers, rows/s, time left, finish clock. The
+    a log line: run, stage, shards, % rows, workers, rows/s, time left, finish clock. The
     header repeats every HEADER_EVERY lines and when the columns change."""
     from dfeols.progress import HEADER_EVERY, HeaderEvery, status_header
 
@@ -113,8 +113,9 @@ def test_status_lines_line_up_and_stay_short(tmp_path):
     for col in ("shards", "rows/s", "stage left"):  # each value ends where its header ends
         end = hdr.index(col) + len(col)
         assert all(ln[end - 1] != " " and (len(ln) == end or ln[end] == " ") for ln in lines), (hdr, lines)
-    assert all(len(ln) <= 100 for ln in lines + [hdr]), lines
-    assert lines[0].split()[:4] == ["eve2:all:r4", "1/2", "singletons1", "9/4355"]
+    assert all(len(ln) <= 125 for ln in lines + [hdr]), lines
+    assert lines[0].split()[:3] == ["eve2:all:r4", "singletons1", "9/4355"]
+    assert hdr.split()[-3:] == ["at", "40", "workers"]
     prog.set_slots(0, 40)
     assert "waiting for workers" in prog.line(prog.snapshot())
     every = HeaderEvery()
@@ -262,8 +263,8 @@ def test_singleton_passes_show_no_total(tmp_path):
     line = status_line(snap)
     assert "singletons pass 2" in line and "2/2" not in line, line
     assert snap["eta_total_seconds"] is None and snap["finish_time"] is None
-    vals = line.split("(")[0].split()  # without the "(... at 40 workers)" note
-    assert vals[-2:] == ["-", "-"] and vals[-3] != "-", line  # stage left shown; all left, done at not
+    vals = line.split()  # ..., stage left, all left, done at, at 40 workers
+    assert vals[-3:-1] == ["-", "-"] and vals[-4] != "-", line  # stage left shown; all left, done at not
     prog.tick(force=True)
     assert pm.WORK_LEFT[1] is None
     prog.more = False  # the rounds are added: a count and a total again
@@ -274,7 +275,7 @@ def test_singleton_passes_show_no_total(tmp_path):
     for i in range(10):
         prog.task_done("round1", i, 0.5)
     line = status_line(prog.snapshot())
-    assert "3/4 round1" in line, line
+    assert " round1 " in line, line
 
 
 def test_round2_prior_follows_round1_not_the_first_stage(tmp_path):
@@ -471,9 +472,9 @@ def test_a_fit_lists_its_plan_and_titles_its_stages(tmp_path, caplog):
         assert titles["round1"] == "demean + X'X" and titles["round2"] == "residuals + SEs"
         assert any(k.startswith("cg") and v.startswith("FE solve step ") for k, v in titles.items()), titles
         rows = [r.getMessage() for r in caplog.records if r.getMessage().startswith(st["label"] + "  ")]
-        assert any(r.split()[1:3] == ["demean", "+"] for r in rows), rows  # no '5/6': CG steps to come
-        last = rows[-1].split()  # round 2: steps done, the total and stage count are back
-        assert last[1].endswith(f"/{last[1].split('/')[0]}") and last[2:5] == ["residuals", "+", "SEs"], rows
+        assert any(r.split()[1:3] == ["demean", "+"] for r in rows), rows  # no stage count
+        last = rows[-1].split()  # round 2: all its shards done
+        assert last[1:4] == ["residuals", "+", "SEs"] and last[4].endswith(f"/{last[4].split('/')[0]}"), rows
         caplog.clear()
         with caplog.at_level(logging.INFO, logger="dfeols"):
             dfeols.fit(ds, "eng ~ feat | spell + cw", workdir=tmp_path / "b", **kw)
