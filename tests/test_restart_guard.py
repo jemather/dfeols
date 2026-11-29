@@ -174,3 +174,49 @@ def test_local_nanny_restarts_get_the_worker_replaced():
         while time.time() - t0 < 30 and not [w for w in cl.workers.values() if w is not old]:
             time.sleep(0.05)
         assert old not in cl.workers.values() and len(cl.workers) == 1
+
+
+def test_nanny_memory_kills_read_from_the_worker_log(tmp_path):
+    from dfeols.cluster import nanny_memory_kills
+
+    line = ("2026-11-28 18:44:46,235 - distributed.nanny.memory - WARNING - Worker tcp://10.251.85.0:45697 "
+            "(pid=2859902) exceeded 95% memory budget. Restarting...\n")
+    (tmp_path / "dfeols-worker-36496443.err").write_text("start\n" + line + "other\n" + line)
+    (tmp_path / "dfeols-worker-36496444.err").write_text("start\nKilled\n")
+    assert nanny_memory_kills(str(tmp_path), "36496443") == 2
+    assert nanny_memory_kills(str(tmp_path), "36496444") == 0
+    assert nanny_memory_kills(str(tmp_path), "999") == 0
+    assert nanny_memory_kills(None, "36496443") == 0
+    assert nanny_memory_kills(str(tmp_path), "36496443", tail=len(line) + 8) == 1  # only the tail
+
+
+def test_a_job_its_own_nanny_restarts_for_memory_is_left_alone():
+    """ZTF base6 S3 (OSCER 36494466): every restart was the nanny's memory limit, and the guard
+    excluded 6 healthy nodes as if other jobs had run them out of memory."""
+    cl = FakeCluster(["w0", "w1"])
+    nodes = {"100": "c880", "101": "c900"}
+    clock = [0.0]
+    asked = []
+
+    def kills(log_dir, jid):
+        asked.append(jid)
+        return 3 if jid == "100" else 0
+
+    async def go():
+        _restart_guard(cl, limit=3, window=1800, node_of=nodes.get, clock=lambda: clock[0],
+                       memory_kills=kills)
+        g = cl.plugins[0]
+        old = cl.workers["w0"]
+        for i in range(4):  # start + 3 restarts
+            clock[0] += 30
+            _register(g, "w0", f"tcp://a:{i}")
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if cl.dfeols_restart_guard["memory"]:
+                break
+        st = cl.dfeols_restart_guard
+        assert st["memory"] == 1 and st["cancelled"] == 0 and st["excluded"] == []
+        assert not old.closed and cl.options["job_extra_directives"] == ["--exclude=c922"]
+        assert asked == ["100"]
+
+    asyncio.run(go())

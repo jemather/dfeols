@@ -29,6 +29,7 @@ import ipaddress
 import logging
 import math
 import os
+import re
 import shlex
 import socket
 import subprocess
@@ -538,8 +539,29 @@ def restarts_due(times: list[float], now: float, limit: int, window: float) -> b
     return limit > 0 and sum(1 for t in times[1:] if now - t <= window) >= limit
 
 
+# the nanny's line when it restarts its worker past the memory limit (distributed.nanny.memory)
+_MEMORY_KILL = re.compile(rb"exceeded \d+% memory budget")
+
+
+def nanny_memory_kills(log_dir: str | None, job_id: str | None, tail: int = 4 << 20) -> int:
+    """How many times a worker job's own nanny restarted it for memory: its log's lines (the
+    last `tail` bytes of ``<log_dir>/*-<job_id>.err``, dask-jobqueue's names). 0 if unknown."""
+    if not log_dir or not job_id:
+        return 0
+    n = 0
+    for f in Path(log_dir).glob(f"*-{job_id}.err"):
+        try:
+            with open(f, "rb") as fh:
+                fh.seek(max(f.stat().st_size - tail, 0))
+                n += len(_MEMORY_KILL.findall(fh.read()))
+        except OSError:
+            pass
+    return n
+
+
 def _restart_guard(cl, limit: int = 3, window: float = 1800.0, node_of=_slurm_node,
-                   max_excluded: int | None = None, clock=time.time) -> None:
+                   max_excluded: int | None = None, clock=time.time,
+                   memory_kills=nanny_memory_kills) -> None:
     """Cancel a worker job whose Dask process keeps getting killed and restarted by its nanny, and,
     on Slurm, keep this fit's later worker jobs off its node.
 
@@ -550,19 +572,34 @@ def _restart_guard(cl, limit: int = 3, window: float = 1800.0, node_of=_slurm_no
     it out of memory. A worker job counts each registration with the scheduler after its first as
     a restart; at `limit` within `window` s it is cancelled and a new one submitted. At most
     `max_excluded` nodes are excluded (default 3; `executor` passes a quarter of max_workers, at
-    least 3), so a problem of the fit's own doesn't exclude the whole cluster."""
+    least 3), so a problem of the fit's own doesn't exclude the whole cluster.
+
+    A worker its own nanny restarted past the memory limit (the "exceeded 95% memory budget"
+    lines in its log, `memory_kills`) is the fit's problem, not the node's: it is logged as that
+    and left alone, its node not excluded. ZTF base6 S3 (OSCER 36494466, 2026-11-28): every
+    restart was the nanny's, and the guard blamed other jobs and excluded 6 healthy nodes."""
     import asyncio
 
     from distributed.diagnostics.plugin import SchedulerPlugin
 
-    st = {"starts": {}, "excluded": [], "cancelled": 0, "tasks": set()}
+    st = {"starts": {}, "excluded": [], "cancelled": 0, "memory": 0, "tasks": set()}
     cap = 3 if max_excluded is None else max_excluded
 
     async def act(name, jid, n):
         try:
+            loop = asyncio.get_running_loop()
+            logs = getattr(cl, "dfeols_log_directory", None)
+            kills = await loop.run_in_executor(None, memory_kills, logs, jid)
+            if kills:
+                st["memory"] += 1
+                log.warning("cluster: worker %s (job %s) restarted %d times in %.0f min by its own nanny, "
+                            "past the worker's memory limit (%d memory restarts in its log): this fit needs more "
+                            "memory on a worker than it has, not a problem of the node; leaving the job and "
+                            "its node alone", name, jid or "-", n, window / 60, kills)
+                return
             node = None
             if jid and node_of is not None:
-                node = await asyncio.get_running_loop().run_in_executor(None, node_of, jid)
+                node = await loop.run_in_executor(None, node_of, jid)
             if node and node not in st["excluded"] and len(st["excluded"]) < cap:
                 st["excluded"].append(node)
                 exclude_nodes(cl, [node])

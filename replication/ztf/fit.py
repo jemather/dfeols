@@ -18,7 +18,9 @@ On OSCER, from a dataset folder that ships this file (e.g. outbox ztf_base6_v1):
         --partition objectid
 
 --partition fieldid nests every FE inside shards; objectid puts the exposure FE across shards
-(solved by CG), a check that the answer does not depend on sharding.
+(solved by CG), a check that the answer does not depend on sharding. On base pixel 6 fieldid
+cannot run on 24 GB workers (one field is 177M rows, ~47 GB); the sharding check there is
+objectid at two --target-rows (e.g. the default and 700000). Results are written after every spec.
 """
 
 from __future__ import annotations
@@ -78,6 +80,7 @@ def main() -> None:
     )
     print(f"prep {time.time() - t:.0f}s", flush=True)
     only = a.only.split(",") if a.only else list(SPECS)
+    path = a.out or f"{a.root}/results_{a.partition}.json"
     out = {}
     for sid in only:
         desc, f, kw = SPECS[sid]
@@ -90,8 +93,10 @@ def main() -> None:
             "description": desc, "formula": f, "options": kw, "seconds": round(secs, 1),
             "coef": td["Estimate"].to_dict(), "se": td["Std. Error"].to_dict(),
         }  # fmt: skip
-    with open(a.out or f"{a.root}/results_{a.partition}.json", "w") as fh:
-        json.dump(out, fh, indent=1)
+        # after every spec, so a fit that fails later keeps the ones done (OSCER 36494466 lost S1-S2)
+        with open(f"{path}.part", "w") as fh:
+            json.dump(out, fh, indent=1)
+        os.replace(f"{path}.part", path)
 
 
 if __name__ == "__main__":

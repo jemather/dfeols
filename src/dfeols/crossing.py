@@ -55,6 +55,13 @@ XTAB_MERGE_BYTES = 40
 # ~40x the steps on D11 L3), not a level-space A the passes can stand in for
 XTAB_WORKER_SHARE = 0.85
 FAN_IN = 4  # parts per combine (executors.Reduce.fan_in)
+# A sum of A on a worker (combine_parts's output, CSR): 8-byte values, 4-byte column indices
+SUM_BYTES = 12
+# A worker's memory the inputs of one combine may take. Dask gathers them before the combine
+# runs, so it cannot check them: fan_in sums past this kill whichever worker the combine lands
+# on, and every retry (ZTF base6 S3, OSCER 36494466: 21 workers on one round-1 combine). The
+# rest is the shard cache (ITER_CACHE_SHARE), the process and Dask, under the nanny's 95%
+SUM_INPUT_SHARE = 0.4
 
 
 class SlowConvergenceWarning(UserWarning):
@@ -110,6 +117,12 @@ def part_budget(wbytes: int, fan_in: int = FAN_IN) -> int:
     worker of `wbytes` (taxi2009: 4 parts of 100M+ nonzeros killed 24 GB workers, because the
     shards' limit came from the coordinator's memory)."""
     return int(WORKER_SHARE * wbytes / (NNZ_BYTES * fan_in))
+
+
+def sum_budget(wbytes: int, P: int, fan_in: int = FAN_IN) -> int:
+    """Most nonzeros a combine's sum of A may have: fan_in of them, a later combine's inputs,
+    fit in SUM_INPUT_SHARE of a worker (each sum also holds its P + 1 row pointers)."""
+    return max(int((SUM_INPUT_SHARE * wbytes / fan_in - 8 * (P + 1)) / SUM_BYTES), 0)
 
 
 def worker_a_budget(wbytes: int) -> int:
@@ -290,7 +303,12 @@ def combine_parts(
     if not out["blocks"]:
         out.update(nnz=0, block_nnz=0)
         return out
-    room = WORKER_SHARE * worker_bytes - sum(map(_part_bytes, parts)) if worker_bytes else np.inf
+    # the shard cache shares the worker (worker._ITER_CACHE): its bytes in use count too
+    room = (
+        WORKER_SHARE * worker_bytes - sum(map(_part_bytes, parts)) - _cache_in_use()
+        if worker_bytes
+        else np.inf
+    )
     S = None
     for p in parts:  # one at a time: the sum so far and its next copy, not every part as CSR
         M = part_matrix(p, P)
@@ -315,14 +333,24 @@ def combine_parts(
             return out
         S = M if S is None else S + M  # CSR + CSR merges sorted rows (2.5x the COO route)
         del M
-    if out["full"] and S.nnz > max_nnz:
+    # a sum must also fit, fan_in at a time, in the inputs of the combine that takes it next
+    cap = sum_budget(worker_bytes, P) if worker_bytes else max_nnz
+    lim = min(max_nnz, cap)
+
+    def past(what):
+        if lim < max_nnz:
+            return (f"{what} summed have more than {lim:,} nonzeros, past what a worker "
+                    f"({worker_bytes / 1e9:.0f} GB) can take {FAN_IN} of in one combine")
+        return f"{what} summed have more than {max_nnz:,} nonzeros"
+
+    if out["full"] and S.nnz > lim:
         out["full"] = False
-        out["reason"] = f"the shards' parts summed have more than {max_nnz:,} nonzeros"
+        out["reason"] = past("the shards' parts")
         over_flag(token, "full", set_it=True)
         S = _blocks_only(S, fe_of)
-    if S.nnz > max_nnz:
+    if S.nnz > lim:
         out.update(blocks=False, nnz=0, block_nnz=int(S.nnz))
-        out["reason"] = f"the diagonal blocks summed have more than {max_nnz:,} nonzeros"
+        out["reason"] = past("the diagonal blocks")
         over_flag(token, "blocks", set_it=True)
         return out
     it = np.int32 if P < 2**31 else np.int64
@@ -334,6 +362,16 @@ def combine_parts(
         data=S.data,
     )
     return out
+
+
+def _cache_in_use() -> int:
+    """Bytes of plan C shard state this process holds (worker._ITER_CACHE), 0 if unknown."""
+    try:
+        from .worker import iter_cache_in_use
+
+        return iter_cache_in_use()
+    except Exception:  # advice only
+        return 0
 
 
 def part_matrix(p: dict, P: int) -> sp.csr_matrix:

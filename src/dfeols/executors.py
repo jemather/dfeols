@@ -837,9 +837,13 @@ class DaskExecutor:
                 # the coordinator needs only the part(s) and the rest: held, every shard's whole
                 # result stayed on its worker beside its part for the rest of the pass (H L3
                 # 36407900, cg13: 1,117 results and 1,079 parts on one worker, all moved at each
-                # retirement). Dask keeps its recipe while the part and rest depend on it. The
-                # parts stay held (_Pool): a lost combine is then summed again from them, not
-                # from its whole subtree of shards read again
+                # retirement). Dask keeps its recipe while the part and rest depend on it.
+                # A part is held here only until it arrives (release_part); then the pool, and
+                # once summed nothing, so Dask frees it after its combine. Held for the whole
+                # pass, the parts of A piled up uncounted beside the shard cache and the
+                # combines: ZTF base6 S3 (OSCER 36494466) lost workers holding 54-154 parts each
+                # to the nanny's 95% limit, 21 in a row on one combine. A sum lost with its
+                # worker is computed again from its shards (Dask's lineage) instead
                 m.release()
                 m = None
             f.add_done_callback(doneq.put)
@@ -873,6 +877,12 @@ class DaskExecutor:
             for x in (f, *parts, m):
                 if x is not None:
                     x.cancel()
+
+        def release_part(own, part):  # the coordinator's own references to a part that arrived
+            part_of.pop(part, None)
+            if own in attempt:
+                m, ps = attempt[own]
+                attempt[own] = (m, [p for p in ps if p is not part])
 
         def settle(f):  # f's attempt brought back something first: the other one goes
             nonlocal n_won
@@ -966,6 +976,8 @@ class DaskExecutor:
                             settle(own)
                         pool.arrived(f, f in part_futs)
                         part_futs.discard(f)
+                        if own is not None:  # its attempt won: the pool (or a combine) holds it now
+                            release_part(own, f)
                         continue
                     tid = futs[f]
                     if f.status == "error":

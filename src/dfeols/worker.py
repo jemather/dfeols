@@ -98,6 +98,12 @@ def iter_cache_keep(token: str, owners: dict, dask_worker=None) -> int:
     return len(gone)
 
 
+def iter_cache_in_use() -> int:
+    """Bytes of shard state in this process's _ITER_CACHE (crossing.combine_parts's room)."""
+    with _ITER_LOCK:
+        return int(sum(v[-1] for v in _ITER_CACHE.values()))
+
+
 def _iter_cache_bytes(plan) -> float:
     env = os.environ.get("DFEOLS_ITER_CACHE_GB")
     if env:

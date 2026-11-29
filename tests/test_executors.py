@@ -716,6 +716,43 @@ def test_reduce_keeps_no_whole_results_on_the_workers():
     assert held == []
 
 
+def test_summed_parts_are_not_held_for_the_rest_of_the_pass():
+    """A part is freed once its combine has summed it, not held until the pass ends: held, the
+    parts of A piled up on the workers beside the shard cache and the combines (ZTF base6 S3,
+    OSCER 36494466: workers lost to the nanny's memory limit held 54-154 parts each)."""
+    distributed = pytest.importorskip("distributed")
+    import time
+
+    n, got, left = 13, {}, []
+    with (
+        distributed.LocalCluster(n_workers=2, threads_per_worker=1, dashboard_address=None) as lc,
+        distributed.Client(lc) as c,
+    ):
+        def done(p):  # the pass is over but run() has not returned: are its parts still held?
+            got["sum"] = p
+            for _ in range(100):
+                parts = [k for k, ws in c.who_has().items() if ws and str(k).endswith("-part")]
+                if not parts:
+                    break
+                time.sleep(0.02)
+            left.extend(parts)
+
+        red = Reduce(
+            get=lambda r: r["part"],
+            strip=lambda r: {k: v for k, v in r.items() if k != "part"},
+            combine=_combine,
+            done=done,
+        )
+        prog = Progress(None, label="t", every=1e9)
+        prog.add_stage("s", {i: 1 for i in range(n)})
+        prog.start("s")
+        DaskExecutor(c, max_workers=2, tick=0.05).run(
+            _task, [(i, 1, (i,)) for i in range(n)], lambda t, r: None, prog, "s", reduce=red
+        )
+    assert sorted(got["sum"]) == list(range(n))
+    assert left == []
+
+
 def test_due_to_retire_rules():
     """A worker retires before a pass its lifetime would end in; not for a pass so long that
     retiring before it would waste much of the worker; never the whole pool at once."""

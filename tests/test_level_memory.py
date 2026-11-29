@@ -58,7 +58,10 @@ def _peak(parts, blocks: bool) -> int:
 
 
 @pytest.mark.parametrize("room", ["all", "blocks", "none"])
-def test_combine_within_worker_memory(room):
+def test_combine_within_worker_memory(room, monkeypatch):
+    # the combine's own room only: no cap on its sum, no shard cache beside it
+    monkeypatch.setattr(cx, "SUM_INPUT_SHARE", 1e6)
+    monkeypatch.setattr(cx, "_cache_in_use", lambda: 0)
     parts = _parts()
     inputs = sum(cx._part_bytes(p) for p in parts)
     full, blocks = _peak(parts, False), _peak(parts, True)
@@ -225,3 +228,46 @@ def test_part_over_the_cap_is_never_built(ds, tmp_path, monkeypatch):
         b = _fit(ds, tmp_path / "b")
     assert not calls and b.options["crossing_cg"]["mode"] == "pass"
     np.testing.assert_allclose(a.coef(), b.coef(), rtol=1e-9)
+
+
+def test_the_shard_cache_counts_against_a_combine(monkeypatch):
+    # plan C's shard state shares the worker with the combines (ZTF base6 S3, OSCER 36494466)
+    monkeypatch.setattr(cx, "SUM_INPUT_SHARE", 1e6)
+    parts = _parts()
+    inputs = sum(cx._part_bytes(p) for p in parts)
+    wb = (inputs + cx.MERGE_BYTES * _peak(parts, False)) / cx.WORKER_SHARE
+    monkeypatch.setattr(cx, "_cache_in_use", lambda: 0)
+    assert cx.combine_parts(*parts, offs=OFFS, max_nnz=10**9, worker_bytes=wb)["full"]
+    monkeypatch.setattr(cx, "_cache_in_use", lambda: int(cx.MERGE_BYTES * _peak(parts, False)))
+    out = cx.combine_parts(*parts, offs=OFFS, max_nnz=10**9, worker_bytes=wb)
+    assert not out["blocks"] and "worker" in out["reason"]
+
+
+def test_a_sum_too_large_for_the_next_combine_gives_up_a(monkeypatch):
+    """Dask gathers a combine's inputs before it runs: four sums past a worker killed every worker
+    the combine was retried on (ZTF base6 S3, OSCER 36494466, 21 of them). A sum fan_in of which
+    would not fit in SUM_INPUT_SHARE of a worker gives up A instead, for the shards still to run too."""
+    monkeypatch.setattr(cx, "_cache_in_use", lambda: 0)
+    parts = _parts()
+    ref = cx.combine_parts(*parts, offs=OFFS, max_nnz=10**9)
+    n = ref["nnz"]
+    P = int(OFFS[-1])
+    # a worker whose combine room fits the sum, but four such sums not
+    wb_fit = cx.FAN_IN * (cx.SUM_BYTES * n + 8 * (P + 1)) / cx.SUM_INPUT_SHARE
+    room = sum(cx._part_bytes(p) for p in parts) + cx.MERGE_BYTES * _peak(parts, False)
+    wb = max(wb_fit, room / cx.WORKER_SHARE)
+    assert cx.sum_budget(int(wb) + 1, P) >= n
+    out = cx.combine_parts(*parts, offs=OFFS, max_nnz=10**9, worker_bytes=int(wb) + 1)
+    assert out["full"] and out["nnz"] == n
+    small = wb_fit / 4  # four of its sums would not fit; its own room still does
+    monkeypatch.setattr(cx, "WORKER_SHARE", 1e6)
+    out = cx.combine_parts(*parts, offs=OFFS, max_nnz=10**9, worker_bytes=small, token="sumcap")
+    assert not out["blocks"] and out["nnz"] == 0 and "in one combine" in out["reason"]
+    assert cx.over_flag("sumcap", "blocks")
+
+
+def test_sum_budget_at_oscer_scale():
+    # 24 GB workers, ZTF base6's 3,476,028 exposure levels: ~197M nonzeros a sum (2.4 GB)
+    n = cx.sum_budget(24 * 10**9, 3_476_028)
+    assert 190e6 < n < 200e6
+    assert cx.FAN_IN * (cx.SUM_BYTES * n + 8 * 3_476_029) <= cx.SUM_INPUT_SHARE * 24e9
