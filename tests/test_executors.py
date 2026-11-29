@@ -788,3 +788,52 @@ def test_run_retires_nothing_without_retire_at_pass():
         ex._pass_s["cg"] = 500.0
         ex.run(_task, [(0, 1, (0,))], lambda t, r: None, prog, "cg1")
         assert len(c.scheduler_info()["workers"]) == 2
+
+
+_R2_SEEN: set = set()
+
+
+def _round2_where(*args):
+    from distributed import get_worker
+
+    from dfeols import worker as _w
+
+    _R2_SEEN.add(get_worker().address)
+    return _w.shard_round2(*args)
+
+
+def test_plan_c_round2_spreads_over_the_workers(tmp_path, monkeypatch):
+    """Round 2 under plan C shares lin2 (the crossing FEs' solution) as one task; left to Dask,
+    every round-2 task went to the worker holding it (D5 36477450/36499181: 4,427 tasks on one
+    of 32 workers; not reproduced on a LocalCluster, where Dask balances them). Round 2 now
+    goes through the feeder, which places every task on a worker as it frees up."""
+    import polars as pl
+
+    import dfeols
+    from dfeols import estimate
+    from simdata import sim_panel
+
+    distributed = pytest.importorskip("distributed")
+    d = sim_panel().with_columns(cw=(pl.col("id_f") % 100) * 100 + pl.col("week"))
+    ds = dfeols.prep(
+        d, shard_dir=tmp_path / "s", partition="id_a", fixed_effects=["spell", "cw"], target_rows=1500
+    )
+    assert len(ds.shards) >= 8
+    monkeypatch.setattr(estimate, "shard_round2", _round2_where)
+    _R2_SEEN.clear()
+    with (
+        distributed.LocalCluster(
+            n_workers=3, threads_per_worker=2, processes=False, resources={"MEMORY": 8e9},
+            dashboard_address=None,
+        ) as lc,
+        distributed.Client(lc) as c,
+    ):
+        c.wait_for_workers(3)
+        ex = DaskExecutor(c, max_workers=3, tick=0.05, worker_memory=8e9)  # tasks carry MEMORY, as on OSCER
+        ex.scatter_min_bytes = 0  # lin2 goes as a shared task, as at scale
+        res = dfeols.fit(ds, "eng ~ feat + posts | spell + cw", executor=ex, crossing_fe="iterate",
+                         log_every=1e9, level_space_gb=0, iter_tol=1e-10)
+        fed = [k for k in ex._affinity if str(k).endswith("-round2")]
+    assert res.options["crossing_cg"]["steps"] > 0
+    assert len(fed) == 1 and len(ex._affinity[fed[0]]) == len(ds.shards)  # every task via the feeder
+    assert len(_R2_SEEN) >= 2

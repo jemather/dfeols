@@ -2193,7 +2193,16 @@ def fit(
             lin2 = dict(sol.lin, xb_idx=idx, xb_beta=np.asarray(sol.coef).reshape(len(idx), -1))
         tasks2 = [(s["id"], rows[s["id"]], (plan2, s["id"], ds.shard_paths(s), lin2)) for s in ds.shards]
         prog.start("round2")
-        executor.run(shard_round2, tasks2, on2, prog, "round2")
+        # plan C: lin2 carries the crossing FEs' solution, large enough to go to the workers as
+        # one shared task. Left to Dask, every round-2 task then waited on the one worker that
+        # held it: D5 duration (OSCER 36477450, 36499181) ran all 4,427 on one worker, 4 at a
+        # time, with 31 idle (4,178 s against 207 s on 0.8.0). Through the feeder (a name of its
+        # own, so CG's shard placements stay as they are) each worker gets a copy and tasks as
+        # it frees up
+        params2 = inspect.signature(executor.run).parameters
+        fed = plan.crossing_iterate and plan.iter_token and "affinity" in params2
+        aff2 = {"affinity": f"{plan.iter_token}-round2"} if fed else {}
+        executor.run(shard_round2, tasks2, on2, prog, "round2", **aff2)
         for px, sc in scores.items():
             for j in range(len(sc)):
                 acc2[px + "crv"][j] = sc[j].T @ sc[j]
