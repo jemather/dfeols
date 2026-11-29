@@ -11,7 +11,20 @@ import sys
 import warnings
 from pathlib import Path
 
+# BLAS and Polars thread pools, set before numpy or polars loads. OpenBLAS otherwise starts a
+# thread per core in every process: with the suite's Dask workers and subprocesses (which
+# inherit these variables, so they run 1 BLAS thread each) that oversubscribes the machine,
+# and on a busy one a fit ran ~9x slower. The test process itself is raised to
+# DFEOLS_TEST_THREADS (default 4; 2 per pytest-xdist worker, with 2 Polars threads) in
+# pytest_configure: 4 threads are as fast as 24 on the suite's 2,000-level dense Grams.
+# Variables already set win.
+for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
+os.environ.setdefault("POLARS_MAX_THREADS", "2" if "PYTEST_XDIST_WORKER" in os.environ else "4")
+
 import pytest
+
+_thread_limits = None
 
 sys.path.insert(0, str(Path(__file__).parent))
 warnings.filterwarnings("ignore", category=UserWarning)
@@ -43,6 +56,14 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "slow: Monte Carlo and other long tests (run with -m slow)")
+    global _thread_limits
+    if _thread_limits is None:
+        try:
+            from threadpoolctl import threadpool_limits
+        except ImportError:  # the test extra has it; without it the process keeps 1 thread
+            return
+        n = int(os.environ.get("DFEOLS_TEST_THREADS", 2 if "PYTEST_XDIST_WORKER" in os.environ else 4))
+        _thread_limits = threadpool_limits(n, user_api="blas")
 
 
 def pytest_collection_modifyitems(config, items):

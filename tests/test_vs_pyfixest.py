@@ -22,6 +22,16 @@ warnings.filterwarnings("ignore")
 TOL = dict(rtol=1e-8, atol=1e-10)
 
 
+def _cw():
+    """Carrier x week: a crossing FE with 2,087 levels on sim_panel(), just above
+    max_dummy_levels and SPARSE_GRAM_LEVELS (2,000). The dense Grams and condition checks of
+    these levels dominate this file's slowest tests, so keep it near the line: with % 100
+    (2,949 levels) test_sparse_several_local_fes's fits took 1.6 times as long."""
+    import polars as pl
+
+    return (pl.col("id_f") % 70) * 100 + pl.col("week")
+
+
 @pytest.fixture(scope="module")
 def data():
     return sim_panel()
@@ -152,13 +162,12 @@ def test_sparse_two_crossing_fes(data, tmp_path):
 
 
 def test_sparse_crossing_fe_above_max_dummy_levels(data, tmp_path):
-    # a crossing FE with 3,000 levels (> max_dummy_levels and SPARSE_GRAM_LEVELS): the sparse
+    # a crossing FE with 2,087 levels (> max_dummy_levels and SPARSE_GRAM_LEVELS): the sparse
     # path takes it and shards return their Gram matrices sparse (D4: carrier x quarter)
-    import polars as pl
 
     from dfeols.worker import SPARSE_GRAM_LEVELS
 
-    d = data.with_columns(cw=(pl.col("id_f") % 100) * 100 + pl.col("week"))
+    d = data.with_columns(cw=_cw())
     assert d["cw"].n_unique() > SPARSE_GRAM_LEVELS
     ds = dfeols.prep(
         d,
@@ -199,9 +208,8 @@ def test_sparse_crossing_fe_above_max_dummy_levels(data, tmp_path):
 def test_sparse_several_local_fes(data, tmp_path, f):
     # plan B: several FEs nested in the partition on the sparse path (per-component Schur
     # solves for the dummy block), against dense dummies and pyfixest
-    import polars as pl
 
-    d = data.with_columns(cw=(pl.col("id_f") % 100) * 100 + pl.col("week"))
+    d = data.with_columns(cw=_cw())
     ds = dfeols.prep(
         d,
         shard_dir=tmp_path / "s",
@@ -235,9 +243,7 @@ def test_sparse_several_local_fes(data, tmp_path, f):
 def ds_cw(data, tmp_path_factory):
     import polars as pl
 
-    d = data.with_columns(
-        cw=(pl.col("id_f") % 100) * 100 + pl.col("week"), fw=(pl.col("id_f") % 37) * 100 + pl.col("week")
-    )
+    d = data.with_columns(cw=_cw(), fw=(pl.col("id_f") % 37) * 100 + pl.col("week"))
     ds = dfeols.prep(
         d,
         shard_dir=tmp_path_factory.mktemp("cw"),
@@ -254,7 +260,7 @@ def ds_cw(data, tmp_path_factory):
     [
         "eng ~ feat + posts | spell + cw",  # one local FE
         "eng ~ feat + posts | spell + id_a^week + cw",  # two local FEs
-        "eng ~ feat + posts | cw + id_f",  # no local FE: 5,300 crossing levels
+        "eng ~ feat + posts | cw + id_f",  # no local FE: 3,800 crossing levels
         "eng ~ feat:i(tbin) + posts | spell + week + id_f",  # two crossing FEs
     ],
 )

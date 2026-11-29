@@ -29,11 +29,15 @@ pre-commit install          # optional: runs ruff on each commit
 
 ```bash
 ruff check . && ruff format --check .
-pytest                       # ~2 minutes on 2 cores, 0.5M-row synthetic panels
+pytest -n 6                  # pytest-xdist: ~3-4 minutes, 0.5M-row synthetic panels
 pytest --executor dask:2     # the same fits on a local Dask cluster
 pytest -m slow               # Monte Carlo coverage (long)
 mypy                         # advisory for now
 ```
+
+tests/conftest.py runs BLAS with 4 threads in the test process (2 per xdist worker) and 1 in
+the Dask workers and subprocesses it starts; set `DFEOLS_TEST_THREADS` or
+`OPENBLAS_NUM_THREADS` to change it.
 
 Larger test data: `pytest --rows 5e6 --data-dir /scratch/$USER/dfeols-tests`.
 

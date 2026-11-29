@@ -12,3 +12,4 @@ dask==2024.1.0
 distributed==2024.1.0
 dask-jobqueue==0.8.0
 jsonschema==4.18.0
+threadpoolctl==3.0.0

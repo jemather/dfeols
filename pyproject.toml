@@ -57,7 +57,7 @@ dask = ["dask>=2024.1", "distributed>=2024.1", "dask-jobqueue>=0.8"]
 estrec = ["jsonschema>=4.18"]
 # AMG block solves for plan C's preconditioner on large sparse crossing-FE components
 amg = ["pyamg>=5"]
-test = ["pytest>=7", "jsonschema>=4.18"]
+test = ["pytest>=7", "pytest-xdist>=3", "jsonschema>=4.18", "threadpoolctl>=3"]
 # the docs site (zensical build); CI pins exact versions in docs/requirements.txt
 docs = ["zensical>=0.1.2", "mkdocstrings-python>=2.0"]
 dev = ["dfeols[dask,test,amg]", "ruff>=0.6", "mypy>=1.10", "build", "twine", "pre-commit"]
