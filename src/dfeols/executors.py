@@ -583,6 +583,11 @@ class DaskExecutor:
         self.park = park_schedule(os.environ.get("DFEOLS_PARK_SCHEDULE"))  # the saturation test
         self._joined: dict = {}  # worker address -> join order, for parking
         self._steal_warned = False
+        # a parked step asking for more workers than are connected waits for them (polling every
+        # park_poll_s), out of one budget for the whole executor (DFEOLS_PARK_WAIT_S, default 1 h),
+        # so a step labelled 48 isn't run on 24; once the budget is spent, steps run on what is there
+        self._park_wait_left = float(os.environ.get("DFEOLS_PARK_WAIT_S", "3600"))
+        self.park_poll_s = 10.0
 
     def _active(self, threads: dict, k: int | None) -> dict:
         """The first k of the connected workers by join order (all with k None): the workers
@@ -592,6 +597,30 @@ class DaskExecutor:
         if k is None:
             return threads
         return {a: threads[a] for a in sorted(threads, key=self._joined.__getitem__)[:k]}
+
+    def _park_wait(self, threads: dict, k: int, stage: str) -> tuple[dict, float]:
+        """Wait until k workers are connected or the wait budget runs out; (threads, seconds
+        waited). The step's probe times start after the wait."""
+        left = self._park_wait_left
+        if left <= 0:
+            return threads, 0.0
+        t0 = time.monotonic()
+        log.info("probe: %s: waiting for %d workers (%d connected; %.0f min of waiting left)",
+                 stage, k, len(threads), left / 60)
+        while len(threads) < k:
+            spent = time.monotonic() - t0
+            if spent >= left:
+                break
+            time.sleep(min(self.park_poll_s, left - spent))
+            threads = self._threads()
+        waited = time.monotonic() - t0
+        self._park_wait_left = max(left - waited, 0.0)
+        if len(threads) >= k:
+            log.info("probe: %s: %d workers after %.0f s", stage, len(threads), waited)
+        else:
+            log.warning("probe: %s: wait budget spent after %.0f s with %d of %d workers; this and later "
+                        "steps run on the workers connected", stage, waited, len(threads), k)
+        return threads, waited
 
     def _check_stealing(self) -> None:
         if self._steal_warned:
@@ -814,6 +843,9 @@ class DaskExecutor:
         # block from one worker again (36097628: ~2.5 min at the start of each pass)
         threads = self._threads() if affinity else {}
         k_park = park_active(stage, self.park) if threads else None
+        waited = 0.0
+        if k_park is not None and len(threads) < k_park:
+            threads, waited = self._park_wait(threads, k_park, stage)
         pool_n = len(threads)
         threads = self._active(threads, k_park)
         probe = None
@@ -821,7 +853,8 @@ class DaskExecutor:
             self._check_stealing()
             probe = {"stage": stage, "label": progress.label, "active": len(threads), "asked": k_park,
                      "pool": pool_n, "t0": time.perf_counter(), "tasks": 0, "rows": 0, "read_s": 0.0,
-                     "task_s": 0.0, "hits": 0, "on_parked": 0, "workers_used": set()}
+                     "task_s": 0.0, "hits": 0, "on_parked": 0, "workers_used": set(),
+                     "waited_s": round(waited, 1)}
         feeder = _Feeder(ordered, where, threads, self.queue_depth, self._rates) if threads else None
         shared = self._scatter_shared(ordered, run_id, spread=feeder is not None, workers=sorted(threads))
         # finished futures arrive here from their done callbacks (run off the event loop), once

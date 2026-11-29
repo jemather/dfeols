@@ -141,3 +141,60 @@ def test_parking_with_the_combine_tree(monkeypatch, tmp_path):
     assert got["sum"] == list(range(n))
     rec = json.loads((tmp_path / "probe.jsonl").read_text())
     assert rec["active"] == 2 and rec["pool"] == 3 and rec["tasks"] == n
+
+
+def _one_cg_step(ex, prog_dir, stage="cg1", n=12):
+    got = {}
+    prog = Progress(prog_dir, label="t", every=1e9)
+    prog.verbosity = 0
+    prog.add_stage(stage, {i: 10 for i in range(n)})
+    prog.start(stage)
+    ex.run(_probe_task, [(i, 10, (i,)) for i in range(n)], lambda t, r, g=got: g.setdefault(t, r),
+           prog, stage, affinity="fit1")
+    assert len(got) == n
+    return [json.loads(x) for x in (prog_dir / "probe.jsonl").read_text().splitlines()]
+
+
+def test_a_parked_step_waits_for_its_workers(monkeypatch, tmp_path):
+    """A step asking for 3 workers with 2 connected waits until the third joins."""
+    distributed = pytest.importorskip("distributed")
+    import threading
+
+    import dask
+
+    monkeypatch.setenv("DFEOLS_PARK_SCHEDULE", "3")
+    with (
+        dask.config.set({"distributed.scheduler.work-stealing": False}),
+        distributed.LocalCluster(n_workers=2, threads_per_worker=1, dashboard_address=None) as lc,
+        distributed.Client(lc) as c,
+    ):
+        c.wait_for_workers(2)
+        ex = DaskExecutor(c, max_workers=3, tick=0.05)
+        ex.park_poll_s = 0.2
+        threading.Timer(1.0, lambda: lc.scale(3)).start()
+        rec = _one_cg_step(ex, tmp_path / "fit")[-1]
+        assert rec["active"] == 3 and rec["pool"] == 3 and rec["asked"] == 3
+        assert rec["waited_s"] >= 0.8
+        assert ex._park_wait_left < 3600 - 0.8
+
+
+def test_the_wait_budget_runs_out(monkeypatch, tmp_path):
+    """With the budget spent, the step runs on the workers there, and later steps don't wait."""
+    distributed = pytest.importorskip("distributed")
+    import dask
+
+    monkeypatch.setenv("DFEOLS_PARK_SCHEDULE", "3")
+    monkeypatch.setenv("DFEOLS_PARK_WAIT_S", "0.5")
+    with (
+        dask.config.set({"distributed.scheduler.work-stealing": False}),
+        distributed.LocalCluster(n_workers=2, threads_per_worker=1, dashboard_address=None) as lc,
+        distributed.Client(lc) as c,
+    ):
+        c.wait_for_workers(2)
+        ex = DaskExecutor(c, max_workers=3, tick=0.05)
+        ex.park_poll_s = 0.1
+        r1 = _one_cg_step(ex, tmp_path / "fit", "cg1")[-1]
+        assert r1["active"] == 2 and r1["asked"] == 3 and 0.4 <= r1["waited_s"] <= 2
+        assert ex._park_wait_left == 0
+        r2 = _one_cg_step(ex, tmp_path / "fit", "cg2")[-1]
+        assert r2["active"] == 2 and r2["waited_s"] == 0
