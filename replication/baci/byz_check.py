@@ -74,6 +74,7 @@ def main() -> None:
             if g:
                 rec.update(iterations=g.get("iterations"), deviance_history=g.get("deviance_history"),
                            step_halvings=g.get("step_halvings"),
+                           halving=g.get("halving"), block_halvings=g.get("block_halvings"),
                            tol=a.tol, fe_tol=a.fe_tol, workers=a.workers)
         except Exception as e:
             rec = {"error": f"{type(e).__name__}: {e}", "sec": round(time.time() - t0, 1)}

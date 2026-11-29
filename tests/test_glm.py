@@ -170,13 +170,13 @@ def test_warm_start_and_step_halving(data, tmp_path, monkeypatch):
     # a bad second step: eta overshoots by 4x the change, which raises the deviance
     real, calls = Wk._write_glm_step, {"n": 0}
 
-    def overshoot(plan, shard_id, df, n0, eta):
+    def overshoot(plan, shard_id, df, n0, eta, xb):
         calls["n"] += 1
         if 13 <= calls["n"] <= 24:  # the shards' writes in iteration 2 (12 shards or fewer)
             prev = pl.read_parquet(Wk.sidecar_path(plan.sidecar_dir, shard_id), columns=[G.ETA])[G.ETA]
             p = prev.to_numpy()[df["__row"].to_numpy()]
             eta = p + 5.0 * (eta - p)
-        return real(plan, shard_id, df, n0, eta)
+        return real(plan, shard_id, df, n0, eta, xb)
 
     monkeypatch.setattr(Wk, "_write_glm_step", overshoot)
     nshards = len(ds2.shards)
@@ -310,3 +310,71 @@ def test_separate_local_against_a_brute_force_loop():
         for c in ids:
             gone = np.setdiff1d(np.unique(ids[c][alive]), np.unique(ids[c][got]))
             assert np.isin(dead[c], gone).all() and len(dead[c])
+
+
+def test_block_halving(tmp_path, monkeypatch):
+    """Every FE nested in the partition (a product-level gravity shape): a step that overshoots
+    in a few blocks is shortened in those blocks only (glm.shard_glm_block_halve), the others
+    keep their full step, and the fit converges to the global-halving estimates."""
+    from dfeols import glm as G
+    from dfeols import worker as Wk
+
+    rng = np.random.default_rng(7)
+    nk, ni, nt = 30, 6, 12  # 12 years: each pair-product FE has 12 cells, so demeaning converges
+    k, i, j, t = (a.ravel() for a in np.meshgrid(np.arange(nk), np.arange(ni), np.arange(ni), np.arange(nt), indexing="ij"))
+    keep = i != j
+    k, i, j, t = k[keep], i[keep], j[keep], t[keep]
+    x = (rng.random(len(k)) < 0.4).astype(float)
+    mu = np.exp(1.0 + 0.3 * x + rng.normal(0, 0.5, nk)[k] + 0.2 * rng.normal(size=len(k)))
+    v = rng.poisson(mu).astype(float)
+    src = tmp_path / "src.parquet"
+    pl.DataFrame({"k": k, "i": i, "j": j, "t": t, "x": x, "v": v, "pair": i * 10 + j}).write_parquet(src)
+    ds = dfeols.prep(str(src), shard_dir=tmp_path / "sh", partition="k",
+                     fixed_effects=["i^k^t", "j^k^t", "i^j^k"], clusters=["pair"], target_rows=3000)  # fmt: skip
+    fml = "v ~ x | i^k^t + j^k^t + i^j^k"
+    kw = dict(cluster="pair", log_every=1e9, fe_tol=1e-11, tol=1e-10)
+    ref = dfeols.fit_glm(ds, fml, "poisson", workdir=tmp_path / "g0", halving="global", **kw)
+    assert ref.options["glm"]["halving"] == "global"
+
+    # iteration 2 overshoots in the FE part of two products only, eta = xb + d_prev + 6 (d - d_prev),
+    # which iteration 2 still accepts (its deviance is below iteration 1's) and iteration 3 pays for
+    real, done = Wk._write_glm_step, set()
+    bad_k = {3, 17}
+    files = {s["id"]: ds.shard_paths(s) for s in ds.shards}
+
+    def overshoot(plan, shard_id, df, n0, eta, xb):
+        # iteration 2 is the first to write side0; later even iterations are left alone
+        if plan.glm["out"].endswith("side0") and shard_id not in done:
+            done.add(shard_id)
+            prev = pl.read_parquet(Wk.sidecar_path(plan.sidecar_dir, shard_id), columns=[G.ETA, G.XB])
+            rows = df["__row"].to_numpy()
+            ep, xp = prev[G.ETA].to_numpy()[rows], prev[G.XB].to_numpy()[rows]
+            m = np.isin(pl.read_parquet(files[shard_id], columns=["k"])["k"].to_numpy()[rows], list(bad_k))
+            eta = eta.copy()
+            eta[m] = xb[m] + (ep[m] - xp[m]) + 6.0 * ((eta[m] - xb[m]) - (ep[m] - xp[m]))
+        return real(plan, shard_id, df, n0, eta, xb)
+
+    monkeypatch.setattr(Wk, "_write_glm_step", overshoot)
+    glob_ = dfeols.fit_glm(ds, fml, "poisson", workdir=tmp_path / "g", halving="global", **kw)
+    done.clear()
+    blk = dfeols.fit_glm(ds, fml, "poisson", workdir=tmp_path / "b", **kw)
+    g, b = glob_.options["glm"], blk.options["glm"]
+    assert b["halving"] == "block" and g["converged"] and b["converged"]
+    assert any(g["step_halvings"]) and not any(g["block_halvings"]), g
+    hit = [n for n in b["block_halvings"] if n]
+    assert hit and all(n <= len(bad_k) for n in hit) and not any(b["step_halvings"]), b
+    # the blocks with a shorter step lose less than a halved step does
+    first = next(i for i, n in enumerate(b["block_halvings"]) if n)
+    assert b["deviance_history"][first] < g["deviance_history"][first], (b, g)
+    np.testing.assert_allclose(blk.coef(), ref.coef(), rtol=1e-7)
+    np.testing.assert_allclose(glob_.coef(), ref.coef(), rtol=1e-7)
+    np.testing.assert_allclose(np.sqrt(np.diag(blk.vcov())), np.sqrt(np.diag(ref.vcov())), rtol=1e-6)
+    assert blk.N == ref.N
+
+
+def test_block_halving_needs_nested_fes(data, tmp_path):
+    ds2 = dfeols.prep(data, shard_dir=tmp_path / "sh", partition="id_a", fixed_effects=["spell", "week"],
+                      clusters=["id_a"], target_rows=3000)  # fmt: skip
+    with pytest.raises(ValueError, match="nested in the partition"):
+        dfeols.fit_glm(ds2, "cnt ~ feat | spell + week", "poisson", workdir=tmp_path / "w", halving="block")
+

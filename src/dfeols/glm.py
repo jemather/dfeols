@@ -38,6 +38,13 @@ Two safeguards, as fixest's feglm and ppmlhdfe have: each iteration's local deme
 from the previous iteration's solution (worker._warm_start; exact, it only moves the starting
 point), and a step that raises the deviance (or makes it non-finite) is halved toward the
 previous linear predictor until it doesn't, up to MAX_HALVINGS times (shard_glm_halve).
+
+When every FE is nested in the partition (halving="auto" or "block"), a rejected step is first
+shortened per partition block: the new coefficients are kept, and only the blocks whose
+deviance rose get a fraction of their FE step (shard_glm_block_halve); the whole step is halved
+only if the total still rose. With one coefficient shared by thousands of blocks (BACI BYZ
+products, OSCER 36487273: 40 iterations, global halving in 18), one block's overshoot otherwise
+halves every block's step.
 """
 
 from __future__ import annotations
@@ -60,8 +67,9 @@ from .formula import parse
 
 log = logging.getLogger(__name__)
 
-Z, W, ETA = "_glm_z", "_glm_w", "_glm_eta"
+Z, W, ETA, XB = "_glm_z", "_glm_w", "_glm_eta", "_glm_xb"
 MAX_HALVINGS = 20
+BLOCK_HALVINGS = 12  # a block's FE step is tried at 1, 1/2, ..., 2^-12 and 0 (shard_glm_block_halve)
 _WARM = True  # IRLS warm start of the local demeaning (tests switch it off to compare)
 _LOCAL_SEPARATION = True  # separation over FEs nested in the partition within each shard (tests compare)
 
@@ -196,7 +204,8 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
         from .worker import sidecar_path
 
         path = sidecar_path(spec["out"], sid)
-        side = pl.DataFrame({Z: z, W: w, ETA: eta}).with_columns(pl.all().fill_nan(None))
+        xb = np.where(alive, 0.0, np.nan)  # the start is all "FE part" (no regressor step yet)
+        side = pl.DataFrame({Z: z, W: w, ETA: eta, XB: xb}).with_columns(pl.all().fill_nan(None))
         side.write_parquet(path.with_suffix(".parquet.tmp"))
         path.with_suffix(".parquet.tmp").replace(path)
     out["timing"] = {"total": time.perf_counter() - t0}
@@ -255,29 +264,100 @@ def shard_glm_halve(sid: int, files: list[str], spec: dict) -> dict:
     fam = FAMILIES[spec["family"]]
     cur_p = sidecar_path(spec["cur"], sid)
     cur = pl.read_parquet(cur_p)
-    prev = pl.read_parquet(sidecar_path(spec["prev"], sid), columns=[ETA])
+    prev = pl.read_parquet(sidecar_path(spec["prev"], sid), columns=[ETA, XB])
     y = pl.read_parquet(files, columns=[spec["y"]])[spec["y"]].cast(pl.Float64).to_numpy()
     if not (cur.height == prev.height == len(y)):
         raise RuntimeError(
             f"shard {sid}: sidecars and shard differ in rows ({cur.height}, {prev.height}, {len(y)})"
         )
-    en = cur[ETA].cast(pl.Float64).fill_null(np.nan).to_numpy()
-    ep = prev[ETA].cast(pl.Float64).fill_null(np.nan).to_numpy()
+    en, ep = _f64(cur[ETA]), _f64(prev[ETA])
+    xn, xp = _f64(cur[XB]), _f64(prev[XB])
     on = np.isfinite(en)
+    both = on & np.isfinite(ep)
     eta = np.full(len(y), np.nan)
-    eta[on] = np.where(np.isfinite(ep[on]), 0.5 * (ep[on] + en[on]), en[on])
+    eta[on] = np.where(both[on], 0.5 * (ep[on] + en[on]), en[on])
     eta[on] = np.clip(eta[on], *fam.eta_bounds)
+    xb = np.where(both, 0.5 * (xp + xn), xn)  # eta's regressor part, halved with it
     mu = fam.linkinv(eta[on])
     z, w = np.full(len(y), np.nan), np.full(len(y), np.nan)
     z[on], w[on] = fam.working(y[on], eta[on], mu)
     if spec.get("diag"):
         _halve_diag(spec, sid, y, ep, en, fam)
-    side = pl.DataFrame({Z: z, W: w, ETA: eta}).with_columns(pl.all().fill_nan(None))
+    side = pl.DataFrame({Z: z, W: w, ETA: eta, XB: xb}).with_columns(pl.all().fill_nan(None))
     side.write_parquet(cur_p.with_suffix(".parquet.tmp"))
     cur_p.with_suffix(".parquet.tmp").replace(cur_p)
     stats = {"deviance": float(fam.deviance(y[on], mu).sum()), "n": int(on.sum())}
     stats["sum_y"] = float(y[on].sum())
     stats["max_abs_eta"] = float(np.abs(eta[on]).max(initial=0.0))
+    (Path(spec["cur"]) / f"glm-{sid:05d}.json").write_text(json.dumps(stats))
+    return {"shard": sid, "n": stats["n"], "timing": {"total": time.perf_counter() - t0}}
+
+
+def _f64(s: pl.Series) -> np.ndarray:
+    return s.cast(pl.Float64).fill_null(np.nan).to_numpy()
+
+
+def shard_glm_block_halve(sid: int, files: list[str], spec: dict) -> dict:
+    """Step control per block, for a rejected IRLS step when every FE is nested in the
+    partition: a block (one value of the partition key) shares no FE level with any other, so
+    with the step's regressor part xb kept for every row, each block's FE part can move by its
+    own fraction s of the step and the result is still one point of the model (one coefficient
+    vector, per-block FE values):
+
+        eta = xb_new + d_prev + s_b (d_new - d_prev),   d = eta - xb (the FE part)
+
+    s_b = 1 if the block's deviance did not rise, else the largest of 1/2, ..., 2^-BLOCK_HALVINGS
+    that brings it back to its previous deviance, else the s (0 included) with the lowest one.
+    Rows whose previous eta is missing keep the full step. Rewrites spec["cur"] as
+    shard_glm_halve does; the coordinator still halves the whole step if the total rose."""
+    from .worker import sidecar_path
+
+    t0 = time.perf_counter()
+    fam = FAMILIES[spec["family"]]
+    cur_p = sidecar_path(spec["cur"], sid)
+    cur = pl.read_parquet(cur_p)
+    prev = pl.read_parquet(sidecar_path(spec["prev"], sid), columns=[ETA, XB])
+    raw = pl.read_parquet(files, columns=sorted({spec["y"], *spec["blocks"]}))
+    y = raw[spec["y"]].cast(pl.Float64).to_numpy()
+    if not (cur.height == prev.height == len(y)):
+        raise RuntimeError(
+            f"shard {sid}: sidecars and shard differ in rows ({cur.height}, {prev.height}, {len(y)})"
+        )
+    en, ep, xn, xp = _f64(cur[ETA]), _f64(prev[ETA]), _f64(cur[XB]), _f64(prev[XB])
+    on = np.isfinite(en)
+    both = on & np.isfinite(ep) & np.isfinite(xn) & np.isfinite(xp)
+    idx = np.flatnonzero(both)
+    keys = raw.select(pl.struct(spec["blocks"]).hash(seed=0)).to_series().to_numpy()[idx]
+    _, blk = np.unique(keys, return_inverse=True)  # a hash collision only merges two blocks
+    nb = int(blk.max(initial=-1)) + 1
+    base = xn[idx] + (ep[idx] - xp[idx])  # the new coefficients with the previous FE part
+    step = (en[idx] - xn[idx]) - (ep[idx] - xp[idx])
+    yb = y[idx]
+
+    def block_dev(e):
+        d = fam.deviance(yb, fam.linkinv(np.clip(e, *fam.eta_bounds)))
+        return np.bincount(blk, weights=np.where(np.isfinite(d), d, np.inf), minlength=nb)
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        ref = block_dev(ep[idx])  # each block's deviance before the step
+        fracs = [1.0] + [0.5**h for h in range(1, BLOCK_HALVINGS + 1)] + [0.0]
+        devs = np.vstack([block_dev(base + s * step) for s in fracs])  # (fracs, blocks)
+    ok = devs <= ref * (1 + 1e-12) + 1e-12
+    pick = np.where(ok.any(axis=0), ok.argmax(axis=0), np.nanargmin(np.where(np.isfinite(devs), devs, np.inf), axis=0))
+    s = np.asarray(fracs)[pick]
+    eta = en.copy()
+    eta[idx] = np.clip(base + s[blk] * step, *fam.eta_bounds)
+    mu = fam.linkinv(eta[on])
+    z, w = np.full(len(y), np.nan), np.full(len(y), np.nan)
+    z[on], w[on] = fam.working(y[on], eta[on], mu)
+    side = pl.DataFrame({Z: z, W: w, ETA: eta, XB: xn}).with_columns(pl.all().fill_nan(None))
+    side.write_parquet(cur_p.with_suffix(".parquet.tmp"))
+    cur_p.with_suffix(".parquet.tmp").replace(cur_p)
+    stats = {"deviance": float(fam.deviance(y[on], mu).sum()), "n": int(on.sum())}
+    stats["sum_y"] = float(y[on].sum())
+    stats["max_abs_eta"] = float(np.abs(eta[on]).max(initial=0.0))
+    stats["blocks"], stats["blocks_halved"] = nb, int((s < 1).sum())
+    stats["blocks_zero"] = int((s == 0).sum())
     (Path(spec["cur"]) / f"glm-{sid:05d}.json").write_text(json.dumps(stats))
     return {"shard": sid, "n": stats["n"], "timing": {"total": time.perf_counter() - t0}}
 
@@ -443,6 +523,7 @@ def fit_glm(
     maxiter: int = 50,
     separation: bool = True,
     keep_sidecars: bool = False,
+    halving: str = "auto",
     **fit_kw,
 ):
     """Fit a Poisson or binary cloglog model with high-dimensional FEs, by IRLS.
@@ -474,6 +555,14 @@ def fit_glm(
         Drop FE groups whose outcome never varies before fitting.
     keep_sidecars : bool, default False
         Keep the per-shard working-column files after the fit.
+    halving : {"auto", "block", "global"}, default "auto"
+        Step control for an IRLS step that raises the deviance. "global" halves the whole
+        step (fixest, ppmlhdfe). "block", possible when every FE is nested in the partition,
+        first shrinks the FE part of the step only in the partition blocks (e.g. products)
+        whose deviance rose, keeping the new coefficients, and halves the whole step only if
+        the total still rose; the other blocks keep their full step. Same estimate at
+        convergence, fewer iterations when many blocks share one coefficient. "auto": block
+        where possible.
     **fit_kw
         Other `fit` options (`fe_tol`, `crossing_fe`, ...).
 
@@ -505,6 +594,13 @@ def fit_glm(
     y = f.depvars[0]
     rhs, _, fe_part = formula.partition("~")[2].partition("|")
     fes = [ds.fes[t.base]["column"] for t in f.fe_terms]
+    if halving not in ("auto", "block", "global"):
+        raise ValueError(f"halving must be 'auto', 'block' or 'global', got {halving!r}")
+    nested = bool(f.fe_terms) and all(ds.fes[t.base].get("nested_in_partition") for t in f.fe_terms)
+    nested = nested and bool(ds.partition) and all(c in ds.columns for c in ds.partition)
+    if halving == "block" and not nested:
+        raise ValueError("fit_glm halving='block' needs every FE nested in the partition")
+    blocks = list(ds.partition) if halving != "global" and nested else None
     names = cluster.split("+") if isinstance(cluster, str) else list(cluster or [])
     clus_cols = [ds.clusters[c.strip()]["column"] for c in names if c.strip() in ds.clusters]
     xvars = sorted((set(f.variables) - {y} - {t.base for t in f.fe_terms}) | set(clus_cols))
@@ -607,7 +703,7 @@ def fit_glm(
     _run(executor, shard_glm_init, ds, lambda sid: spec_of(sid, wspec), prog, "glm_init", "working columns")
 
     zf = f"{Z} ~{rhs}|{fe_part}" if fe_part else f"{Z} ~{rhs}"
-    dev_prev, it, converged, r, history, halvings = None, 0, False, None, [], []
+    dev_prev, it, converged, r, history, halvings, block_halved = None, 0, False, None, [], [], []
     hush = _IterationLines(label)  # iteration 2 on: their fits' lines are said by the plan
     for it in range(1, maxiter + 1):
         t_it = time.time()
@@ -627,8 +723,21 @@ def fit_glm(
         dev_full = dev
         # step halving (fixest, ppmlhdfe): a step that raises the deviance, or makes it
         # non-finite, goes halfway back toward the previous linear predictor until it doesn't
-        nh = 0
-        while not np.isfinite(dev) or (dev_prev is not None and (dev - dev_prev) / (0.1 + abs(dev)) > tol):
+        nh, nblk = 0, 0
+
+        def rose(dev):
+            return not np.isfinite(dev) or (dev_prev is not None and (dev - dev_prev) / (0.1 + abs(dev)) > tol)
+
+        if blocks and rose(dev):
+            # first only the blocks whose deviance rose, keeping the new coefficients
+            bspec = {"family": family, "y": y, "prev": str(read), "cur": str(write), "blocks": blocks}
+            _run(executor, shard_glm_block_halve, ds, lambda sid, b=bspec: b, prog, f"blockhalve{it}",
+                 f"block step control (iteration {it})")  # fmt: skip
+            dev = _deviance(write)
+            nblk = sum(json.loads(p.read_text()).get("blocks_halved", 0) for p in write.glob("glm-*.json"))
+            log.debug("fit_glm %s: iteration %d, deviance %.10g after shrinking the FE step in %d blocks",
+                      label, it, dev, nblk)  # fmt: skip
+        while rose(dev):
             if nh == MAX_HALVINGS:
                 raise RuntimeError(
                     f"fit_glm {family}: iteration {it}: the deviance ({dev:.10g}, previous {dev_prev}) "
@@ -643,18 +752,18 @@ def fit_glm(
                  f"step halving {nh} (iteration {it})")  # fmt: skip
             dev = _deviance(write)
         halvings.append(nh)
+        block_halved.append(nblk)
         history.append(dev)
         rel = None if dev_prev is None else abs(dev - dev_prev) / (0.1 + abs(dev))
         change = "" if rel is None else f", change {rel:.1e} (stops below {tol:g})"
-        halved = (
-            f" after {nh} step halving{'s' if nh > 1 else ''} (the full step's deviance was {dev_full:.4g})"
-            if nh
-            else ""
-        )
+        parts = ([f"a shorter FE step in {nblk:,} block{'s' if nblk != 1 else ''}"] if nblk else []) + (
+            [f"{nh} step halving{'s' if nh > 1 else ''}"] if nh else [])  # fmt: skip
+        halved = (f" after {' and '.join(parts)} (the full step's deviance was {dev_full:.4g})"
+                  if parts else "")  # fmt: skip
         log.info("fit_glm %s: iteration %d, deviance %.10g%s%s (%s)", label, it, dev, halved, change,
                  fmt_td(time.time() - t_it))  # fmt: skip
-        # not on a halved step: r is the fit before halving, so iterate once more from it
-        if nh == 0 and dev_prev is not None and abs(dev - dev_prev) / (0.1 + abs(dev)) < tol:
+        # not on a shortened step: r is the fit before it, so iterate once more from it
+        if nh == 0 and nblk == 0 and dev_prev is not None and abs(dev - dev_prev) / (0.1 + abs(dev)) < tol:
             converged = True
             break
         dev_prev = dev
@@ -681,6 +790,8 @@ def fit_glm(
         "deviance": history[-1],
         "deviance_history": history,
         "step_halvings": halvings,
+        "halving": "block" if blocks else "global",
+        "block_halvings": block_halved,
         "tol": tol,
         "separated_rows": int(n0 - n_alive),
         "separation_passes": passes,
