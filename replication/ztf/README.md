@@ -1,7 +1,7 @@
 # ZTF photometric calibration: an astrophysics scale test
 
-Status: dialled in on one sky partition (24M detections). Next: more partitions, then the full
-release on a cluster. Gaia DR4 (epoch photometry for all sources, expected around December 2026)
+Status: dialled in on one sky partition (24M detections); middle step, HEALPix base pixel 6
+(6.4B rows), fitted on OSCER 2026-11-30 (results below). Full release not run. Gaia DR4 (epoch photometry for all sources, expected around December 2026)
 is the follow-on dataset with the same structure.
 
 ## The model
@@ -91,6 +91,63 @@ Checks (valiant, 2026-11-27):
   solved exactly in level space, CG converging in one step): S1-S9 equal `--partition fieldid` to
   <= 1.9e-14 relative, coefficients and SEs. (The cloud session's objectid log was from an earlier
   build, 24,700,431 rows, so it was not this comparison.)
+
+## Base pixel 6 results (OSCER, 2026-11-30)
+
+6,417,822,539 rows, 46,910,405 objects, 3,476,028 exposures, 83,523 visits (outbox
+`ztf_base6_v1`). `--partition objectid`, dfeols 0efb588. The exposure FE crosses shards and is
+solved by CG with the Jacobi preconditioner. `--partition fieldid` cannot run on 24 GB workers
+(the largest field is 177M rows, ~47 GB), so the outbox README's fieldid command does not apply.
+
+| Spec | `cc_gr` (SE) | s |
+|---|---|---|
+| S1 OLS | -0.3183 (0.0010) | 7,957 |
+| S2 + 2nd-order extinction | -0.5911 (0.0010) | 12,449 |
+| S3 weighted, 2-way CRV | -0.6473 (0.0188) | 20,926 |
+| S4 object x season | -0.5982 (0.0011) | 5,960 |
+| S5 bright stars | -0.4554 (0.0022) | 2,717 |
+| S6 first stage | `z_gr` 0.9087 (0.0012) | 4,037 |
+| S7 IV | -0.6554 (0.0108) | 4,214 |
+| **S8 IV, weighted** | **-0.8508 (0.0090)** | 8,423 |
+| S9 IV, object x season | -0.7150 (0.0110) | 8,710 |
+
+(OSCER job 36513846, 3,209 shards. S1-S2 come from job 36494466, before its S3 was killed.)
+
+Tool checks, both passed:
+
+- **Sharding.** 3,209 vs 9,169 shards (`--target-rows` 2,000,000 vs 700,000; job 36513847). S1-S9
+  agree to <= 1.6e-13 relative unweighted and <= 9.5e-11 weighted (S3, S8; CG tolerance).
+- **pyfixest** on three of these fields (see Checks above): dfeols on this same path matches to <= 7.9e-9.
+
+S8 is therefore -0.85, not -1, because of the data, not the tool. `diagnose.py` runs S8 variants
+on 24 fields (197,433,436 rows; logs `ztf_base6_diagnose_20261130_0115.log` and `_0916.log`):
+
+| Variant | `cc_gr` (SE) |
+|---|---|
+| S8 on the 24 fields | -0.900 (0.015) |
+| + `airmass^2 * gr` | -0.898 (0.016) |
+| `gr` by airmass quartile in place of `airmass:gr` | -0.905 (0.015) |
+| within 1-mag `mobj` bins, < 15 ... 18-19 | -0.54, -0.50, -0.54, -0.57, -0.50 (SE ~0.015) |
+| within `mobj` 19-20, >= 20 | -0.19 (0.03), -0.12 (0.04) |
+| `objectid + expid^mbin` FEs | -0.504 (0.013) |
+| per field (24 fits) | median -0.94, range -0.73 to -1.46; inverse-variance mean -0.89; I^2 = 0.77 |
+
+- **Airmass.** Not the cause: neither airmass term moves S8.
+- **Noise in g - r.** Not the cause for stars brighter than 19, which sit flat at about -0.53.
+- **Brightness.** Within an exposure, comparing only stars of similar brightness gives -0.50
+  (`expid^mbin`). The whole sample's -0.90 comes from comparing bright and faint stars.
+- **Fields.** The gap shows up in most fields, not in a few bad ones. 9 of the 24 fields differ
+  from -1 by more than 2 SE, 7 of them above -1.
+
+These point to a colour error that depends on brightness, or to `gr` (ZTF's own median colours)
+being on a different scale from the colours the calibration's `clrcoeff` was fitted against. We
+stopped there: D15 is a test of dfeols (decision 2026-11-27).
+
+Two dfeols bugs turned up and were fixed in 44142b7, both found when the per-field subset fits ran
+in one workdir:
+
+- The singleton masks were not keyed by the subset.
+- The clustered-SE meat crashed on a shard the subset had emptied.
 
 ## Known issues / next steps
 
