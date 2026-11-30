@@ -1338,7 +1338,7 @@ def _write_prediction(plan: Plan, shard_id: int, files: list[str], lin: dict, E:
     resid = E[:, : len(ys)]
     d = Y - xb - resid
     if plan.glm:
-        return _write_glm_step(plan, shard_id, df, n0, (xb + d)[:, 0])
+        return _write_glm_step(plan, shard_id, df, n0, (xb + d)[:, 0], xb[:, 0])
     cols = {c: df[c] for c in plan.predict_keep}
     for j, y in enumerate(ys):
         sfx = "" if len(ys) == 1 else f"_{y}"
@@ -1350,10 +1350,12 @@ def _write_prediction(plan: Plan, shard_id: int, files: list[str], lin: dict, E:
     return n
 
 
-def _write_glm_step(plan: Plan, shard_id: int, df, n0: int, eta: np.ndarray) -> int:
+def _write_glm_step(plan: Plan, shard_id: int, df, n0: int, eta: np.ndarray, xb: np.ndarray) -> int:
     """IRLS: from the fitted linear predictor (xb + d, every FE included) on the estimation
     rows, write the next working response z and weights w for all raw rows (null off the
-    sample), and this shard's deviance at the new mean (glm-NNNNN.json)."""
+    sample), and this shard's deviance at the new mean (glm-NNNNN.json). xb, the regressors'
+    part of eta, is written too, so a rejected step can be split into its regressor and FE
+    parts (glm.shard_glm_block_halve)."""
     from . import glm as _glm
 
     g = plan.glm
@@ -1372,9 +1374,11 @@ def _write_glm_step(plan: Plan, shard_id: int, df, n0: int, eta: np.ndarray) -> 
     zf[rows], wf[rows] = z, w
     ef = np.full(n0, np.nan)
     ef[rows] = eta
+    xf = np.full(n0, np.nan)
+    xf[rows] = xb
     zc, wc = plan.sidecar_cols
-    # eta too: a step the deviance rejects is halved from the previous one (glm.shard_glm_halve)
-    out = pl.DataFrame({zc: zf, wc: wf, _glm.ETA: ef}).with_columns(pl.all().fill_nan(None))
+    # eta and xb too: a step the deviance rejects is halved from the previous one (glm.shard_glm_halve)
+    out = pl.DataFrame({zc: zf, wc: wf, _glm.ETA: ef, _glm.XB: xf}).with_columns(pl.all().fill_nan(None))
     path = sidecar_path(g["out"], shard_id)
     tmp = path.with_suffix(".parquet.tmp")
     out.write_parquet(tmp)
