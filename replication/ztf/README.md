@@ -80,6 +80,13 @@ Checks (valiant, 2026-11-27):
   coefficients agree to <= 7e-15 relative, SEs to <= 1.1e-13. Two settings matter: pyfixest 0.60
   demeans to 1e-6 by default (tightened to 1e-13), and it keeps Float32 weights in lower precision
   (the weighted specs were ~1e-8 off until the columns were cast to float64).
+- **pyfixest on base pixel 6**, fields 222, 571 and 1569 (19,903,734 rows; valiant 2026-11-30, log
+  `logs/ztf_base6_pyfixest_20261130_0000.log`, repo 7a84675), dfeols on the path the OSCER base6 fits
+  took (objectid shards, 40 of them; exposure FE, 13,180 levels, by CG with a pass per step and the
+  Jacobi preconditioner: `--crossing-fe iterate --level-space-gb 0`): S1-S3 and S7-S8 agree to
+  <= 7.9e-9 relative (coefficients) and <= 1.1e-9 (SEs), the CG tolerance (1e-8). pyfixest's S8 on
+  these rows is -0.908 (0.042), S7 -0.269 (0.145): the gap from -1 is in the data, not dfeols.
+  pyfixest peak 56 GB.
 - **Sharding**, `--partition objectid` (13 shards; the exposure FE's 9,393 levels cross shards and are
   solved exactly in level space, CG converging in one step): S1-S9 equal `--partition fieldid` to
   <= 1.9e-14 relative, coefficients and SEs. (The cloud session's objectid log was from an earlier
