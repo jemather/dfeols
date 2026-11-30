@@ -2,7 +2,8 @@
 """ZTF stage 3: fit the photometric-calibration specs with dfeols.
 
     python -I repo/replication/ztf/fit.py --data build/ztf/analysis.parquet --root build/ztf \
-        [--partition fieldid|objectid] [--profile local|<site profile>] [--only S1,S8] [--out results.json]
+        [--partition fieldid|objectid] [--profile local|<site profile>] [--only S1,S8] [--out results.json] \
+        [--target-rows N] [--level-space-gb G] [--crossing-fe iterate]
 
 Model: a detection's catalogue magnitude is the star's brightness (object FE) plus the exposure's
 zero-point (quadrant-exposure FE), minus the colour term the catalogue leaves out,
@@ -63,6 +64,13 @@ def main() -> None:
     ap.add_argument("--only", default=None, help="comma-separated spec ids")
     ap.add_argument("--target-rows", type=int, default=2_000_000)
     ap.add_argument("--out", default=None, help="results JSON (default <root>/results_<partition>.json)")
+    ap.add_argument(
+        "--level-space-gb",
+        type=float,
+        default=None,
+        help="dfeols level_space_gb; 0 forces a pass over the shards per CG step (the OSCER base6 path)",
+    )
+    ap.add_argument("--crossing-fe", default=None, help="dfeols crossing_fe (e.g. iterate: CG)")
     a = ap.parse_args()
 
     ex = dfeols.executor(a.profile) if a.profile else None
@@ -85,7 +93,10 @@ def main() -> None:
     for sid in only:
         desc, f, kw = SPECS[sid]
         t = time.time()
-        r = dfeols.fit(ds, f, executor=ex, workdir=f"{a.root}/work_{a.partition}", log_every=120, **kw)
+        ls = {} if a.level_space_gb is None else {"level_space_gb": a.level_space_gb}
+        if a.crossing_fe:
+            ls["crossing_fe"] = a.crossing_fe
+        r = dfeols.fit(ds, f, executor=ex, workdir=f"{a.root}/work_{a.partition}", log_every=120, **ls, **kw)
         td = r.tidy()
         secs = time.time() - t
         print(f"\n== {sid} {desc}  [{f}]  {kw}  {secs:.0f}s\n{td.iloc[:, :3].to_string()}", flush=True)
