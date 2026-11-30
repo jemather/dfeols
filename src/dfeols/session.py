@@ -3665,6 +3665,7 @@ class Session:
         outcomes=None,
         placebos=None,
         controls=None,
+        shift: bool = False,
         label: str | None = None,
         timeout: float | None = None,
     ):
@@ -3673,8 +3674,9 @@ class Session:
         Negative controls are estimates whose true effect is zero; their spread beyond their
         own SEs measures systematic error. Bias ~ N(mu, tau^2) is fitted to them by maximum
         likelihood, each control b_i ~ N(mu, tau^2 + se_i^2), and the treatment's estimate is
-        reported with that error: calibrated p and interval from N(mu, tau^2 + se^2), with
-        and without subtracting mu.
+        reported with that error. The headline (`Calibration.calibrated`) keeps the estimate
+        and widens its SE to sqrt(se^2 + tau^2); the version that also subtracts mu (assuming
+        the treatment carries the controls' average bias) is reported beside it.
 
         Parameters
         ----------
@@ -3690,6 +3692,8 @@ class Session:
             `placebo` results: each shift is a control.
         controls : list of (name, coef, se), optional
             Controls estimated elsewhere.
+        shift : bool
+            Make the version that subtracts mu the headline; default False (only widen).
         label : str, optional
             Name of the negative-control outcomes' model.
         timeout : float, optional
@@ -3730,7 +3734,7 @@ class Session:
             found.append((str(c[0]), float(c[1]), float(c[2])))
         b = float(res.coef(y0)[j])
         se = float(np.sqrt(res.vcov(y0)[j, j]))
-        return _calibrate(b, se, found, model=res.label, treatment=treatment)
+        return _calibrate(b, se, found, model=res.label, treatment=treatment, shift=shift)
 
     def add_variable(self, name: str, expression: str, *, timeout: float | None = None) -> Session:
         """Create a variable from raw columns of the dataset, demeaned on the session's FEs.

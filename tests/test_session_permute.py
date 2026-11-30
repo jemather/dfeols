@@ -487,6 +487,8 @@ def test_calibrate_session(data, ds, tmp_path):
     f = empirical_null([x[1] for x in c.controls], [x[2] for x in c.controls])
     assert c.mu == f["mu"] and c.tau == f["tau"]
     assert c.widened["se"] >= c.se and c.shifted["coef"] == c.coef - c.mu
+    assert c.headline == "widened" and c.calibrated is c.widened
+    assert "calibrated, widened by tau" in c.summary() and "(alternative) shifted" in c.summary()
     assert "calibrated" in c.summary()
     c2 = type(c).load(c.save(tmp_path / "cal.json"))
     assert c2.tau == c.tau

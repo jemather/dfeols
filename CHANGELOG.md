@@ -50,7 +50,9 @@ break the API).
   outcomes=, placebos=, controls=)` and `dfeols.calibrate`: fits bias ~ N(mu, tau^2) to the
   controls by ML (each b_i ~ N(mu, tau^2 + se_i^2)) and reports the estimate as fitted,
   shifted by mu, and only widened by tau, with p-values and intervals, plus a test of tau = 0.
-  Negative-control outcomes are fitted in one multi-outcome model. Warns below 20 controls.
+  The headline (`Calibration.calibrated`) only widens; `shift=True` makes the shifted version
+  the headline. Negative-control outcomes are fitted in one multi-outcome model. Warns below
+  20 controls.
 
 ### Fixed
 

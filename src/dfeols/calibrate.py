@@ -10,9 +10,10 @@ controls' bias is modelled as N(mu, tau^2): control i's estimate b_i ~ N(mu, tau
 fitted by maximum likelihood. The treatment's estimate b (se) is then reported against
 N(mu, tau^2 + se^2): calibrated p = 2 Phi(-|b - mu| / sqrt(tau^2 + se^2)), and the interval
 (b - mu) +/- z sqrt(tau^2 + se^2). Since whether to subtract mu is a choice (it assumes the
-treatment carries the controls' average bias), the result also gives the version that only
-widens: b +/- z sqrt(tau^2 + se^2). The uncertainty of mu-hat and tau-hat themselves is not
-propagated; with few controls it is large, so fewer than MIN_CONTROLS draws a warning.
+treatment carries the controls' average bias), the headline by default only widens:
+b +/- z sqrt(tau^2 + se^2), p = 2 Phi(-|b| / sqrt(tau^2 + se^2)); `shift=True` makes the
+shifted version the headline. Both are always reported. The uncertainty of mu-hat and tau-hat
+themselves is not propagated; with few controls it is large, so fewer than MIN_CONTROLS draws a warning.
 """
 
 from __future__ import annotations
@@ -88,7 +89,13 @@ class Calibration:
     uncalibrated: dict = field(default_factory=dict)  # p, ci
     shifted: dict = field(default_factory=dict)  # coef - mu; se sqrt(se^2 + tau^2); p, ci
     widened: dict = field(default_factory=dict)  # coef; se sqrt(se^2 + tau^2); p, ci
+    headline: str = "widened"  # or "shifted" (calibrate(..., shift=True))
     path: str = ""
+
+    @property
+    def calibrated(self) -> dict:
+        """The headline calibrated estimate: coef, se, p, ci."""
+        return self.shifted if self.headline == "shifted" else self.widened
 
     def summary(self) -> str:
         z = f"{self.level:.0%}"
@@ -100,11 +107,15 @@ class Calibration:
             f"test of tau = 0: p = {self.lr_p:.3g}",
             f"  as fitted:         {self.coef:.6g} (se {self.se:.4g}), p = {u['p']:.3g}, "
             f"{z} CI [{u['ci'][0]:.4g}, {u['ci'][1]:.4g}]",
-            f"  calibrated, b - mu: {s['coef']:.6g} (se {s['se']:.4g}), p = {s['p']:.3g}, "
-            f"{z} CI [{s['ci'][0]:.4g}, {s['ci'][1]:.4g}]",
-            f"  calibrated, tau only: {w['coef']:.6g} (se {w['se']:.4g}), p = {w['p']:.3g}, "
-            f"{z} CI [{w['ci'][0]:.4g}, {w['ci'][1]:.4g}]",
         ]
+        rows = {
+            "widened": f"widened by tau:      {w['coef']:.6g} (se {w['se']:.4g}), p = {w['p']:.3g}, "
+            f"{z} CI [{w['ci'][0]:.4g}, {w['ci'][1]:.4g}]",
+            "shifted": f"shifted by mu, widened: {s['coef']:.6g} (se {s['se']:.4g}), p = {s['p']:.3g}, "
+            f"{z} CI [{s['ci'][0]:.4g}, {s['ci'][1]:.4g}]",
+        }
+        other = "shifted" if self.headline == "widened" else "widened"
+        lines += [f"  calibrated, {rows[self.headline]}", f"  (alternative) {rows[other]}"]
         if self.n < MIN_CONTROLS:
             lines.append(f"  note: {self.n} controls (< {MIN_CONTROLS}); mu and tau are poorly determined")
         return "\n".join(lines)
@@ -131,9 +142,17 @@ def _row(coef: float, se: float, z: float) -> dict:
 
 
 def calibrate(
-    coef: float, se: float, controls, *, model: str = "", treatment: str = "", level: float = 0.95
+    coef: float,
+    se: float,
+    controls,
+    *,
+    model: str = "",
+    treatment: str = "",
+    level: float = 0.95,
+    shift: bool = False,
 ) -> Calibration:
-    """Calibrate `coef` (`se`) on `controls`, a list of (name, coef, se)."""
+    """Calibrate `coef` (`se`) on `controls`, a list of (name, coef, se). The headline
+    widens the SE by tau; `shift=True` also subtracts mu."""
     controls = [(str(n), float(b), float(s)) for n, b, s in controls]
     if not controls:
         raise ValueError("no negative controls: pass outcomes=, placebos= or controls=")
@@ -161,4 +180,5 @@ def calibrate(
         uncalibrated=_row(float(coef), float(se), z),
         shifted=_row(float(coef) - fit["mu"], sc, z),
         widened=_row(float(coef), sc, z),
+        headline="shifted" if shift else "widened",
     )
