@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import dfeols
 from dfeols.calibrate import empirical_null
 from dfeols.formula import pyfixest_tol_kwargs
-from dfeols.permute import donors, p_value
+from dfeols.permute import _row_values, donors, p_value, row_split
 from dfeols.session import Session
 
 pf = pytest.importorskip("pyfixest")
@@ -36,7 +36,18 @@ def _data(seed=0):
     y = 0.3 * d + 0.5 * x + rng.normal(size=U)[u] + rng.normal(size=T)[t] + rng.normal(size=len(u)) * (1 + d)
     z = np.random.default_rng(seed + 100).normal(size=(3, len(u)))  # negative-control outcomes
     return pl.DataFrame(
-        {"unit": u, "t": t, "region": u % 3, "d": d, "x": x, "y": y, "z1": z[0], "z2": z[1], "z3": z[2]}
+        {
+            "rid": np.arange(len(u)),
+            "unit": u,
+            "t": t,
+            "region": u % 3,
+            "d": d,
+            "x": x,
+            "y": y,
+            "z1": z[0],
+            "z2": z[1],
+            "z3": z[2],
+        }
     )
 
 
@@ -156,10 +167,87 @@ def test_refusals(data, tmp_path_factory, tmp_path):
             s.permute(m, "d", draws=40, by="unit", time="t", seed=1, batch=40)
         with pytest.raises(Exception, match="varies within unit"):
             s.permute(m, "d", draws=2, by="unit", seed=1)  # d changes over time: needs time=
-        with pytest.raises(Exception, match="not built yet"):
-            s.permute(m, "d", draws=2)
+        with pytest.raises(Exception, match="distinct values"):
+            s.permute(m, "x", draws=2)  # continuous: rows need by=
+        with pytest.raises(Exception, match="needs by="):
+            s.permute(m, "d", draws=2, time="t")
         with pytest.raises(Exception, match="not a regressor"):
             s.permute(m, "y", draws=2, by="unit")
+
+
+# ------------------------------------------------------------- row permutation
+
+
+def _row_placebo(data, ds, seed, k, within=None):
+    """Draw k of the row permutation, built from the shards' rows as the session builds it."""
+    shards = [(s["id"], pl.read_parquet(ds.shard_paths(s))) for s in ds.shards]
+    vals = np.sort(data["d"].unique().to_numpy())
+    keys = np.sort(data[within].unique().to_numpy()) if within else np.zeros(1, np.int64)
+    counts = {}
+    for sid, df in shards:
+        codes = np.searchsorted(keys, df[within].to_numpy()) if within else np.zeros(df.height, int)
+        sidx, inv = np.unique(codes, return_inverse=True)
+        C = np.zeros((len(sidx), len(vals)), np.int64)
+        np.add.at(C, (inv, np.searchsorted(vals, df["d"].to_numpy())), 1)
+        counts[sid] = (sidx, C)
+    a = {"values": vals, "strata_keys": keys, "counts": counts}
+    pz = {"names": ["p"], "within": within, "strata_keys": keys, "values": vals, "seed": seed, "draws": [k]}
+    pz["split"] = row_split(a, seed, range(k, k + 1))
+    out = np.full(data.height, np.nan)
+    for sid, df in shards:
+        out[df["rid"].to_numpy()] = _row_values(pz, df, sid)[:, 0]
+    return out
+
+
+def test_row_permutation_matches_pyfixest(data, ds, tmp_path):
+    assert len(ds.shards) > 3
+    with _start("rows", ds, tmp_path) as s:
+        m = s.fit("y ~ d + x", cluster="unit")
+        p = s.permute(m, "d", draws=4, seed=11, batch=3)
+        w = s.permute(m, "d", draws=3, seed=12, batch=2, within="region", stat="coef")
+    assert p.by is None and p.units == data.height and "over 2,160 rows" in p.summary()
+    for k in range(4):
+        dk = _row_placebo(data, ds, 11, k)
+        assert dk.sum() == data["d"].sum() and not np.array_equal(dk, data["d"].to_numpy())
+        r = _pf(data, dk, {"CRV1": "unit"})
+        np.testing.assert_allclose(p.coefs["y"][k], r.coef()["dk"], rtol=1e-7)
+        np.testing.assert_allclose(p.draws["y"][k], r.tstat()["dk"], rtol=1e-6)
+    reg = data["region"].to_numpy()
+    for k in range(3):
+        dk = _row_placebo(data, ds, 12, k, within="region")
+        for g in range(3):  # each region keeps its own treated count
+            assert dk[reg == g].sum() == data["d"].to_numpy()[reg == g].sum()
+        np.testing.assert_allclose(w.coefs["y"][k], _pf(data, dk, "iid").coef()["dk"], rtol=1e-7)
+
+
+def test_row_split_is_uniform():
+    """Every row is treated with probability (treated / rows), shard sizes and order aside,
+    and pairs of rows on different shards are treated together as often as on one shard."""
+    sizes = {0: 5, 3: 3, 7: 4}  # 12 rows, 5 treated
+    a = {
+        "values": np.array([0.0, 1.0]),
+        "strata_keys": np.zeros(1, np.int64),
+        "counts": {
+            0: (np.array([0]), np.array([[5, 0]])),
+            3: (np.array([0]), np.array([[0, 3]])),
+            7: (np.array([0]), np.array([[2, 2]])),
+        },
+    }
+    K = 6000
+    split = row_split(a, 5, range(K))
+    pz = {
+        "names": [f"p{k}" for k in range(K)],
+        "values": a["values"],
+        "strata_keys": a["strata_keys"],
+        "seed": 5,
+        "draws": list(range(K)),
+        "split": split,
+    }
+    D = np.vstack([_row_values(pz, pl.DataFrame({"i": np.arange(n)}), sid) for sid, n in sizes.items()])
+    assert (D.sum(0) == 5).all()
+    np.testing.assert_allclose(D.mean(1), 5 / 12, atol=4 * np.sqrt(5 / 12 * 7 / 12 / K))
+    both = (D[:, None, :] * D[None, :, :]).mean(2)[~np.eye(12, dtype=bool)]
+    np.testing.assert_allclose(both, 5 / 12 * 4 / 11, atol=4 * np.sqrt(0.15 * 0.85 / K))
 
 
 # ------------------------------------------------------------- attribute permutation

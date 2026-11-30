@@ -16,9 +16,14 @@ break the API).
   batches, and the model is refitted with it. `stat="coef"` from cross-products alone;
   `stat="t"` under the model's vcov (one SE pass per batch for hetero/CRV1). Returns the draws,
   the two-sided randomization p-value and per-batch timing (`dfeols.permute.Permutation`);
-  draws are reproducible from the seed whatever the batch size. Not yet: permuting single rows
-  (`by=None`), IV models, an unbalanced panel of paths. Matches pyfixest draw by draw (dense and
+  draws are reproducible from the seed whatever the batch size. Not yet: IV models, an
+  unbalanced panel of paths. Matches pyfixest draw by draw (dense and
   iterated crossing FEs).
+- `Session.permute` without `by=`: single rows permuted (within `within=` strata of rows). Each
+  treatment value's count is split across the shards by multivariate hypergeometric draws on the
+  coordinator, and each shard shuffles its share over its rows: an exact uniform permutation for
+  a treatment with at most 1,000 distinct values (a continuous one is refused). Matches pyfixest
+  draw by draw; the split's uniformity (single rows and pairs across shards) is tested.
 - `Session.permute(..., attribute=, expression=)`: shuffle an attribute of the `by` units
   (an umpire's race) and recompute the treatment from its expression on every row (the race
   match `ump_race == pitcher_race`); the expression is checked to reproduce the treatment.

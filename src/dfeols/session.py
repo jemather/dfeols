@@ -3448,7 +3448,8 @@ class Session:
         """Randomization inference: reassign the treatment as the design could have, refit.
 
         Each draw shuffles the treatment paths of the `by` units among themselves (within
-        `within` strata), makes the placebo treatment on the shards, demeans it on the
+        `within` strata), or without `by` the treatment over single rows, makes the placebo
+        treatment on the shards, demeans it on the
         session's FEs and refits the model with it in place of `treatment`. Draws are demeaned
         `batch` at a time and only their statistics are kept.
 
@@ -3460,16 +3461,20 @@ class Session:
             The regressor to permute (declared or created).
         draws : int
             Number of permutations; default 1000.
-        by : str
-            The unit the treatment was assigned to (a column of the prepared data). Required:
-            permuting single rows is not built yet.
+        by : str, optional
+            The unit the treatment was assigned to (a column of the prepared data). Without
+            it, single rows are permuted (each observation was randomized): each value's
+            count is split across the shards by a multivariate hypergeometric draw and
+            shuffled over the shard's rows, an exact uniform permutation for a treatment with
+            at most 1,000 distinct values (a continuous one is refused).
         time : str, optional
             With a treatment that changes over time: a unit's path is its value at each
             time, kept whole (staggered adoption keeps its timing). Each unit's donor must be
             observed whenever the unit is. Without it, the treatment must be constant within
             a unit.
         within : str, optional
-            Strata, constant within a unit: units are shuffled only within them.
+            Strata, constant within a unit: units are shuffled only within them. Without
+            `by`, a column of the rows: rows are shuffled only within them (blocks).
         attribute : str, optional
             Shuffle this attribute of the `by` units (constant within a unit) instead of the
             treatment, and recompute the treatment from `expression` on every row. For a

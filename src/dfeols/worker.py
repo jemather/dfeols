@@ -302,6 +302,8 @@ def _load(
             raw.update(_expr_columns(e))
     if plan.placebo:
         raw.update(c for c in (plan.placebo["by"], plan.placebo.get("time")) if c)
+        if plan.placebo.get("rows") and plan.placebo.get("within"):  # row permutation's strata
+            raw.add(plan.placebo["within"])
         if plan.placebo.get("expression"):  # an attribute's permutation recomputes the treatment
             from .expr import columns as _expr_columns
 
@@ -925,7 +927,7 @@ def _prepare(
     if plan.placebo:  # on the settled rows: the assignment table was built from these
         from .permute import placebo_columns
 
-        df = placebo_columns(plan.placebo, df, loaded)
+        df = placebo_columns(plan.placebo, df, loaded, shard_id)
     w = df[plan.weights].to_numpy().astype(np.float64) if plan.weights else np.ones(df.height)
     return df, n0, local_codes, w
 

@@ -17,6 +17,13 @@ treatment is recomputed from its expression on every row (the race match of umpi
 pitcher). Each draw's permutation comes from its own child of the seed's SeedSequence, so
 draws do not depend on the batching.
 
+Without `by=`, single rows are permuted (within `within=` strata, a column of the rows): the
+design randomized each observation. The treatment's values are a multiset over the rows, so a
+uniform permutation of them is: split each value's count across the shards by a multivariate
+hypergeometric draw (the coordinator, from draw k's seed), then shuffle each shard's share
+over its rows (the shard, from the seed of draw k and shard). Exact for any treatment with at
+most MAX_ROW_VALUES distinct values (binary, multi-arm, doses); a continuous one is refused.
+
 Statistics: `"coef"`, the placebo coefficient, from the cross-products alone (no pass over the
 data beyond demeaning the draws); `"t"`, the placebo t statistic under the model's vcov, which
 for hetero and CRV1 takes one pass per batch for the meats. The p-value is two-sided,
@@ -50,6 +57,7 @@ TREAT_COL = "__ptreat"
 PLACEBO_COL = "__perm"
 STATS = ("t", "coef")
 CHECK_COLS = ("__pchk_expr", "__pchk_treat")
+MAX_ROW_VALUES = 1000  # distinct treatment values a row permutation splits across shards
 
 
 # ---------------------------------------------------------------- shard side
@@ -69,7 +77,40 @@ def _lookup(series: pl.Series, keys: np.ndarray) -> np.ndarray:
     return np.where(ok, i, -1).astype(np.int64)
 
 
-def placebo_columns(pz: dict, df: pl.DataFrame, loaded: dict | None) -> pl.DataFrame:
+def _row_values(pz: dict, df: pl.DataFrame, shard_id: int | None) -> np.ndarray:
+    """Row permutation: n x b, each draw's share of the treatment values for this shard
+    (pz["split"][shard_id], per stratum) shuffled over the shard's rows in that stratum."""
+    n, b = df.height, len(pz["names"])
+    V = np.zeros((n, b))
+    if not n:
+        return V
+    if shard_id is None or shard_id not in pz["split"]:
+        raise RuntimeError(f"row permutation: shard {shard_id} has rows but no share of the treatment")
+    sidx, X = pz["split"][shard_id]
+    codes = _lookup(df[pz["within"]], pz["strata_keys"]) if pz.get("within") else np.zeros(n, np.int64)
+    order = np.argsort(codes, kind="stable")
+    bounds = np.searchsorted(codes[order], np.r_[sidx, sidx + 1])
+    want = X[:, :, 0].sum(1) if b else np.zeros(len(sidx), np.int64)
+    got = bounds[len(sidx) :] - bounds[: len(sidx)]
+    if (codes < 0).any() or got.sum() != n or (got != want).any():
+        raise RuntimeError(
+            f"row permutation: shard {shard_id}'s rows ({n:,}) are not the rows the assignment "
+            f"pass counted ({int(want.sum()):,})"
+        )
+    vals = np.asarray(pz["values"], np.float64)
+    for j, k in enumerate(pz["draws"]):
+        rng = np.random.default_rng(np.random.SeedSequence(pz["seed"], spawn_key=(k, shard_id + 1)))
+        for i in range(len(sidx)):
+            rows = order[bounds[i] : bounds[len(sidx) + i]]
+            v = np.repeat(vals, X[i, :, j])
+            rng.shuffle(v)
+            V[rows, j] = v
+    return V
+
+
+def placebo_columns(
+    pz: dict, df: pl.DataFrame, loaded: dict | None, shard_id: int | None = None
+) -> pl.DataFrame:
     """The batch's placebo treatments on a shard's settled rows. Paths: row i of unit u at time
     t gets P[donor[u, k], t - shift[k]] for draw k (shift 0 for permutations). Attributes: the
     treatment expression evaluated with the attribute column replaced by P[donor[u, k]]. Rows
@@ -77,6 +118,9 @@ def placebo_columns(pz: dict, df: pl.DataFrame, loaded: dict | None) -> pl.DataF
     set to 0."""
     names = list(pz["names"])
     n = df.height
+    if pz.get("rows"):
+        V = _row_values(pz, df, shard_id)
+        return df.with_columns([pl.Series(nm, V[:, j]) for j, nm in enumerate(names)])
     u = _lookup(df[pz["by"]], pz["unit_keys"])
     bad = u < 0
     D = pz["donor"][np.where(bad, 0, u)]  # n x b
@@ -113,14 +157,19 @@ def placebo_columns(pz: dict, df: pl.DataFrame, loaded: dict | None) -> pl.DataF
     return df.with_columns([pl.Series(nm, V[:, j]) for j, nm in enumerate(names)])
 
 
-def assign_task(plan, sid: int, files: list[str], keys: list[str], within: str | None) -> dict:
+def assign_task(
+    plan, sid: int, files: list[str], keys: list[str], within: str | None, rows: bool = False
+) -> dict:
     """Per shard: the treatment's min and max per (unit[, time]) on the session's rows, and
-    the strata's per unit."""
+    the strata's per unit; with `rows`, the count of rows per ([within,] treatment value)."""
     from .worker import _prepare
 
     df, _, _, _ = _prepare(
         plan, sid, files, {}, extra=tuple(dict.fromkeys([*keys, *([within] if within else [])]))
     )
+    if rows:
+        g = [*([within] if within else []), TREAT_COL]
+        return {"table": df.group_by(g).len("n").with_columns(sid=pl.lit(sid)), "n": df.height, "check": 0.0}
     aggs = [pl.col(TREAT_COL).min().alias("dmin"), pl.col(TREAT_COL).max().alias("dmax")]
     if within:
         aggs += [pl.col(within).min().alias("wmin"), pl.col(within).max().alias("wmax")]
@@ -260,6 +309,87 @@ def donors(strata: np.ndarray, seed: int, draws: range) -> np.ndarray:
     return out
 
 
+def row_assignment(spec, ds, base, executor, treat_expr: str, within: str | None, prog) -> dict:
+    """Row permutation's assignment: the treatment's distinct values, the strata's keys, and
+    per shard the strata it has and its count of each value in them ({sid: (strata, S x V)}).
+    Refuses more than MAX_ROW_VALUES distinct values and null strata."""
+    plan = _sample_plan(spec, ds, base, ((TREAT_COL, treat_expr),))
+    parts: list[pl.DataFrame] = []
+
+    def on(tid, r):
+        if r["n"]:
+            parts.append(r["table"])
+
+    tasks = [
+        (s["id"], max(s["rows"], 1), (plan, s["id"], ds.shard_paths(s), [], within, True)) for s in ds.shards
+    ]
+    prog.add_stage("assignment", {s["id"]: max(s["rows"], 1) for s in ds.shards}, title="treatment counts")
+    prog.start("assignment")
+    executor.run(assign_task, tasks, on, prog, "assignment")
+    prog.finish("assignment", log=False)
+    if not parts:
+        raise ValueError("the session's sample has no rows")
+    tab = pl.concat(parts)
+    if within and tab[within].null_count():
+        nn = int(tab.filter(pl.col(within).is_null())["n"].sum())
+        raise ValueError(f"within={within!r} is missing on {nn:,} of the session's rows")
+    values = tab[TREAT_COL].unique().sort().to_numpy()
+    if len(values) > MAX_ROW_VALUES:
+        raise ValueError(
+            f"the treatment takes {len(values):,} distinct values on the session's rows: permuting "
+            f"single rows splits each value's count across the shards, for at most "
+            f"{MAX_ROW_VALUES:,} values (a discrete treatment); pass by= to permute units"
+        )
+    strata_keys = tab[within].unique().sort().to_numpy() if within else np.zeros(1, np.int64)
+    vi = _lookup(tab[TREAT_COL], values)
+    si = _lookup(tab[within], strata_keys) if within else np.zeros(tab.height, np.int64)
+    sids = tab["sid"].to_numpy()
+    cnt = tab["n"].to_numpy().astype(np.int64)
+    counts = {}
+    for sid in np.unique(sids):
+        m = sids == sid
+        sidx, inv = np.unique(si[m], return_inverse=True)
+        C = np.zeros((len(sidx), len(values)), np.int64)
+        np.add.at(C, (inv, vi[m]), cnt[m])
+        counts[int(sid)] = (sidx.astype(np.int64), C)
+    return {
+        "values": values,
+        "strata_keys": strata_keys,
+        "counts": counts,
+        "cells": int(cnt.sum()),
+        "strata": len(strata_keys),
+    }
+
+
+def row_split(a: dict, seed: int, draws: range) -> dict:
+    """{sid: (strata, S_h x V x len(draws))}: draw k's count of each treatment value on each
+    shard's rows of each stratum. Within a stratum, shard by shard in id order, a multivariate
+    hypergeometric draw of the shard's rows from the values not yet placed, from child k of
+    SeedSequence(seed) (so a draw is the same whatever the batching); with the shards' shuffles
+    (`_row_values`) a uniform permutation of the treatment over the stratum's rows."""
+    V, S = len(a["values"]), len(a["strata_keys"])
+    sids = sorted(a["counts"])
+    tot = np.zeros((S, V), np.int64)
+    for sidx, C in a["counts"].values():
+        tot[sidx] += C
+    out = {
+        sid: (a["counts"][sid][0], np.zeros((*a["counts"][sid][1].shape, len(draws)), np.int64))
+        for sid in sids
+    }
+    for j, k in enumerate(draws):
+        rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(k,)))
+        rem = tot.copy()
+        for sid in sids:
+            sidx, C = a["counts"][sid]
+            X = out[sid][1]
+            for i, s in enumerate(sidx):
+                n = int(C[i].sum())
+                x = rem[s].copy() if n == rem[s].sum() else rng.multivariate_hypergeometric(rem[s], n)
+                X[i, :, j] = x
+                rem[s] -= x
+    return out
+
+
 @dataclass
 class Permutation:
     """A permutation test's result (`Session.permute`)."""
@@ -273,7 +403,7 @@ class Permutation:
     coefs: dict  # outcome -> list of the draws' coefficient
     p_value: dict  # outcome -> two-sided randomization p-value
     K: int
-    by: str
+    by: str | None  # None: single rows permuted
     time: str | None
     within: str | None
     seed: int
@@ -290,7 +420,11 @@ class Permutation:
         lines = [
             f"permutation test: {self.model}, treatment {self.treatment}"
             + (f" = {self.expression}" if self.attribute else "")
-            + f", {self.K} draws of the {what} {self.units:,} {self.by} units"
+            + (
+                f", {self.K} draws of the {what} {self.units:,} {self.by} units"
+                if self.by
+                else f", {self.K} draws of the treatment over {self.rows:,} rows"
+            )
             + (f" (paths over {self.time})" if self.time else "")
             + (f" within {self.within}" if self.within else "")
             + f", statistic {self.stat}"
@@ -453,11 +587,10 @@ def run(mgr, req: dict) -> dict:
         K = int(req.get("draws") or 1000)
         if stat not in STATS:
             raise ValueError(f"stat must be one of {STATS}, not {stat!r}")
-        if not by:
-            raise NotImplementedError(
-                "permutation of single rows (by=None) is not built yet: rows sit in different "
-                "shards, so it needs a split of the treated count across shards first; pass by= "
-                "(the unit the treatment was assigned to)"
+        if not by and (attr or time_col):
+            raise ValueError(
+                f"{'attribute=' if attr else 'time='} needs by= (the unit whose "
+                f"{'attribute' if attr else 'path'} is shuffled); without by= single rows are permuted"
             )
         if attr and time_col:
             raise ValueError("attribute= permutes a fixed attribute of the units; time= does not apply")
@@ -572,14 +705,29 @@ def run(mgr, req: dict) -> dict:
                 f"{expression!r} differs from {treat} by up to {a['check']:.3g} on the session's "
                 "rows: the expression must reproduce the treatment"
             )
+    elif not by:
+        a = row_assignment(spec, ds, d, mgr.executor, expr, within, prog)
     else:
         a = assignment(spec, ds, d, mgr.executor, expr, by, time_col, within, prog)
         if kind == "placebo":
             edge = _shift_cells(a["P"], shifts)
     t_assign = time.time() - ta
-    U = len(a["unit_keys"])
+    U = len(a["unit_keys"]) if by else int(a["cells"])
 
     def make_pz(rng_k: range) -> dict:
+        if not by:
+            return {
+                "names": [f"{PLACEBO_COL}{k}" for k in rng_k],
+                "labels": [f"{treat} draw {k + 1}" for k in rng_k],
+                "rows": True,
+                "by": None,
+                "within": within,
+                "values": a["values"],
+                "strata_keys": a["strata_keys"],
+                "seed": seed,
+                "draws": list(rng_k),
+                "split": row_split(a, seed, rng_k),
+            }
         pz = {
             "names": [f"{PLACEBO_COL}{k}" for k in rng_k],
             "by": by,
