@@ -267,7 +267,14 @@ def build_plan(
     for name in [*(t.base for t in f.fe_terms), *names_cl]:
         key.update(fe_components(name))
     row_key_cols = tuple(sorted(c for c in key if c in ds.columns))
-    spec_id = f.fingerprint(cluster=cluster_key(cluster), weights=weights, singletons=drop_singletons)
+    from . import expr as _expr
+
+    # the subset is part of the spec: the singleton masks and the shard cache are keyed by it
+    # (ZTF base6 diagnose: per-field subsets in one workdir reused each other's masks)
+    spec_id = f.fingerprint(
+        cluster=cluster_key(cluster), weights=weights, singletons=drop_singletons,
+        **({"subset": _expr.canonical(subset)} if subset is not None else {}),
+    )  # fmt: skip
     return Plan(
         formula=f,
         spec_id=spec_id,

@@ -1275,7 +1275,8 @@ def _meat(plan: Plan, X: np.ndarray, E: np.ndarray, w: np.ndarray, cl, out: dict
     if crv:
         order = np.argsort(cl, kind="stable")
         cls = cl[order]
-        starts = np.flatnonzero(np.r_[True, cls[1:] != cls[:-1]])
+        # a shard the subset or singletons emptied has no clusters (not one at cls[0])
+        starts = np.flatnonzero(np.r_[True, cls[1:] != cls[:-1]]) if len(cls) else np.zeros(0, np.intp)
         codes = cls[starts]
         if plan.cluster_local:
             meat_c = np.empty((m, k, k))

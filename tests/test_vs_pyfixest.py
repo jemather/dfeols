@@ -936,6 +936,96 @@ def test_singleton_masks_reused_after_a_failed_fit(singleton_data, tmp_path, mon
     assert r3.timing["singleton_passes"] >= 2 and r3.N == ref.N
 
 
+@pytest.mark.parametrize("crossing_fe", ["dense", "iterate"])
+def test_a_subset_that_empties_shards(singleton_data, tmp_path, crossing_fe):
+    # ZTF base6 diagnose (2026-11-30): subset="fieldid == 221" on objectid shards left most shards
+    # with no rows, and the two-way CRV meat (objectid+visit) of an empty shard indexed cls[0]
+    # (IndexError in round 2). The fit must equal a fit on the subset's rows prepped on their own.
+    import polars as pl
+
+    fes = ["spell", "week", "tenure", "rare"]
+    ds = dfeols.prep(
+        singleton_data, shard_dir=tmp_path / "s", partition="id_a", fixed_effects=fes,
+        clusters=["id_a", "week"], target_rows=3000,
+    )  # fmt: skip
+    cut = int(singleton_data["id_a"].median())
+    sub = singleton_data.filter(pl.col("id_a") < cut)
+    ds_sub = dfeols.prep(
+        sub, shard_dir=tmp_path / "t", partition="id_a", fixed_effects=fes, clusters=["id_a", "week"],
+        target_rows=3000,
+    )
+    assert len(ds.shards) > len(ds_sub.shards)  # the subset leaves shards empty
+    f = "eng ~ feat + posts | spell + tenure + rare"
+    kw = dict(cluster="id_a+week", vcov=["CRV1", "hetero"], crossing_fe=crossing_fe, log_every=1e9)
+    if crossing_fe == "iterate":
+        kw.update(level_space_gb=0, iter_tol=1e-13)
+    else:
+        kw.update(max_dummy_levels=10_000)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # slow-convergence warnings at iter_tol 1e-13
+        r = dfeols.fit(ds, f, subset=f"id_a < {cut}", workdir=str(tmp_path / "a"), **kw)
+        ref = dfeols.fit(ds_sub, f, workdir=str(tmp_path / "b"), **kw)
+    assert r.N == ref.N
+    np.testing.assert_allclose(r.coef(), ref.coef(), rtol=1e-9)
+    for v in ("CRV1", "hetero"):
+        np.testing.assert_allclose(r.vcov(type=v), ref.vcov(type=v), rtol=1e-9)
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_meat_of_an_empty_shard(local):
+    # ZTF base6 diagnose: shards a subset emptied reached the CRV meat with no rows, which read
+    # cls[0] (IndexError); an empty shard adds nothing to the sandwich
+    from types import SimpleNamespace
+
+    from dfeols.worker import _meat
+
+    k, m = 3, 2
+    plan = SimpleNamespace(vcov_types=("CRV1", "hetero"), cluster=("a", None, None), cluster_local=local)
+    out = {}
+    _meat(plan, np.zeros((0, k)), np.zeros((0, m)), np.zeros(0), np.zeros(0, np.int64), out)
+    np.testing.assert_array_equal(out["meat_hetero"], np.zeros((m, k, k)))
+    if local:
+        np.testing.assert_array_equal(out["meat_crv"], np.zeros((m, k, k)))
+    else:
+        assert out["cluster_codes"].shape == (0,) and out["cluster_scores"].shape == (m, 0, k)
+
+
+def test_singleton_masks_are_not_reused_across_subsets(singleton_data, tmp_path, monkeypatch):
+    # ZTF base6 diagnose: per-field fits shared a workdir; one failed after its singleton passes,
+    # and the next field's fit reused its masks (the spec id behind the masks left out the subset),
+    # then failed on a mask of the wrong length. A different subset recomputes the masks.
+    import dfeols.estimate as est
+
+    ds = dfeols.prep(
+        singleton_data, shard_dir=tmp_path / "s", partition="id_a",
+        fixed_effects=["spell", "week", "tenure", "rare"], clusters=["id_a"], target_rows=3000,
+    )  # fmt: skip
+    f = "eng ~ feat + posts | spell + tenure + rare"
+    kw = dict(cluster="id_a", crossing_fe="dense", max_dummy_levels=10_000, log_every=1e9)
+    wd = tmp_path / "wd"
+
+    def boom(*a, **k):
+        raise RuntimeError("killed after the singleton passes")
+
+    monkeypatch.setattr(est, "check_sample", boom)
+    with pytest.raises(RuntimeError, match="killed after"):
+        dfeols.fit(ds, f, subset="feat > 0", workdir=str(wd), **kw)
+    monkeypatch.undo()
+    assert (wd / "singletons" / est.SINGLETONS_DONE).exists()
+    r = dfeols.fit(ds, f, subset="feat <= 0", workdir=str(wd), **kw)
+    ref = dfeols.fit(ds, f, subset="feat <= 0", workdir=str(tmp_path / "ref"), **kw)
+    assert not r.timing["singletons_reused"]
+    assert r.N == ref.N
+    np.testing.assert_allclose(r.coef(), ref.coef(), rtol=1e-12)
+    # the same subset after a failure still reuses them
+    monkeypatch.setattr(est, "check_sample", boom)
+    with pytest.raises(RuntimeError):
+        dfeols.fit(ds, f, subset="feat <= 0", workdir=str(wd), **kw)
+    monkeypatch.undo()
+    r2 = dfeols.fit(ds, f, subset="feat <= 0", workdir=str(wd), **kw)
+    assert r2.timing["singletons_reused"] and r2.N == ref.N
+
+
 def test_round1_checkpoint_resumes_a_failed_fit(ds_cw, tmp_path, monkeypatch):
     # plan C with a pass per step saves round 1; a fit that dies after it (D11 H L2: CG failed
     # 2.5 h after round 1) resumes there in the same workdir, with the same result, and only
