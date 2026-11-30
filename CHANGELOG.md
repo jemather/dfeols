@@ -19,6 +19,26 @@ break the API).
   draws are reproducible from the seed whatever the batch size. Not yet: permuting single rows
   (`by=None`), IV models, an unbalanced panel of paths. Matches pyfixest draw by draw (dense and
   iterated crossing FEs).
+- `Session.permute(..., attribute=, expression=)`: shuffle an attribute of the `by` units
+  (an umpire's race) and recompute the treatment from its expression on every row (the race
+  match `ump_race == pitcher_race`); the expression is checked to reproduce the treatment.
+  Refuses a model with an interaction of the treatment (it would stay at the observed
+  assignment). Draws' SEs are kept (`Permutation.ses`).
+- Sessions: placebo dates, `Session.placebo(model, treatment, unit=, time=, shifts=(-2, -3, -4))`.
+  Each unit's treatment path is moved along the sorted times and added to the model next to
+  the treatment (shift -k: an event-study lead), all shifts demeaned and their SEs taken in
+  batches. Paths are held at their end value past the first or last time (counted per shift);
+  a gap inside a unit's times is refused. `dfeols.permute.Placebo`.
+- Negative-control calibration (Schuemie et al. 2014), `Session.calibrate(model, treatment,
+  outcomes=, placebos=, controls=)` and `dfeols.calibrate`: fits bias ~ N(mu, tau^2) to the
+  controls by ML (each b_i ~ N(mu, tau^2 + se_i^2)) and reports the estimate as fitted,
+  shifted by mu, and only widened by tau, with p-values and intervals, plus a test of tau = 0.
+  Negative-control outcomes are fitted in one multi-outcome model. Warns below 20 controls.
+
+### Fixed
+
+- `Session.permute` failed on a model with `i()` terms (the stored formula has them expanded
+  to level names, which did not parse again).
 - Every model fit lists its steps in the log before the first one starts (`<what> <label>:
   plan` and a bullet per step), with what is known ahead of time. `fit`: the data, workers and
   FEs (nested or crossing, with levels); drop singletons, demean + X'X, FE solve, residuals +

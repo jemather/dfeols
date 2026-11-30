@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Ted Matherly
-"""Permutation (randomization) inference in sessions: `Session.permute`.
+"""Permutation (randomization) inference and placebo dates in sessions: `Session.permute`,
+`Session.placebo`.
 
 The treatment is reassigned as the design could have assigned it, `draws` times, and the
 model refitted on each placebo. Each draw is a column made on the shards and demeaned on the
@@ -10,9 +11,11 @@ the draws' statistics is kept.
 Assignment is by unit (`by=`): the units' treatment paths are shuffled among the units,
 within strata (`within=`, constant within a unit) if given. With `time=`, a unit's path is its
 treatment at each time, so a state that adopted in 2004 hands that path to another state
-(staggered timing kept); without it the treatment must be constant within a unit. Each draw's
-permutation comes from its own child of the seed's SeedSequence, so draws do not depend on the
-batching.
+(staggered timing kept); without it the treatment must be constant within a unit. With
+`attribute=`, what is shuffled is an attribute of the units (an umpire's race), and the
+treatment is recomputed from its expression on every row (the race match of umpire and
+pitcher). Each draw's permutation comes from its own child of the seed's SeedSequence, so
+draws do not depend on the batching.
 
 Statistics: `"coef"`, the placebo coefficient, from the cross-products alone (no pass over the
 data beyond demeaning the draws); `"t"`, the placebo t statistic under the model's vcov, which
@@ -22,6 +25,13 @@ for hetero and CRV1 takes one pass per batch for the meats. The p-value is two-s
 Fisher's randomization test; the studentized version is valid more broadly under
 heterogeneous effects (Chung and Romano 2013, Ann. Statist. 41(2); DiCiccio and Romano 2017,
 JASA 112(519)).
+
+Placebo dates (`Session.placebo`) use the same machinery with each unit its own donor and the
+path moved in time: shift -k puts the treatment k periods early (an event-study lead). The
+shifted column is added to the model, next to the real treatment, so its coefficient is a
+negative control: zero absent anticipation and pre-trends. Shifts move along the sorted times
+observed in the sample (not calendar arithmetic); beyond the first or last time the path is
+held at its end value, and those cells are counted.
 """
 
 from __future__ import annotations
@@ -39,6 +49,7 @@ import polars as pl
 TREAT_COL = "__ptreat"
 PLACEBO_COL = "__perm"
 STATS = ("t", "coef")
+CHECK_COLS = ("__pchk_expr", "__pchk_treat")
 
 
 # ---------------------------------------------------------------- shard side
@@ -59,20 +70,38 @@ def _lookup(series: pl.Series, keys: np.ndarray) -> np.ndarray:
 
 
 def placebo_columns(pz: dict, df: pl.DataFrame, loaded: dict | None) -> pl.DataFrame:
-    """The batch's placebo treatments on a shard's settled rows: row i of unit u at time t gets
-    P[donor[u, k], t] for draw k. Rows with no value (the donor not observed at t) are counted
-    in loaded["created_missing"] (demean_once refuses the batch) and set to 0."""
+    """The batch's placebo treatments on a shard's settled rows. Paths: row i of unit u at time
+    t gets P[donor[u, k], t - shift[k]] for draw k (shift 0 for permutations). Attributes: the
+    treatment expression evaluated with the attribute column replaced by P[donor[u, k]]. Rows
+    with no value are counted in loaded["created_missing"] (demean_once refuses the batch) and
+    set to 0."""
     names = list(pz["names"])
     n = df.height
     u = _lookup(df[pz["by"]], pz["unit_keys"])
     bad = u < 0
     D = pz["donor"][np.where(bad, 0, u)]  # n x b
-    if pz.get("time"):
+    if not n:
+        V = np.zeros((0, len(names)))
+    elif pz.get("attribute"):
+        from .expr import compile as _expr
+
+        e = _expr(pz["expression"])
+        cols = []
+        for j in range(len(names)):
+            a = np.asarray(pz["P"][D[:, j]], np.float64)
+            a[bad] = np.nan
+            col = pl.Series(pz["attribute"], a).fill_nan(None)
+            cols.append(df.with_columns(col).select(e).to_series().cast(pl.Float64).to_numpy())
+        V = np.column_stack(cols)
+    elif pz.get("time"):
         t = _lookup(df[pz["time"]], pz["time_keys"])
         bad |= t < 0
-        V = pz["P"][D, np.where(t < 0, 0, t)[:, None]] if n else np.zeros((0, len(names)))
+        tt = np.where(t < 0, 0, t)[:, None]
+        if pz.get("shift") is not None:
+            tt = np.clip(tt - np.asarray(pz["shift"], np.int64)[None, :], 0, len(pz["time_keys"]) - 1)
+        V = pz["P"][D, tt]
     else:
-        V = pz["P"][D] if n else np.zeros((0, len(names)))
+        V = pz["P"][D]
     V = np.asarray(V, np.float64).reshape(n, len(names))
     V[bad] = np.nan
     miss = ~np.isfinite(V)
@@ -95,7 +124,10 @@ def assign_task(plan, sid: int, files: list[str], keys: list[str], within: str |
     aggs = [pl.col(TREAT_COL).min().alias("dmin"), pl.col(TREAT_COL).max().alias("dmax")]
     if within:
         aggs += [pl.col(within).min().alias("wmin"), pl.col(within).max().alias("wmax")]
-    return {"table": df.group_by(keys).agg(aggs), "n": df.height}
+    chk = 0.0
+    if CHECK_COLS[0] in df.columns and df.height:  # the expression reproduces the treatment
+        chk = float(df.select((pl.col(CHECK_COLS[0]) - pl.col(CHECK_COLS[1])).abs().max()).item())
+    return {"table": df.group_by(keys).agg(aggs), "n": df.height, "check": chk}
 
 
 # ---------------------------------------------------------------- coordinator
@@ -127,19 +159,35 @@ def _sample_plan(spec, ds, base, created: tuple):
 
 
 def assignment(
-    spec, ds, base, executor, treat_expr: str, by: str, time_col: str | None, within: str | None, prog
+    spec,
+    ds,
+    base,
+    executor,
+    treat_expr: str,
+    by: str,
+    time_col: str | None,
+    within: str | None,
+    prog,
+    check: tuple[str, str] | None = None,
+    what: str = "the treatment",
 ):
     """The design's assignment over the session's rows: sorted unit keys, sorted time keys
     (or None), P (units x times, NaN where a unit is not observed; a vector without time),
-    and each unit's stratum code. Refuses a treatment that varies within (unit[, time]) or
-    strata that vary within a unit."""
-    plan = _sample_plan(spec, ds, base, ((TREAT_COL, treat_expr),))
+    and each unit's stratum code. Refuses a treatment (`what`) that varies within
+    (unit[, time]) or strata that vary within a unit. `check` (expression, treatment): the
+    largest absolute difference between them on the session's rows, as "check"."""
+    created = ((TREAT_COL, treat_expr),)
+    if check:
+        created += tuple(zip(CHECK_COLS, check))
+    plan = _sample_plan(spec, ds, base, created)
     keys = [by] + ([time_col] if time_col else [])
     parts: list[pl.DataFrame] = []
+    worst = [0.0]
 
     def on(tid, r):
         if r["n"]:
             parts.append(r["table"])
+            worst[0] = max(worst[0], r["check"])
 
     tasks = [
         (s["id"], max(s["rows"], 1), (plan, s["id"], ds.shard_paths(s), keys, within)) for s in ds.shards
@@ -159,8 +207,9 @@ def assignment(
         where = f"({by}, {time_col})" if time_col else by
         hint = "" if time_col else "; for a treatment that changes over time pass time="
         raise ValueError(
-            f"the treatment varies within {where} on {var.height:,} of {tab.height:,} cells "
-            f"(e.g. {var.row(0, named=True)}){hint}: permutation reassigns whole units' paths"
+            f"{what} varies within {where} on {var.height:,} of {tab.height:,} cells "
+            f"(e.g. {var.row(0, named=True)}){hint}: permutation reassigns whole units' "
+            + ("values" if check else "paths")
         )
     units = tab.select(by).unique().sort(by)
     unit_keys = units[by].to_numpy()
@@ -184,7 +233,14 @@ def assignment(
         time_keys = None
         P = np.full(len(unit_keys), np.nan)
         P[ui] = tab["dmin"].to_numpy()
-    return {"unit_keys": unit_keys, "time_keys": time_keys, "P": P, "strata": strata, "cells": tab.height}
+    return {
+        "unit_keys": unit_keys,
+        "time_keys": time_keys,
+        "P": P,
+        "strata": strata,
+        "cells": tab.height,
+        "check": worst[0],
+    }
 
 
 def donors(strata: np.ndarray, seed: int, draws: range) -> np.ndarray:
@@ -223,13 +279,18 @@ class Permutation:
     seed: int
     rows: int
     units: int
+    attribute: str | None = None
+    expression: str | None = None
+    ses: dict = field(default_factory=dict)  # outcome -> the draws' SEs (stat "t")
     timing: dict = field(default_factory=dict)
     path: str = ""
 
     def summary(self) -> str:
+        what = f"{self.attribute} of" if self.attribute else "treatment of"
         lines = [
-            f"permutation test: {self.model}, treatment {self.treatment}, {self.K} draws "
-            f"of {self.units:,} {self.by} units"
+            f"permutation test: {self.model}, treatment {self.treatment}"
+            + (f" = {self.expression}" if self.attribute else "")
+            + f", {self.K} draws of the {what} {self.units:,} {self.by} units"
             + (f" (paths over {self.time})" if self.time else "")
             + (f" within {self.within}" if self.within else "")
             + f", statistic {self.stat}"
@@ -240,7 +301,8 @@ class Permutation:
             c = np.asarray(self.coefs[y], float)
             c = c[np.isfinite(c)]
             lines.append(
-                f"  {y}: coef {o['coef']:.6g} (analytic se {o['se']:.4g}); placebo coef sd "
+                f"  {y}: coef {o['coef']:.6g} (analytic se {o['se']:.4g}); placebo coef mean "
+                f"{c.mean() if len(c) else float('nan'):.4g}, sd "
                 f"{c.std(ddof=1) if len(c) > 1 else float('nan'):.4g}; "
                 f"randomization p = {self.p_value[y]:.4g}"
             )
@@ -253,7 +315,75 @@ class Permutation:
     def load(cls, path) -> Permutation:
         doc = json.loads(Path(path).read_text())
         doc["path"] = str(path)
-        return cls(**{k: doc[k] for k in cls.__dataclass_fields__ if k in doc})
+        return cls(**{k: _nan(doc[k]) for k in cls.__dataclass_fields__ if k in doc})
+
+
+@dataclass
+class Placebo:
+    """Placebo dates' result (`Session.placebo`): for each shift, the shifted treatment's
+    coefficient and SE in the model with the real treatment kept."""
+
+    model: str
+    treatment: str
+    shifts: list
+    unit: str
+    time: str
+    vcov: str
+    observed: dict  # outcome -> the model's own {"coef", "se"} of the treatment
+    coef: dict  # outcome -> per shift
+    se: dict  # outcome -> per shift
+    edge_cells: dict  # shift -> unit-times whose shifted time is beyond the observed times
+    rows: int
+    units: int
+    timing: dict = field(default_factory=dict)
+    path: str = ""
+
+    def controls(self, y: str | None = None) -> list[tuple[str, float, float]]:
+        """(name, coef, se) per shift: negative controls for `calibrate`."""
+        y = y or next(iter(self.coef))
+        return [
+            (f"{self.treatment} {s:+d}", b, e)
+            for s, b, e in zip(self.shifts, self.coef[y], self.se[y])
+            if np.isfinite(b) and np.isfinite(e)
+        ]
+
+    def summary(self) -> str:
+        lines = [
+            f"placebo dates: {self.model}, {self.treatment} shifted along {self.time} within "
+            f"{self.units:,} {self.unit} units, added next to {self.treatment} ({self.vcov})"
+        ]
+        for y in self.coef:
+            o = self.observed[y]
+            lines.append(f"  {y}: {self.treatment} {o['coef']:.6g} (se {o['se']:.4g})")
+            for s, b, e in zip(self.shifts, self.coef[y], self.se[y]):
+                edge = self.edge_cells.get(str(s), 0)
+                lines.append(
+                    f"    shift {s:+d}: {b:.6g} (se {e:.4g}, t {b / e:.3g})"
+                    + (f"; {edge:,} unit-times held at the end value" if edge else "")
+                )
+        return "\n".join(lines)
+
+    def __repr__(self) -> str:
+        return self.summary()
+
+    @classmethod
+    def load(cls, path) -> Placebo:
+        doc = json.loads(Path(path).read_text())
+        doc["path"] = str(path)
+        return cls(**{k: _nan(doc[k]) for k in cls.__dataclass_fields__ if k in doc})
+
+
+def _nan(v):
+    """JSON null back to NaN in per-draw lists (and dicts of them)."""
+    if isinstance(v, list):
+        return [float("nan") if x is None else x for x in v]
+    if isinstance(v, dict):
+        return {k: _nan(x) for k, x in v.items()}
+    return v
+
+
+def _num(v: float):
+    return None if not np.isfinite(v) else float(v)
 
 
 def p_value(draws: np.ndarray, observed: float) -> float:
@@ -265,16 +395,38 @@ def p_value(draws: np.ndarray, observed: float) -> float:
     return float((1 + hit.sum()) / (1 + len(d)))
 
 
+def _shift_cells(P: np.ndarray, shifts: list[int]) -> dict:
+    """Per shift: observed unit-times whose shifted time is beyond the observed times (held at
+    the end value). Refuses a shift that lands on a time the unit is not observed."""
+    obs = np.isfinite(P)
+    T = P.shape[1]
+    edge = {}
+    for s in shifts:
+        src = np.arange(T) - s
+        out = (src < 0) | (src >= T)
+        srcc = np.clip(src, 0, T - 1)
+        gap = obs & ~obs[:, srcc]
+        if gap.any():
+            raise ValueError(
+                f"shift {s:+d}: {int(gap.sum()):,} unit-times whose unit is not observed "
+                f"{abs(s)} time{'s' if abs(s) > 1 else ''} {'later' if s < 0 else 'earlier'} "
+                "(placebo dates need each unit observed at every time from its first to its last)"
+            )
+        edge[str(s)] = int(obs[:, out].sum())
+    return edge
+
+
 def run(mgr, req: dict) -> dict:
-    """Manager side of Session.permute."""
+    """Manager side of Session.permute and Session.placebo."""
+    from .expr import columns as _expr_columns
     from .linalg import collinear_keep, solve_spd
     from .prep import Dataset
+    from .progress import Progress
     from .results import Result
     from .session import (
         _cluster_names,
         _cluster_setup,
         _MeatAcc,
-        _model_terms,
         _now,
         _part_path,
         _write_json,
@@ -285,38 +437,57 @@ def run(mgr, req: dict) -> dict:
     from .vcov import vcov_crv1, vcov_hetero, vcov_iid
 
     t0 = time.time()
+    kind = "placebo" if req.get("type") == "placebo" else "permute"
     ref = req.get("model")
     entry = next((m for m in reversed(mgr.models) if m["label"] == ref or str(m["n"]) == str(ref)), None)
     if entry is None:
         raise KeyError(f"no model {ref!r} in this session ({', '.join(m['label'] for m in mgr.models)})")
     treat = req.get("treatment")
-    by, time_col, within = req.get("by"), req.get("time"), req.get("within")
-    stat = req.get("stat") or "t"
-    K = int(req.get("draws") or 1000)
     batch = int(req.get("batch") or 20)
-    if stat not in STATS:
-        raise ValueError(f"stat must be one of {STATS}, not {stat!r}")
+    attr = expression = None
+    shifts: list[int] = []
+    if kind == "permute":
+        by, time_col, within = req.get("by"), req.get("time"), req.get("within")
+        attr = req.get("attribute")
+        stat = req.get("stat") or "t"
+        K = int(req.get("draws") or 1000)
+        if stat not in STATS:
+            raise ValueError(f"stat must be one of {STATS}, not {stat!r}")
+        if not by:
+            raise NotImplementedError(
+                "permutation of single rows (by=None) is not built yet: rows sit in different "
+                "shards, so it needs a split of the treated count across shards first; pass by= "
+                "(the unit the treatment was assigned to)"
+            )
+        if attr and time_col:
+            raise ValueError("attribute= permutes a fixed attribute of the units; time= does not apply")
+    else:
+        by, time_col, within = req.get("unit"), req.get("time"), None
+        stat = "t"
+        shifts = [int(s) for s in req.get("shifts") or []]
+        if not by or not time_col:
+            raise ValueError("placebo dates need unit= and time=")
+        if not shifts or 0 in shifts or len(set(shifts)) != len(shifts):
+            raise ValueError(f"shifts must be distinct nonzero integers, not {req.get('shifts')!r}")
+        K = len(shifts)
     if K < 1 or batch < 1:
         raise ValueError("draws and batch must be at least 1")
-    if not by:
-        raise NotImplementedError(
-            "permutation of single rows (by=None) is not built yet: rows sit in different shards, "
-            "so it needs a split of the treated count across shards first; pass by= (the unit "
-            "the treatment was assigned to)"
-        )
     d = mgr.data
     spec = mgr.spec
     ds = Dataset.open(spec.data)
-    for c in (by, time_col, within):
+    for c in (by, time_col, within, attr):
         if c and c not in ds.columns:
             raise KeyError(f"{c!r} is not a column of the prepared data")
-    formula = entry["formula"]
-    factors, _ = mgr._factors(formula)
-    _, ys, xs, endog, _ = _model_terms(formula, spec.fe, factors)
-    if endog or entry.get("estimator"):
-        raise NotImplementedError("permutation of IV models is not built yet")
+    # the model's terms from its Result: the stored formula has i() terms expanded to level
+    # names (count::1), which do not parse as a formula again
     res = Result.load(mgr.dir / entry["dir"] / "result.json")
+    if res.iv or entry.get("estimator"):
+        raise NotImplementedError(
+            f"{'permutation' if kind == 'permute' else 'placebo dates'} of IV models is not built yet"
+        )
+    ys = list(res.outcomes)
     kept = list(res.coefnames)
+    xs = kept + list(res.collinear)
     if treat not in kept:
         raise ValueError(
             f"{treat!r} is not a regressor of {entry['label']}"
@@ -326,6 +497,23 @@ def run(mgr, req: dict) -> dict:
     expr = treat if treat in d.declared else d.expression(treat)
     if expr is None:
         raise ValueError(f"{treat!r} is neither declared nor created in this session")
+    replace = kind == "permute"  # the draw takes the treatment's place; placebo dates add to it
+    if replace:
+        tied = [o for o in kept if o != treat and treat in o.split(":")]
+        if tied:
+            raise NotImplementedError(
+                f"{tied[0]!r} involves {treat!r}: permuting {treat} alone would leave it at the "
+                "observed assignment (permuting interactions with it is not built yet)"
+            )
+    if attr:
+        expression = req.get("expression") or (expr if expr != treat else None)
+        if not expression:
+            raise ValueError(
+                f"attribute= needs expression=: how {treat} is computed from {attr!r} on each row "
+                "(e.g. 'ump_race == pitcher_race')"
+            )
+        if attr not in _expr_columns(expression):
+            raise ValueError(f"expression {expression!r} does not use the attribute {attr!r}")
     seed = req.get("seed")
     if seed is None:
         seed = int(np.random.SeedSequence().entropy % (2**63))
@@ -336,11 +524,15 @@ def run(mgr, req: dict) -> dict:
     N = int(m["rows"])
     fe_levels, cls, nested, G, cl = _cluster_setup(m, names_cl)
 
-    from .progress import Progress
-
     ta = time.time()
-    root = mgr.dir / "permutations" / f"run-{req.get('id') or int(t0)}"
-    prog_dir = mgr.dir / "progress" / f"permute-{req.get('id') or int(t0)}"
+    tag = req.get("id") or int(t0)
+    root = mgr.dir / "permutations" / f"run-{tag}"
+    prog_dir = mgr.dir / "progress" / f"{kind}-{tag}"
+    what_req = (
+        f"permuting {attr or treat} in {entry['label']}, {K} draws"
+        if kind == "permute"
+        else f"placebo dates of {treat} in {entry['label']}, {K} shifts"
+    )
     if req.get("id"):
         est = mgr._create_estimate(min(batch, K))
         lo, hi = est["estimate_range"]
@@ -353,17 +545,62 @@ def run(mgr, req: dict) -> dict:
                 "columns": K,
                 "estimate_seconds": hi * nb,
                 "estimate_range": [lo * nb, hi * nb],
-                "basis": f"{nb} batches of up to {batch} draws; " + est["basis"],
+                "basis": f"{nb} batches of up to {batch} columns; " + est["basis"],
                 "workers": mgr._worker_counts(),
-                "what": f"permuting {treat} in {entry['label']}, {K} draws",
+                "what": what_req,
                 "accepted": _now(),
             },
         )
-    prog = Progress(prog_dir, label=f"{entry['label']} permutation", every=mgr.progress_every)
-    a = assignment(spec, ds, d, mgr.executor, expr, by, time_col, within, prog)
+    prog = Progress(prog_dir, label=f"{entry['label']} {kind}", every=mgr.progress_every)
+    edge: dict = {}
+    if attr:
+        a = assignment(
+            spec,
+            ds,
+            d,
+            mgr.executor,
+            attr,
+            by,
+            None,
+            within,
+            prog,
+            check=(expression, expr),
+            what=f"the attribute {attr!r}",
+        )
+        if a["check"] > 1e-9:
+            raise ValueError(
+                f"{expression!r} differs from {treat} by up to {a['check']:.3g} on the session's "
+                "rows: the expression must reproduce the treatment"
+            )
+    else:
+        a = assignment(spec, ds, d, mgr.executor, expr, by, time_col, within, prog)
+        if kind == "placebo":
+            edge = _shift_cells(a["P"], shifts)
     t_assign = time.time() - ta
+    U = len(a["unit_keys"])
 
-    others = [x for x in kept if x != treat]
+    def make_pz(rng_k: range) -> dict:
+        pz = {
+            "names": [f"{PLACEBO_COL}{k}" for k in rng_k],
+            "by": by,
+            "time": time_col,
+            "unit_keys": a["unit_keys"],
+            "time_keys": a["time_keys"],
+            "P": a["P"],
+        }
+        if kind == "permute":
+            pz["labels"] = [f"{attr or treat} draw {k + 1}" for k in rng_k]
+            pz["donor"] = donors(a["strata"], seed, rng_k)
+            if attr:
+                pz |= {"attribute": attr, "expression": expression}
+        else:
+            pz["labels"] = [f"{treat} shifted {shifts[k]:+d}" for k in rng_k]
+            pz["donor"] = np.repeat(np.arange(U)[:, None], len(rng_k), 1)
+            pz["shift"] = [shifts[k] for k in rng_k]
+            pz["missing_hint"] = "(the unit is not observed at the shifted time)"
+        return pz
+
+    others = [x for x in kept if x != treat] if replace else list(kept)
     pos = {n: i for i, n in enumerate(d.names)}
     Gm = d.gram
     io, iy = [pos[o] for o in others], [pos[y] for y in ys]
@@ -380,23 +617,15 @@ def run(mgr, req: dict) -> dict:
 
     stats = {y: np.full(K, np.nan) for y in ys}
     coefs = {y: np.full(K, np.nan) for y in ys}
+    ses = {y: np.full(K, np.nan) for y in ys}
     batches = []
     src_rows = {sh["id"]: sh["rows"] for sh in ds.shards}
     meat = stat == "t" and vtype in ("hetero", "CRV1")
     try:
         for start in range(0, K, batch):
             rng_k = range(start, min(K, start + batch))
-            names = [f"{PLACEBO_COL}{k}" for k in rng_k]
-            pz = {
-                "names": names,
-                "labels": [f"{treat} draw {k + 1}" for k in rng_k],
-                "by": by,
-                "time": time_col,
-                "unit_keys": a["unit_keys"],
-                "time_keys": a["time_keys"],
-                "P": a["P"],
-                "donor": donors(a["strata"], seed, rng_k),
-            }
+            pz = make_pz(rng_k)
+            names = pz["names"]
             out = root / f"b{start:06d}"
             tb = time.time()
             r = demean_once(
@@ -404,7 +633,7 @@ def run(mgr, req: dict) -> dict:
                 ds,
                 out,
                 mgr.executor,
-                label=f"session {mgr.name}: permutation draws {start + 1}-{rng_k.stop} of {K}",
+                label=f"session {mgr.name}: {kind} columns {start + 1}-{rng_k.stop} of {K}",
                 log_every=mgr.progress_every,
                 progress_dir=prog_dir,
                 base=d,
@@ -417,7 +646,7 @@ def run(mgr, req: dict) -> dict:
             cn = r["cross_names"]
             co, cy = [cn.index(o) for o in others], [cn.index(y) for y in ys]
             Goo, Goy = Gm[np.ix_(io, io)], Gm[np.ix_(io, iy)]
-            sols = []  # per draw: (j, coef (k x ny), bread) or None (collinear)
+            sols = []  # per draw: (j, coef (k x ny), bread, XX, Xy) or None (collinear)
             for j in range(len(names)):
                 gop = r["cross"][j, co]
                 XX = np.block([[Goo, gop[:, None]], [gop[None, :], np.array([[r["gram"][j, j]]])]])
@@ -502,7 +731,8 @@ def run(mgr, req: dict) -> dict:
                         V = vcov_hetero(bread, meats[f"k{j}_"]["hetero"][jy], N, dfk)
                     else:
                         V = vcov_crv1(bread, meats[f"k{j}_"]["crv"][jy], N, dfk, G)
-                    stats[y][k] = b / np.sqrt(V[-1, -1])
+                    ses[y][k] = float(np.sqrt(V[-1, -1]))
+                    stats[y][k] = b / ses[y][k]
             shutil.rmtree(out, ignore_errors=True)
             Path(f"{out}.cg_checkpoint.npz").unlink(missing_ok=True)
             batches.append(
@@ -516,61 +746,92 @@ def run(mgr, req: dict) -> dict:
             )
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    n = sum(1 for _ in (mgr.dir / "permutations").glob("*.json")) + 1
-    label = req.get("label") or f"{entry['label']}.permute"
-    doc = {
-        "format": "dfeols-permutation/1",
-        "model": entry["label"],
-        "label": label,
-        "treatment": treat,
-        "stat": stat,
-        "vcov": vtype,
-        "cluster": res.cluster,
-        "observed": observed,
-        "draws": {y: [None if not np.isfinite(v) else float(v) for v in stats[y]] for y in ys},
-        "coefs": {y: [None if not np.isfinite(v) else float(v) for v in coefs[y]] for y in ys},
-        "p_value": {y: p_value(stats[y], observed[y]["stat"]) for y in ys},
-        "K": K,
-        "collinear": int(sum(~np.isfinite(coefs[ys[0]]))),
-        "by": by,
-        "time": time_col,
-        "within": within,
-        "seed": seed,
-        "rows": N,
-        "units": int(len(a["unit_keys"])),
-        "cells": int(a["cells"]),
-        "timing": {
-            "seconds": time.time() - t0,
-            "assignment_seconds": t_assign,
-            "batch": batch,
-            "batches": batches,
-            "session_demean_seconds": float(m.get("seconds") or 0.0),
-            "session_variables": len(d.declared),
-        },
-        "finished": _now(),
+    timing = {
+        "seconds": time.time() - t0,
+        "assignment_seconds": t_assign,
+        "batch": batch,
+        "batches": batches,
+        "session_demean_seconds": float(m.get("seconds") or 0.0),
+        "session_variables": len(d.declared),
     }
-    path = mgr.dir / "permutations" / f"{n:03d}-{label}.json"
+    folder = mgr.dir / ("permutations" if kind == "permute" else "placebos")
+    folder.mkdir(parents=True, exist_ok=True)
+    n = sum(1 for _ in folder.glob("*.json")) + 1
+    label = req.get("label") or f"{entry['label']}.{kind}"
+    if kind == "permute":
+        doc = {
+            "format": "dfeols-permutation/1",
+            "model": entry["label"],
+            "label": label,
+            "treatment": treat,
+            "attribute": attr,
+            "expression": expression,
+            "stat": stat,
+            "vcov": vtype,
+            "cluster": res.cluster,
+            "observed": observed,
+            "draws": {y: [_num(v) for v in stats[y]] for y in ys},
+            "coefs": {y: [_num(v) for v in coefs[y]] for y in ys},
+            "ses": {y: [_num(v) for v in ses[y]] for y in ys} if stat == "t" else {},
+            "p_value": {y: p_value(stats[y], observed[y]["stat"]) for y in ys},
+            "K": K,
+            "collinear": int(sum(~np.isfinite(coefs[ys[0]]))),
+            "by": by,
+            "time": time_col,
+            "within": within,
+            "seed": seed,
+            "rows": N,
+            "units": U,
+            "cells": int(a["cells"]),
+            "timing": timing,
+            "finished": _now(),
+        }
+        keys = (
+            "model",
+            "label",
+            "treatment",
+            "attribute",
+            "stat",
+            "vcov",
+            "K",
+            "by",
+            "time",
+            "within",
+            "seed",
+            "p_value",
+        )
+    else:
+        doc = {
+            "format": "dfeols-placebo/1",
+            "model": entry["label"],
+            "label": label,
+            "treatment": treat,
+            "shifts": shifts,
+            "unit": by,
+            "time": time_col,
+            "vcov": vtype,
+            "cluster": res.cluster,
+            "observed": {y: {"coef": o["coef"], "se": o["se"]} for y, o in observed.items()},
+            "coef": {y: [_num(v) for v in coefs[y]] for y in ys},
+            "se": {y: [_num(v) for v in ses[y]] for y in ys},
+            "edge_cells": edge,
+            "rows": N,
+            "units": U,
+            "timing": timing,
+            "finished": _now(),
+        }
+        keys = ("model", "label", "treatment", "shifts", "unit", "time", "vcov", "coef", "se")
+    path = folder / f"{n:03d}-{label}.json"
     _write_json(path, doc)
     mgr.event(
-        "permutation",
+        "permutation" if kind == "permute" else "placebo",
         member=next(iter(entry["records"].values()))["id"] if entry.get("records") else None,
-        detail={
-            k: doc[k]
-            for k in (
-                "model",
-                "label",
-                "treatment",
-                "stat",
-                "vcov",
-                "K",
-                "by",
-                "time",
-                "within",
-                "seed",
-                "p_value",
-            )
-        }
-        | {"seconds": doc["timing"]["seconds"]},
+        detail={k: doc[k] for k in keys} | {"seconds": timing["seconds"]},
     )
     mgr._save_state()
-    return {"permutation": {"path": str(path.relative_to(mgr.dir)), "seconds": doc["timing"]["seconds"]}}
+    return {
+        kind if kind == "placebo" else "permutation": {
+            "path": str(path.relative_to(mgr.dir)),
+            "seconds": timing["seconds"],
+        }
+    }

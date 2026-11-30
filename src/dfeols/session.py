@@ -1041,9 +1041,12 @@ def demean_once(
     if bad and placebo is not None:
         raise ValueError(
             f"{bad[0][0]}: no treatment value on {bad[0][1]:,} of the session's {int(acc['n']):,} rows "
-            f"(a unit's donor is not observed at a time the unit is); permuting paths across "
-            f"{placebo['by']!r} needs each unit's donor observed whenever the unit is (a balanced "
-            "panel of units, or within= strata of units observed at the same times)"
+            + placebo.get(
+                "missing_hint",
+                f"(a unit's donor is not observed at a time the unit is); permuting paths across "
+                f"{placebo['by']!r} needs each unit's donor observed whenever the unit is (a balanced "
+                "panel of units, or within= strata of units observed at the same times)",
+            )
         )
     if bad:
         raise ValueError(
@@ -2093,7 +2096,7 @@ class Manager:
             return self.add_variable(req)
         if t == "add_variables":
             return self.add_variables(req)
-        if t == "permute":
+        if t in ("permute", "placebo"):
             from .permute import run as _permute
 
             return _permute(self, req)
@@ -3434,6 +3437,8 @@ class Session:
         by: str | None = None,
         time: str | None = None,
         within: str | None = None,
+        attribute: str | None = None,
+        expression: str | None = None,
         stat: str = "t",
         seed: int | None = None,
         batch: int = 20,
@@ -3465,6 +3470,17 @@ class Session:
             a unit.
         within : str, optional
             Strata, constant within a unit: units are shuffled only within them.
+        attribute : str, optional
+            Shuffle this attribute of the `by` units (constant within a unit) instead of the
+            treatment, and recompute the treatment from `expression` on every row. For a
+            treatment that is a match or interaction of the units' attribute with something
+            else: Parsons et al. (2011)'s race match is
+            `permute(m, "upm", by="umpire", attribute="ump_race",
+            expression="ump_race == pitcher_race")`. The expression must reproduce the
+            treatment on the session's rows (checked).
+        expression : str, optional
+            With `attribute`: the treatment as an expression of the data's columns, as in
+            `add_variable`. Default the treatment's own, if it was created.
         stat : {"t", "coef"}
             "t" (default): the placebo t statistic under the model's vcov, valid more broadly
             under heterogeneous effects (Chung and Romano 2013; DiCiccio and Romano 2017); a
@@ -3498,6 +3514,8 @@ class Session:
             by=by,
             time=time,
             within=within,
+            attribute=attribute,
+            expression=expression,
             stat=stat,
             seed=seed,
             batch=batch,
@@ -3506,6 +3524,146 @@ class Session:
         p = r["permutation"]
         self._say(f"permutation test: done in {_secs(p['seconds'])}")
         return Permutation.load(self.dir / p["path"])
+
+    def placebo(
+        self,
+        model,
+        treatment: str,
+        *,
+        unit: str,
+        time: str,
+        shifts=(-2, -3, -4),
+        batch: int = 20,
+        label: str | None = None,
+        timeout: float | None = None,
+    ):
+        """Placebo dates: the treatment moved in time, as negative controls.
+
+        For each shift, the treatment path of every `unit` is moved along `time` and the
+        shifted column is added to the model next to the real treatment. Shift -k puts the
+        treatment k periods early (an event-study lead): its coefficient should be zero
+        absent anticipation and pre-trends, so the shifts' estimates are negative controls
+        for `calibrate`. Shifts move along the sorted times observed in the sample; past the
+        first or last time a path is held at its end value (counted per shift in the result).
+        All shifts are demeaned `batch` at a time; the SEs take one pass per batch.
+
+        Parameters
+        ----------
+        model : Result or str
+            The model, or its label.
+        treatment : str
+            The regressor to shift (declared or created), constant within (unit, time).
+        unit, time : str
+            Columns of the prepared data: the treatment's unit, and the time it moves along.
+            Each unit must be observed at every time from its first to its last.
+        shifts : sequence of int
+            Nonzero; default -2, -3, -4 (leads; -1 is often the reference period).
+        batch : int
+            Shifts demeaned together.
+        label : str, optional
+            The result's name.
+        timeout : float, optional
+            Seconds to wait for the session before `TimeoutError`; default no limit.
+
+        Returns
+        -------
+        dfeols.permute.Placebo
+            Per shift and outcome, the shifted treatment's coefficient and SE under the
+            model's vcov, the model's own estimate, and timing.
+        """
+        from .permute import Placebo
+
+        ref = model.label if isinstance(model, Result) else model
+        r = self._request(
+            "placebo",
+            timeout=timeout,
+            watch=self._watch_fit,
+            model=ref,
+            treatment=treatment,
+            unit=unit,
+            time=time,
+            shifts=[int(k) for k in shifts],
+            batch=batch,
+            label=label,
+        )
+        p = r["placebo"]
+        self._say(f"placebo dates: done in {_secs(p['seconds'])}")
+        return Placebo.load(self.dir / p["path"])
+
+    def calibrate(
+        self,
+        model,
+        treatment: str,
+        *,
+        outcomes=None,
+        placebos=None,
+        controls=None,
+        label: str | None = None,
+        timeout: float | None = None,
+    ):
+        """Negative-control calibration of the treatment's estimate (Schuemie et al. 2014).
+
+        Negative controls are estimates whose true effect is zero; their spread beyond their
+        own SEs measures systematic error. Bias ~ N(mu, tau^2) is fitted to them by maximum
+        likelihood, each control b_i ~ N(mu, tau^2 + se_i^2), and the treatment's estimate is
+        reported with that error: calibrated p and interval from N(mu, tau^2 + se^2), with
+        and without subtracting mu.
+
+        Parameters
+        ----------
+        model : Result
+            The model with the treatment.
+        treatment : str
+            The regressor whose estimate is calibrated.
+        outcomes : list of str, optional
+            Negative-control outcomes, declared or created in this session: each is fitted on
+            the model's right-hand side and vcov in one model (one pass for the SEs), and its
+            `treatment` coefficient is a control.
+        placebos : Placebo or list of Placebo, optional
+            `placebo` results: each shift is a control.
+        controls : list of (name, coef, se), optional
+            Controls estimated elsewhere.
+        label : str, optional
+            Name of the negative-control outcomes' model.
+        timeout : float, optional
+            Seconds to wait for the session before `TimeoutError`; default no limit.
+
+        Returns
+        -------
+        dfeols.calibrate.Calibration
+        """
+        from .calibrate import calibrate as _calibrate
+
+        if not isinstance(model, Result):
+            raise TypeError("calibrate needs the model's Result (from fit or refit)")
+        res = model
+        if treatment not in res.coefnames:
+            raise ValueError(f"{treatment!r} is not a regressor of {res.label}: {', '.join(res.coefnames)}")
+        j = list(res.coefnames).index(treatment)
+        y0 = next(iter(res.outcomes))
+        found: list[tuple[str, float, float]] = []
+        if outcomes:
+            outcomes = [outcomes] if isinstance(outcomes, str) else list(outcomes)
+            rhs = res.formula.split("~", 1)[1].strip()
+            vt = res.vcov_default
+            nc = self.fit(
+                f"{' + '.join(outcomes)} ~ {rhs}",
+                vcov=None if vt == "CRV1" else vt,
+                cluster=res.cluster if vt == "CRV1" else None,
+                label=label or f"{res.label}.negative_controls",
+                timeout=timeout,
+            )
+            jn = list(nc.coefnames).index(treatment)
+            for y in outcomes:
+                found.append((y, float(nc.coef(y)[jn]), float(np.sqrt(nc.vcov(y)[jn, jn]))))
+        if placebos is not None:
+            for p in [placebos] if not isinstance(placebos, (list, tuple)) else placebos:
+                found.extend(p.controls(y0 if y0 in p.coef else None))
+        for c in controls or []:
+            found.append((str(c[0]), float(c[1]), float(c[2])))
+        b = float(res.coef(y0)[j])
+        se = float(np.sqrt(res.vcov(y0)[j, j]))
+        return _calibrate(b, se, found, model=res.label, treatment=treatment)
 
     def add_variable(self, name: str, expression: str, *, timeout: float | None = None) -> Session:
         """Create a variable from raw columns of the dataset, demeaned on the session's FEs.

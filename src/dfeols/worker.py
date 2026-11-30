@@ -302,6 +302,10 @@ def _load(
             raw.update(_expr_columns(e))
     if plan.placebo:
         raw.update(c for c in (plan.placebo["by"], plan.placebo.get("time")) if c)
+        if plan.placebo.get("expression"):  # an attribute's permutation recomputes the treatment
+            from .expr import columns as _expr_columns
+
+            raw.update(_expr_columns(plan.placebo["expression"]))
     sub = set()
     if plan.subset:
         from .expr import columns as _expr_columns
