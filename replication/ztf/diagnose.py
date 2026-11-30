@@ -17,6 +17,10 @@ specification moves S8. Every fit is S8's form (weighted IV, CRV objectid+visit)
            airmass * gr. The instrument comes from the same visit, so it shares the visit's
            airmass; an airmass-colour effect the linear term misses would bias the IV.
 - field:   S8 in each field, to see whether the gap is everywhere or in a few fields.
+- expbin:  S8 with exposure x mobj-bin FEs (objectid + expid^mbin): only comparisons of stars of
+           similar brightness within an exposure. Within mobj bins S8 is about -0.53 (2026-11-30)
+           while the whole sample gives -0.90; if expbin is near -0.53, the cross-brightness
+           comparisons are what bring the whole sample near -1.
 
 Writes <root>/sample.parquet, <root>/shards_objectid, and <root>/diagnose.json (bin edges and
 every fit's cc_gr estimate, SE and rows), after every fit.
@@ -37,7 +41,7 @@ import dfeols
 FE = "objectid + expid"
 IV = "cc_gr ~ z_gr"
 S8_KW = dict(cluster="objectid+visit", weights="w")
-PARTS = ("base", "mobj", "airmass", "field")
+PARTS = ("base", "mobj", "airmass", "field", "expbin")
 MOBJ_EDGES = (15.0, 16.0, 17.0, 18.0, 19.0, 20.0)  # mbin 0: mobj < 15, ..., 6: mobj >= 20
 
 
@@ -93,7 +97,7 @@ def main() -> None:
         str(sample),
         shard_dir=str(root / "shards_objectid"),
         partition="objectid",
-        fixed_effects=["objectid", "expid"],
+        fixed_effects=["objectid", "expid", "expid^mbin"],
         clusters=["objectid", "visit"],
         keep=["mag", "cc_gr", "z_gr", "airmass", "gr", "w", "mobj", "mbin", "fieldid",
               "ga1", "ga2", "ga3", "ga4", "am2_gr"],
@@ -111,6 +115,7 @@ def main() -> None:
         ("airmass", "S8 gr by airmass quartile", f"mag ~ ga2 + ga3 + ga4 | {FE} | {IV}", S8_KW),
     ]
     specs += [("field", f"S8 field {f}", s8, {**S8_KW, "subset": f"fieldid == {f}"}) for f in fields]
+    specs += [("expbin", "S8 expid^mbin FE", f"mag ~ airmass:gr | objectid + expid^mbin | {IV}", S8_KW)]
 
     only = set(a.only.split(","))
     out = {"fields": fields, "rows": n, **meta, "fits": {}}
