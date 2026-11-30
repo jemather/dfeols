@@ -564,7 +564,14 @@ def _clusters(r) -> list[str]:
 
 
 def _ssc(
-    vtype: str, N: int, k: int, dfk: int, G: int | None, nested: list[bool], multiway: bool = False
+    vtype: str,
+    N: int,
+    k: int,
+    dfk: int,
+    G: int | None,
+    nested: list[bool],
+    multiway: bool = False,
+    design: dict | None = None,
 ) -> dict:
     K_counts = {
         "K": dfk,
@@ -585,6 +592,18 @@ def _ssc(
             ),
             "factors": {"G/(G-1)": G / (G - 1), "(N-1)/(N-K)": (N - 1) / (N - dfk), "settings": settings},
             "K_counts": {**K_counts, "fe_nested_in_cluster": nested},
+        }
+    if vtype in ("causal_sample", "causal", "descriptive"):
+        return {
+            "convention": "Abadie, Athey, Imbens and Wooldridge (2020), Econometrica 88(1), Theorem 3",
+            "formula": {
+                "causal_sample": "N/(N-K) H^-1 D^Z H^-1, D^Z the scores' outer products after "
+                "demeaning within the attributes' strata",
+                "causal": "rho * causal_sample + (1 - rho) * HC1",
+                "descriptive": "(1 - rho) * HC1",
+            }[vtype],
+            "factors": {"N/(N-K)": N / (N - dfk), "settings": settings, **(design or {})},
+            "K_counts": K_counts,
         }
     if vtype == "hetero":
         return {
@@ -738,8 +757,23 @@ def to_estimation(
             entry.update(
                 cluster=_clusters(r), n_clusters=run.get("n_clusters") or {r.cluster: r.G}, n_clusters_min=r.G
             )
+        dsg = (r.options or {}).get("design") or {}
         entry["ssc"] = _ssc(
-            vt, r.N, k, dfk_cl if vt == "CRV1" else dfk_plain, r.G, nested_cl, multiway=len(_clusters(r)) > 1
+            vt,
+            r.N,
+            k,
+            dfk_cl if vt == "CRV1" else dfk_plain,
+            r.G,
+            nested_cl,
+            multiway=len(_clusters(r)) > 1,
+            design={
+                "sample_share": dsg.get("sample_share"),
+                "treatments": dsg.get("treatments"),
+                "attributes": dsg.get("attributes"),
+                "strata": dsg.get("strata"),
+            }
+            if dsg
+            else None,
         )
         entry.update(df_t=dft, default=vt == r.vcov_default)
         vcovs.append(entry)

@@ -151,6 +151,9 @@ class Result:
             lines += ["", "  ".join(f"{k}: {v:.4f}" for k, v in r2.items()), ""]
         if self.collinear:
             lines.append(f"Dropped (collinear): {', '.join(self.collinear)}")
+        dz = (getattr(self, "options", None) or {}).get("design")
+        if dz:
+            lines += _design_lines(dz)
         return "\n".join(lines)
 
     def __repr__(self):
@@ -208,3 +211,23 @@ class Result:
             o["coef"] = np.array(o["coef"])
             o["vcov"] = {t: (np.array(v["V"]), v["df_t"]) for t, v in o["vcov"].items()}
         return cls(**d)
+
+
+def _design_lines(dz: dict) -> list[str]:
+    """The design-based vcovs' note and share sensitivity table (dfeols.design)."""
+    out = [
+        f"Design-based (AAIW 2020): treatments {', '.join(dz['treatments'])}; attributes "
+        f"{dz.get('attributes') or 'intercept only (= hetero)'}"
+        + (f", {dz['strata']:,} strata" if dz.get("strata") else "")
+        + (f"; sample share {dz['sample_share']:g}" if dz.get("sample_share") else ""),
+        "  only the treatments' entries are design-based; the others are as computed",
+    ]
+    for n in dz.get("notes") or []:
+        out.append(f"  note: {n}")
+    for y, tabs in (dz.get("share_table") or {}).items():
+        for t, tab in tabs.items():
+            out.append(f"  SE of {t} ({y}) by sample share:")
+            out.append("    share        " + "".join(f"{r:>10g}" for r in tab["share"]))
+            out.append("    causal       " + "".join(f"{v:>10.4g}" for v in tab["causal"]))
+            out.append("    descriptive  " + "".join(f"{v:>10.4g}" for v in tab["descriptive"]))
+    return out

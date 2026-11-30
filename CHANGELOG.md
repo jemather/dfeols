@@ -19,6 +19,15 @@ break the API).
   draws are reproducible from the seed whatever the batch size. Not yet: IV models, an
   unbalanced panel of paths. Matches pyfixest draw by draw (dense and
   iterated crossing FEs).
+- Sessions: design-based variances of Abadie, Athey, Imbens and Wooldridge (2020, Econometrica
+  88(1), Theorem 3): `vcov="causal_sample"`, `"causal"`, `"descriptive"` in `fit` and `refit`,
+  with `treatments=` (the causes), `attributes=` (strata the scores are projected on, a column
+  or a^b; Comment 17) and `sample_share=` (rho = N/n, for causal and descriptive). One pass of
+  per-stratum score sums. Same N/(N-K) factor as hetero, so no attributes reproduces hetero.
+  Warns when the strata are not spanned by the model's FEs or hold single rows. The summary
+  prints the treatments' SEs at sample shares 0, .25, .5, .75 and 1; records carry the type,
+  share and attributes in `ssc` (`dfeols.design`). OLS, unweighted. Tested against the paper's
+  closed forms (Section 5's design) and an exact in-memory computation.
 - Sessions: `Session.cluster_diagnostic(treatment, clusters=None, time=None)`, the data's
   evidence on clustered assignment (AAIW 2023): per cluster variable (or a^b), the clusters,
   how many have more than one treatment value and the share of rows in them, and the
