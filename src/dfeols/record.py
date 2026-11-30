@@ -58,7 +58,7 @@ IDENTIFYING = (
 )
 REPOSITORY = "https://github.com/jemather/dfeols"
 # dfeols vcov names -> the format's vocabulary (hetero is N/(N-K) * sandwich: HC1)
-VCOV_TYPES = {"iid": "iid", "hetero": "HC1", "CRV1": "CRV1"}
+VCOV_TYPES = {"iid": "iid", "hetero": "HC1", "CRV1": "CRV1"}  # the rest keep their names
 # Environment variables that change results or speed; never a full dump
 ENV_ALLOWLIST = (
     "OMP_NUM_THREADS",
@@ -593,6 +593,20 @@ def _ssc(
             "factors": {"G/(G-1)": G / (G - 1), "(N-1)/(N-K)": (N - 1) / (N - dfk), "settings": settings},
             "K_counts": {**K_counts, "fe_nested_in_cluster": nested},
         }
+    if vtype == "CCV":
+        return {
+            "convention": "Abadie, Athey, Imbens and Wooldridge (2023), QJE 138(1), eq. (20)",
+            "formula": "lambda * CRV1 + (1 - lambda) * HC1, each with its own factor (fixest's), "
+            "lambda = 1 - q (mean g)^2 / mean g^2, g = each cluster's treated share times its "
+            "control share; the CRV1 factor below",
+            "factors": {
+                "G/(G-1)": G / (G - 1),
+                "(N-1)/(N-K)": (N - 1) / (N - dfk),
+                "settings": settings,
+                **(design or {}),
+            },
+            "K_counts": {**K_counts, "fe_nested_in_cluster": nested},
+        }
     if vtype in ("causal_sample", "causal", "descriptive"):
         return {
             "convention": "Abadie, Athey, Imbens and Wooldridge (2020), Econometrica 88(1), Theorem 3",
@@ -758,11 +772,15 @@ def to_estimation(
                 cluster=_clusters(r), n_clusters=run.get("n_clusters") or {r.cluster: r.G}, n_clusters_min=r.G
             )
         dsg = (r.options or {}).get("design") or {}
+        cv = (r.options or {}).get("ccv") or {}
+        if vt == "CCV":
+            entry.update(cluster=_clusters(r), n_clusters={r.cluster: r.G}, n_clusters_min=r.G)
+            dsg = {}
         entry["ssc"] = _ssc(
             vt,
             r.N,
             k,
-            dfk_cl if vt == "CRV1" else dfk_plain,
+            dfk_plain if vt != "CRV1" and vt != "CCV" else dfk_cl,
             r.G,
             nested_cl,
             multiway=len(_clusters(r)) > 1,
@@ -773,7 +791,16 @@ def to_estimation(
                 "strata": dsg.get("strata"),
             }
             if dsg
-            else None,
+            else (
+                {
+                    "cluster_share": cv.get("cluster_share"),
+                    "lambda": cv.get("lambda"),
+                    "factor_c": cv.get("factor"),
+                    "treatment": cv.get("treatment"),
+                }
+                if vt == "CCV"
+                else None
+            ),
         )
         entry.update(df_t=dft, default=vt == r.vcov_default)
         vcovs.append(entry)

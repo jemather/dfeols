@@ -25,12 +25,31 @@ projection commutes with that linear map). Only the treatments' entries have the
 meaning; the rest are reported as computed. The same small-sample factor as `hetero`
 (N / (N - k)) is applied, so no attributes reproduces `hetero` exactly.
 
-Limits, from the paper: assignment independent across rows (Assumption 3; with assignment
-clustered use cluster SEs, or AAIW 2023's CCV); Lemma 3 is for a fixed number of attributes,
-so strata with few rows each soak up the scores' variance and the estimate is
-anti-conservative (a stratum of one row has a zero score after demeaning): use a coarse
-`attributes=` (region^year, not unit). Projecting on strata that are not among the model's
-attributes (not spanned by its FEs) is outside the paper; dfeols warns. Unweighted only.
+`vcov="CCV"` is the other paper's: Abadie, Athey, Imbens and Wooldridge (2023), "When Should You
+Adjust Standard Errors for Clustering?", QJE 138(1): 1-35, Section V, eq. (20), the causal
+cluster variance of the fixed-effects estimator with a binary treatment W:
+
+    V^CCV = lambda V^cluster + (1 - lambda) V^robust,
+    lambda = 1 - q (mean_m g_m)^2 / mean_m g_m^2,   g_m = W_m (1 - W_m),
+
+W_m the treated share of sampled cluster m, the means over the sampled clusters (M_k, those
+in the estimation sample), q the sampled clusters' share of the population's
+(`cluster_share=`, from outside the data). q -> 0 gives the cluster variance; q = 1 with the
+same treated share in every cluster gives the robust one. The paper's text after eq. (20)
+approximates lambda as 1 - q V(A(1-A)) / E[(A(1-A))^2]; that is not eq. (20) (it gives the
+cluster variance in the q = 1, completely randomized case), and the n_m^2 terms of the
+paper's f_k, f_k^cluster and f_k^robust give eq. (20): dfeols follows eq. (20). V^cluster
+and V^robust are dfeols' CRV1 and hetero, with their small-sample factors. Undefined when no
+cluster has both treated and control rows (refused). The paper's case is one cluster FE,
+the treatment the only regressor, unweighted; anything else is outside it (warned).
+
+Limits of the 2020 variances, from the paper: assignment independent across rows
+(Assumption 3; with assignment clustered use cluster SEs, or AAIW 2023's CCV); Lemma 3 is
+for a fixed number of attributes, so strata with few rows each soak up the scores'
+variance and the estimate is anti-conservative (a stratum of one row has a zero score
+after demeaning): use a coarse `attributes=` (region^year, not unit). Projecting on strata
+that are not among the model's attributes (not spanned by its FEs) is outside the paper;
+dfeols warns. Unweighted only.
 """
 
 from __future__ import annotations
@@ -39,6 +58,7 @@ import numpy as np
 import polars as pl
 
 DESIGN_VCOVS = ("causal_sample", "causal", "descriptive")
+CCV_CITATION = "Abadie, Athey, Imbens and Wooldridge (2023), QJE 138(1), Section V, eq. (20)"
 CITATION = "Abadie, Athey, Imbens and Wooldridge (2020), Econometrica 88(1), Theorem 3 and Section 4"
 SHARE_GRID = (0.0, 0.25, 0.5, 0.75, 1.0)
 
@@ -161,3 +181,41 @@ def combine(results: list[dict], zcols: list[str], fes: list[list[str]], ny: int
         "singletons": int((n == 1).sum()),
         "spanned": spanned,
     }
+
+
+# ------------------------------------------------------------------ AAIW (2023), FE-CCV
+
+
+def ccv_factor(n, s) -> float:
+    """c = (mean g)^2 / mean g^2 over the sampled clusters, g_m = W_m (1 - W_m), W_m = s_m / n_m
+    (rows and treated rows per cluster), so that lambda(q) = 1 - q c. NaN when no cluster has
+    both treated and control rows."""
+    n = np.asarray(n, np.float64)
+    w = np.asarray(s, np.float64) / n
+    g = w * (1 - w)
+    m2 = float(np.mean(g * g))
+    return float(np.mean(g) ** 2 / m2) if m2 > 0 else float("nan")
+
+
+def ccv_lambda(c: float, q: float | None) -> float:
+    """eq. (20)'s weight on the cluster variance."""
+    if q is None or not 0 < q <= 1:
+        raise ValueError(
+            "vcov='CCV' needs cluster_share= in (0, 1] (the sampled clusters' share of the "
+            "population's clusters; the data cannot reveal it)"
+        )
+    return 1.0 - q * c
+
+
+def ccv(V_cluster: np.ndarray, V_robust: np.ndarray, lam: float) -> np.ndarray:
+    return lam * V_cluster + (1 - lam) * V_robust
+
+
+def ccv_table(V_cluster: np.ndarray, V_robust: np.ndarray, c: float, j: int, shares=SHARE_GRID) -> dict:
+    """SE of coefficient j under CCV at each cluster share (lambda = 1 - q c)."""
+    out = {"share": list(shares), "lambda": [], "CCV": []}
+    for q in shares:
+        lam = 1.0 - q * c
+        out["lambda"].append(float(lam))
+        out["CCV"].append(float(np.sqrt(max(lam * V_cluster[j, j] + (1 - lam) * V_robust[j, j], 0.0))))
+    return out

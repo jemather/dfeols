@@ -1,6 +1,8 @@
 """AAIW (2020) design-based variances: the estimator against the paper's closed forms
 (Section 5's design), and the sharded sums against the in-memory estimator."""
 
+import json
+
 import numpy as np
 import polars as pl
 import pytest
@@ -163,3 +165,99 @@ def test_session_design_vcovs(panel, tmp_path):
     vc = {v["type"]: v for v in rec["structures"]["vcov"]}
     assert {"HC1", "causal_sample", "causal", "descriptive"} <= set(vc)
     assert vc["causal"]["ssc"]["factors"]["sample_share"] == 0.3
+
+
+# ------------------------------------------------------------------ AAIW (2023), FE-CCV
+
+
+def test_ccv_factor_and_lambda():
+    from dfeols.design import ccv_factor, ccv_lambda, ccv_table
+
+    n = np.array([100, 200, 50])
+    assert ccv_factor(n, 0.3 * n) == pytest.approx(1.0)  # one rate: q = 1 gives robust
+    assert ccv_lambda(1.0, 1.0) == pytest.approx(0.0)
+    w = np.array([0.1, 0.5, 0.9, 0.0])
+    g = w * (1 - w)
+    c = ccv_factor(np.full(4, 10), 10 * w)
+    assert c == pytest.approx(g.mean() ** 2 / (g * g).mean())
+    assert ccv_lambda(c, 0.4) == pytest.approx(1 - 0.4 * c)
+    assert np.isnan(ccv_factor([5, 5], [0, 5]))
+    with pytest.raises(ValueError, match="cluster_share"):
+        ccv_lambda(c, None)
+    tab = ccv_table(np.diag([4.0, 1]), np.diag([1.0, 1]), c, 0)
+    assert tab["lambda"][0] == 1 and tab["CCV"][0] == pytest.approx(2.0)
+    assert tab["CCV"][-1] == pytest.approx(np.sqrt(1 + 3 * (1 - c)))
+
+
+M_CL, N_M = 30, 80
+
+
+@pytest.fixture(scope="module")
+def clustered():
+    rng = np.random.default_rng(11)
+    st = np.repeat(np.arange(M_CL), N_M)
+    A = rng.uniform(0.15, 0.85, M_CL)  # clustered assignment probabilities
+    d = (rng.uniform(size=len(st)) < A[st]).astype(float)
+    tau = 1 + rng.normal(size=M_CL)  # effects vary by cluster
+    x = rng.normal(size=len(st))
+    y = tau[st] * d + 0.3 * x + rng.normal(size=M_CL)[st] + rng.normal(size=len(st))
+    flat = np.zeros(len(st))
+    flat[st % 2 == 0] = 1.0  # constant within every cluster
+    return pl.DataFrame({"st": st, "half": st % 3, "d": d, "x": x, "y": y, "flat": flat, "two": 2 * d})
+
+
+def test_session_ccv(clustered, tmp_path):
+    import dfeols
+    from dfeols.session import Session
+
+    ds = dfeols.prep(
+        clustered,
+        shard_dir=tmp_path / "shards",
+        partition="st",
+        fixed_effects=["st"],
+        clusters=["st", "half"],
+        target_rows=300,
+    )
+    with Session.start(
+        "ccv",
+        ds.root,
+        "st",
+        ["y", "d", "x", "flat", "two"],
+        cluster="st",
+        poll=0.05,
+        progress=False,
+        root=tmp_path / "s",
+        demeaned=tmp_path / "dm",
+    ) as s:
+        m = s.fit("y ~ d", vcov=["hetero", "CRV1", "CCV"], cluster="st", treatments="d", cluster_share=0.5)
+        only = s.fit("y ~ d", vcov="CCV", cluster="st", treatments="d", cluster_share=1.0)
+        r = s.refit(m, vcov="CCV", cluster_share=0.2)  # treatments and cluster from m
+        out = s.fit("y ~ d + x", vcov="CCV", cluster="st", treatments="d", cluster_share=0.5)
+        with pytest.raises(Exception, match="cluster_share"):
+            s.fit("y ~ d", vcov="CCV", cluster="st", treatments="d")
+        with pytest.raises(Exception, match="needs cluster"):
+            s.fit("y ~ d", vcov="CCV", treatments="d", cluster_share=0.5)
+        with pytest.raises(Exception, match="binary"):
+            s.fit("y ~ two", vcov="CCV", cluster="st", treatments="two", cluster_share=0.5)
+        with pytest.raises(Exception, match="one treatment"):
+            s.fit("y ~ d + x", vcov="CCV", cluster="st", treatments=["d", "x"], cluster_share=0.5)
+        with pytest.raises(Exception, match="constant within every"):
+            s.fit("y ~ d + flat", vcov="CCV", cluster="st", treatments="flat", cluster_share=0.5)
+    st = clustered["st"].to_numpy()
+    w = clustered.group_by("st").agg(pl.col("d").mean())["d"].to_numpy()
+    g = w * (1 - w)
+    c = g.mean() ** 2 / (g * g).mean()
+    Vh, Vc = m.vcov("y", "hetero"), m.vcov("y", "CRV1")
+    for res, q in ((m, 0.5), (r, 0.2)):
+        lam = 1 - q * c
+        np.testing.assert_allclose(res.vcov("y", "CCV"), lam * Vc + (1 - lam) * Vh, rtol=1e-9)
+        assert res.options["ccv"]["lambda"] == pytest.approx(lam)
+    np.testing.assert_allclose(only.vcov("y", "CCV"), (1 - c) * Vc + c * Vh, rtol=1e-9)
+    assert set(only.outcomes["y"]["vcov"]) == {"CCV"}
+    cv = m.options["ccv"]
+    assert cv["clusters"] == M_CL and cv["varying"] == M_CL and not cv["notes"]
+    assert any("besides d" in n for n in out.options["ccv"]["notes"])
+    assert "SE of d (y) by cluster share" in m.summary()
+    assert len(st) == m.N
+    rec = json.loads(next((tmp_path / "s").rglob("result.estrec.json")).read_text())
+    assert rec  # records written

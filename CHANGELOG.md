@@ -28,6 +28,16 @@ break the API).
   prints the treatments' SEs at sample shares 0, .25, .5, .75 and 1; records carry the type,
   share and attributes in `ssc` (`dfeols.design`). OLS, unweighted. Tested against the paper's
   closed forms (Section 5's design) and an exact in-memory computation.
+- Sessions: the causal cluster variance of Abadie, Athey, Imbens and Wooldridge (2023, QJE
+  138(1), eq. 20), `vcov="CCV"` with `cluster=` (one), `treatments=` (one, 0/1) and
+  `cluster_share=` (q, the sampled clusters' share of the population's): lambda CRV1 +
+  (1 - lambda) hetero, lambda = 1 - q (mean g)^2 / mean g^2 with g each cluster's treated share
+  times its control share. One extra pass for the treated shares (the meats come from the usual
+  hetero/CRV1 pass). Refuses a non-binary treatment and a treatment constant within every
+  cluster (undefined); warns outside the paper's case (other FEs or regressors, weights). The
+  summary prints lambda and the SE at cluster shares 0, .25, .5, .75 and 1; records carry
+  lambda, q and c in `ssc`. Follows eq. (20), not the approximation in the paper's text after
+  it (a Monte Carlo of the paper's setup agrees with eq. 20).
 - Sessions: `Session.cluster_diagnostic(treatment, clusters=None, time=None)`, the data's
   evidence on clustered assignment (AAIW 2023): per cluster variable (or a^b), the clusters,
   how many have more than one treatment value and the share of rows in them, and the

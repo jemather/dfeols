@@ -92,6 +92,7 @@ WARM_S = 900.0
 COLD_RATIO = 6.0  # cold / warm cost a column, until this session's passes tell them apart
 TASK_OVERHEAD = 0.005  # seconds a shard task costs beyond its reading (scheduling, results)
 VCOVS = ("iid", "hetero", "CRV1")
+DESIGN_KEYS = ("treatments", "attributes", "sample_share", "cluster_share")  # AAIW options
 # export suffix -> estrec table format (.doc: an HTML document styled for Word, which opens it)
 EXPORT_FORMATS = {
     ".tex": "latex",
@@ -1331,7 +1332,7 @@ def _model_plan(label, formula, m, vcov, cls, executor, est, has_x) -> str:
     data = f"data: {rows:,} rows of the session's demeaned data (every FE already absorbed)"
     if shards:
         data += f" in {plural(shards, 'shard')}"
-    meat = any(v in ("hetero", "CRV1") for v in vcov) and has_x
+    meat = any(v in ("hetero", "CRV1", "CCV") for v in vcov) and has_x
     try:
         running, most = executor.slots() if executor is not None and meat else (0, 0)
         if most or running:  # workers only matter for a pass
@@ -1354,6 +1355,10 @@ def _model_plan(label, formula, m, vcov, cls, executor, est, has_x) -> str:
             if est.get("cold") is not None:
                 t += f" ({est['cold']} not read recently)"
         items.append(t)
+    if any(v in ("causal_sample", "causal", "descriptive") for v in vcov) and has_x:
+        items.append("design-based SEs (AAIW 2020): one pass, each shard's scores by stratum")
+    if "CCV" in vcov and has_x:
+        items.append("CCV (AAIW 2023): one pass, each shard's treated share by cluster")
     if est and est.get("estimate_range"):
         lo, hi = est["estimate_range"]
         items.append(f"estimate: {fmt_td(lo)} to {fmt_td(hi)} ({est.get('basis', '')})")
@@ -1444,6 +1449,77 @@ def _design_pass(d, design: dict, T, A, H, executor, wd, label, log_every):
     return c, info
 
 
+def _ccv_pass(d, design: dict, cluster: str, xs, N: int, executor, wd, label, log_every):
+    """AAIW (2023) eq. (20)'s c = (mean g)^2 / mean g^2: one pass over the session's rows,
+    each shard's rows and treated rows per cluster (dfeols.clustering.diag_task). Refuses a
+    treatment that is not 0/1 or never varies within a cluster; notes what is outside the
+    paper (other FEs or regressors, weights)."""
+    from . import design as _design
+    from .clustering import _combine, diag_task
+    from .permute import TREAT_COL, _sample_plan
+
+    spec = design["spec"]
+    ds = Dataset.open(spec.data)
+    t_ = design["treatments"][0]
+    expr = t_ if t_ in d.declared else d.expression(t_)
+    key = cluster.split("^")
+    for c in key:
+        if c not in ds.columns:
+            raise KeyError(f"CCV: cluster column {c!r} is not a column of the prepared data")
+    plan = _sample_plan(spec, ds, d, ((TREAT_COL, expr),))
+    by_id = {s_["id"]: s_ for s_ in ds.shards}
+    tasks = [
+        (sid, max(by_id[sid]["rows"], 1), (plan, sid, ds.shard_paths(by_id[sid]), [key]))
+        for sid in d.shards
+    ]
+    parts = []
+    prog = Progress(wd, label=label or "model", every=log_every)
+    rows = {sid: max(by_id[sid]["rows"], 1) for sid in d.shards}
+    prog.add_stage("ccv", rows, title="treated share by cluster")
+    prog.start("ccv")
+
+    def on(tid, r):
+        if r["n"]:
+            parts.append(r["tables"][0])
+
+    executor.run(diag_task, tasks, on, prog, "ccv")
+    prog.finish("ccv", log=False)
+    tab = _combine(parts, key)
+    n, s_, s2 = (tab[c].to_numpy().astype(np.float64) for c in ("n", "s", "s2"))
+    if int(n.sum()) != N or int(tab["miss"].sum()):
+        raise RuntimeError(f"CCV: {int(n.sum()):,} rows with {t_} by {cluster}, the model has {N:,}")
+    if float(tab["lo"].min()) < 0 or float(tab["hi"].max()) > 1 or not np.allclose(s2, s_):
+        raise ValueError(f"vcov='CCV' is for a binary (0/1) treatment (AAIW 2023); {t_} is not")
+    w = s_ / n
+    varying = (w > 0) & (w < 1)
+    if not varying.any():
+        raise ValueError(
+            f"vcov='CCV': {t_} is constant within every {cluster} cluster, so the fixed-effects "
+            "estimator and eq. (20) are undefined (AAIW 2023, Section V); use CRV1"
+        )
+    c = _design.ccv_factor(n, s_)
+    notes = []
+    if list(spec.fe) != [cluster]:
+        notes.append(
+            f"FEs {' + '.join(spec.fe) or 'none'}: AAIW (2023)'s estimator has the {cluster} FE alone; "
+            "outside the paper"
+        )
+    if list(xs) != [t_]:
+        notes.append(f"regressors besides {t_} ({', '.join(x for x in xs if x != t_)}): outside the paper")
+    if spec.weights:
+        notes.append("weighted regression: the paper is unweighted; the treated shares are unweighted")
+    for n_ in notes:
+        log.warning("%s: %s", label or "model", n_)
+    info = {
+        "clusters": int(len(n)),
+        "varying": int(varying.sum()),
+        "rows_varying": int(n[varying].sum()),
+        "factor": c,
+        "notes": notes,
+    }
+    return c, info
+
+
 def fit_model(
     d: Demeaned,
     formula: str,
@@ -1500,26 +1576,36 @@ def fit_model(
     if vcov is None:
         vcov = ["CRV1"] if cluster else ["iid"]
     vcov = tuple([vcov] if isinstance(vcov, str) else vcov)
+    known = [*VCOVS, *_design.DESIGN_VCOVS, "CCV"]
     for v in vcov:
-        if v not in VCOVS and v not in _design.DESIGN_VCOVS:
-            raise ValueError(f"vcov {v!r} not supported ({', '.join([*VCOVS, *_design.DESIGN_VCOVS])})")
-        if v == "CRV1" and not cluster:
-            raise ValueError("CRV1 needs cluster=")
+        if v not in known:
+            raise ValueError(f"vcov {v!r} not supported ({', '.join(known)})")
+        if v in ("CRV1", "CCV") and not cluster:
+            raise ValueError(f"{v} needs cluster=")
     dv = [v for v in vcov if v in _design.DESIGN_VCOVS]
+    ccv_on = "CCV" in vcov
     design = dict(design or {})
-    if dv:
+    if dv or ccv_on:
+        first = dv[0] if dv else "CCV"
         if is_iv:
-            raise NotImplementedError("design-based vcovs (AAIW 2020) are for OLS, not IV")
+            raise NotImplementedError(f"vcov={first!r} (AAIW) is for OLS, not IV")
         tr = design.get("treatments")
         design["treatments"] = [tr] if isinstance(tr, str) else list(tr or [])
         if not design["treatments"]:
             raise ValueError(
-                f"vcov={dv[0]!r} needs treatments= (the causes; every other regressor and the FEs are "
+                f"vcov={first!r} needs treatments= (the causes; every other regressor and the FEs are "
                 "attributes)"
             )
         bad = [t for t in design["treatments"] if t not in xs]
         if bad:
             raise ValueError(f"treatments {bad} are not regressors of {formula!r}")
+    if ccv_on:
+        if len(names_cl) != 1:
+            raise ValueError("vcov='CCV' takes one cluster (AAIW 2023)")
+        if len(design["treatments"]) != 1:
+            raise ValueError("vcov='CCV' takes one treatment, binary (AAIW 2023)")
+        _design.ccv_lambda(0.0, design.get("cluster_share"))  # checks the share
+    if dv:
         for v in dv:
             _design.blend(np.eye(1), np.eye(1), v, design.get("sample_share"))  # checks the share
         if spec["weights"]:
@@ -1583,15 +1669,16 @@ def fit_model(
     fe_levels, cls, nested, G, cl = _cluster_setup(m, names_cl)
     has_x = bool(groups[0][2].shape[1])
     steps = _model_plan(label or "model", formula, m, vcov, cls, executor, estimate, has_x)
+    vm = tuple(dict.fromkeys([*vcov, *(("hetero", "CRV1") if ccv_on else ())]))  # the meats
     log.info("%s", steps)
     _write_json(Path(workdir) / PLAN, {"text": steps})  # the client prints it too
     passes = 0
     meat_seconds = None
     rss_gb = 0.0
     meats = {gp: {"rss": rss_gram[gp], "hetero": None, "crv": None} for gp, *_ in groups}
-    if any(v in ("hetero", "CRV1") for v in vcov) and groups[0][2].shape[1]:
+    if any(v in ("hetero", "CRV1") for v in vm) and groups[0][2].shape[1]:
         passes = 1
-        accs = {gp: _MeatAcc(A_.shape[1], H_.shape[1], vcov, cls) for gp, A_, H_ in groups}
+        accs = {gp: _MeatAcc(A_.shape[1], H_.shape[1], vm, cls) for gp, A_, H_ in groups}
         peak = {"rss": 0.0}
 
         def on(tid, r):
@@ -1607,7 +1694,7 @@ def fit_model(
         prog.add_stage("meat", rows, title="SEs (cluster sums)")
         prog.start("meat")
         maps = [(gp, A_, H_) for gp, A_, H_ in groups]
-        tasks = [(sid, 1, (d.files(sid, T), T, maps, vcov, cl)) for sid in d.shards]
+        tasks = [(sid, 1, (d.files(sid, T), T, maps, vm, cl)) for sid in d.shards]
         t_meat = time.time()
         executor.run(model_meat, tasks, on, prog, "meat")
         meat_seconds = time.time() - t_meat
@@ -1619,6 +1706,11 @@ def fit_model(
         dmeats, dinfo = _design_pass(d, design, T, groups[0][1], groups[0][2], executor, wd, label, log_every)
         passes += 1
         design["info"] = dinfo
+    ccv_c, ccv_info = None, {}
+    if ccv_on and has_x:
+        ccv_c, ccv_info = _ccv_pass(d, design, cluster, xs, N, executor, wd, label, log_every)
+        passes += 1
+        ccv_lam = _design.ccv_lambda(ccv_c, design.get("cluster_share"))
     rss = meats[""]["rss"]
     out = {}
     dfk_plain = _df_k(k, fe_levels, None)
@@ -1629,12 +1721,24 @@ def fit_model(
         V = {}
         if "iid" in vcov:
             V["iid"] = (vcov_iid(bread_j, rss[j], N, dfk_plain), N - dfk_plain)
-        if "hetero" in vcov:
+        if "hetero" in vm:
             mh = meats[""]["hetero"][j] if meats[""]["hetero"] is not None else np.zeros((kk, kk))
             V["hetero"] = (vcov_hetero(bread_j, mh, N, dfk_plain), N - dfk_plain)
-        if "CRV1" in vcov:
+        if "CRV1" in vm:
             mc = meats[""]["crv"][j] if meats[""]["crv"] is not None else np.zeros((kk, kk))
             V["CRV1"] = (vcov_crv1(bread_j, mc, N, dfk_cl, G), G - 1)
+        if ccv_on:
+            if ccv_c is None:  # no regressors
+                V["CCV"] = (V["CRV1"][0], G - 1)
+            else:
+                V["CCV"] = (_design.ccv(V["CRV1"][0], V["hetero"][0], ccv_lam), G - 1)
+                t_ = design["treatments"][0]
+                if t_ in coefnames:
+                    tabs = ccv_info.setdefault("share_table", {}).setdefault(y, {})
+                    tabs[t_] = _design.ccv_table(V["CRV1"][0], V["hetero"][0], ccv_c, coefnames.index(t_))
+            for v in ("hetero", "CRV1"):
+                if v not in vcov:
+                    V.pop(v)
         if dv:
             z = np.zeros((kk, kk))
             V_ehw = vcov_hetero(bread_j, dmeats["ehw"][j] if dmeats else z, N, dfk_plain)
@@ -1693,6 +1797,15 @@ def fit_model(
             "sample_share": design.get("sample_share"),
             **design.get("info", {}),
             "share_table": design.get("share_table", {}),
+        }
+    if ccv_on:
+        options["ccv"] = {
+            "citation": _design.CCV_CITATION,
+            "treatment": design["treatments"][0],
+            "cluster": cluster,
+            "cluster_share": design.get("cluster_share"),
+            "lambda": float(ccv_lam) if ccv_c is not None else None,
+            **ccv_info,
         }
     if (m["crossing"] or {}).get("method") == "iterate":  # plan C: the record's numerics say CG
         options.update(
@@ -2281,6 +2394,7 @@ class Manager:
                 "treatments": req.get("treatments"),
                 "attributes": req.get("attributes"),
                 "sample_share": req.get("sample_share"),
+                "cluster_share": req.get("cluster_share"),
                 "spec": self.spec,
             },
         )
@@ -2310,8 +2424,8 @@ class Manager:
             "estimate_seconds": est["estimate_seconds"],
             "finished": _now(),
             **(
-                {"design": {k: req.get(k) for k in ("treatments", "attributes", "sample_share")}}
-                if res.options.get("design")
+                {"design": {k: req.get(k) for k in DESIGN_KEYS}}
+                if res.options.get("design") or res.options.get("ccv")
                 else {}
             ),
         }
@@ -2588,10 +2702,10 @@ class Manager:
         vcov = req.get("vcov") or old["vcov"]
         vcov = [vcov] if isinstance(vcov, str) else list(vcov)
         cluster = req.get("cluster")
-        if cluster is None and "CRV1" in vcov:
+        if cluster is None and ("CRV1" in vcov or "CCV" in vcov):
             cluster = old["cluster"]
         od = old.get("design") or {}
-        keys = ("treatments", "attributes", "sample_share")
+        keys = DESIGN_KEYS
         dz = {k: req.get(k) if req.get(k) is not None else od.get(k) for k in keys}
         if vcov == list(old["vcov"]) and cluster == old["cluster"] and dz == {k: od.get(k) for k in keys}:
             raise ValueError(f"{old['label']} already has vcov {vcov} and cluster {cluster!r}")
@@ -2633,8 +2747,9 @@ class Manager:
         xs, ys = [*xs, *insts], [*ys, *endog]  # IV's pass reads the instruments and endogenous
         vcov = req.get("vcov") or (["CRV1"] if req.get("cluster") else ["iid"])
         vcov = [vcov] if isinstance(vcov, str) else list(vcov)
-        passes = int(any(v in ("hetero", "CRV1") for v in vcov) and bool(xs))
+        passes = int(any(v in ("hetero", "CRV1", "CCV") for v in vcov) and bool(xs))
         passes += int(any(v in ("causal_sample", "causal", "descriptive") for v in vcov) and bool(xs))
+        passes += int("CCV" in vcov and bool(xs))
         # the columns model_meat reads: regressors, responses, the weight, the cluster codes
         names = [*xs, *ys, WEIGHT_COL, *(_cl_col(c) for c in _cluster_names(req.get("cluster")))]
         cols = len(names)
@@ -3469,6 +3584,7 @@ class Session:
         treatments=None,
         attributes: str | None = None,
         sample_share: float | None = None,
+        cluster_share: float | None = None,
     ) -> Result:
         """Fit a model on the session's declared or created variables.
 
@@ -3508,6 +3624,17 @@ class Session:
             `causal` (rho causal_sample + (1 - rho) hetero) and `descriptive`
             ((1 - rho) hetero). The data cannot reveal it. The summary also shows the SEs
             at shares 0, .25, .5, .75 and 1.
+        cluster_share : float, optional
+            For `vcov="CCV"`, the causal cluster variance of Abadie, Athey, Imbens and
+            Wooldridge (2023), QJE 138(1), eq. (20): q, the share of the population's clusters
+            that are in the sample, in (0, 1]; the data cannot reveal it. CCV blends CRV1 and
+            hetero, lambda CRV1 + (1 - lambda) hetero with lambda = 1 - q (mean g)^2 / mean g^2,
+            g = each cluster's treated share times its control share. Needs `cluster=` (one),
+            one binary treatment in `treatments=`, and some cluster with both treated and
+            control rows; the paper's case is that cluster's FE alone and no other regressor
+            (warned otherwise). With every cluster sampled (q = 1) and assignment within
+            clusters at a common rate it is near hetero; as q falls it approaches CRV1. The
+            summary shows the SE at shares 0, .25, .5, .75 and 1.
 
         Returns
         -------
@@ -3526,6 +3653,7 @@ class Session:
             treatments=treatments,
             attributes=attributes,
             sample_share=sample_share,
+            cluster_share=cluster_share,
         )
         m = r["model"]
         if m["passes"] or m["seconds"] >= 1:
@@ -3543,6 +3671,7 @@ class Session:
         treatments=None,
         attributes: str | None = None,
         sample_share: float | None = None,
+        cluster_share: float | None = None,
     ) -> Result:
         """Fit an earlier model again with another vcov or cluster.
 
@@ -3561,8 +3690,8 @@ class Session:
             The new model's name.
         timeout : float, optional
             Seconds to wait for the session before `TimeoutError`; default no limit.
-        treatments, attributes, sample_share
-            For the design-based vcovs, as in `fit`; default the earlier model's.
+        treatments, attributes, sample_share, cluster_share
+            For the design-based vcovs and CCV, as in `fit`; default the earlier model's.
             `s.refit(m, vcov="causal", treatments="d", attributes="region^year",
             sample_share=0.05)`.
 
@@ -3582,6 +3711,7 @@ class Session:
             treatments=treatments,
             attributes=attributes,
             sample_share=sample_share,
+            cluster_share=cluster_share,
         )
         m = r["model"]
         if m["passes"] or m["seconds"] >= 1:

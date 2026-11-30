@@ -154,6 +154,9 @@ class Result:
         dz = (getattr(self, "options", None) or {}).get("design")
         if dz:
             lines += _design_lines(dz)
+        cv = (getattr(self, "options", None) or {}).get("ccv")
+        if cv:
+            lines += _ccv_lines(cv)
         return "\n".join(lines)
 
     def __repr__(self):
@@ -230,4 +233,25 @@ def _design_lines(dz: dict) -> list[str]:
             out.append("    share        " + "".join(f"{r:>10g}" for r in tab["share"]))
             out.append("    causal       " + "".join(f"{v:>10.4g}" for v in tab["causal"]))
             out.append("    descriptive  " + "".join(f"{v:>10.4g}" for v in tab["descriptive"]))
+    return out
+
+
+def _ccv_lines(cv: dict) -> list[str]:
+    """CCV's note and cluster-share sensitivity table (AAIW 2023, eq. 20)."""
+    out = [
+        f"CCV (AAIW 2023, eq. 20): treatment {cv['treatment']}, cluster {cv['cluster']}; "
+        f"{cv.get('varying', 0):,} of {cv.get('clusters', 0):,} clusters have treated and control rows"
+        + (f"; cluster share {cv['cluster_share']:g}" if cv.get("cluster_share") else "")
+        + (f", lambda {cv['lambda']:.4g} on CRV1" if cv.get("lambda") is not None else ""),
+        f"  only {cv['treatment']}'s entries have the paper's meaning; the others blend CRV1 and "
+        "hetero alike",
+    ]
+    for n in cv.get("notes") or []:
+        out.append(f"  note: {n}")
+    for y, tabs in (cv.get("share_table") or {}).items():
+        for t, tab in tabs.items():
+            out.append(f"  SE of {t} ({y}) by cluster share:")
+            out.append("    share   " + "".join(f"{r:>10g}" for r in tab["share"]))
+            out.append("    lambda  " + "".join(f"{v:>10.3g}" for v in tab["lambda"]))
+            out.append("    CCV     " + "".join(f"{v:>10.4g}" for v in tab["CCV"]))
     return out
