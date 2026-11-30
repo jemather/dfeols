@@ -3,7 +3,8 @@
 
 Inputs (build/baci/tariff, from tariff_stage.py, tariff_chains.py, tariff_trains.py):
 flows/y<t>.parquet, chains.parquet, trains/{mfn,pref}.parquet; raw/baci (the previous
-edition's file, for the fill), raw/wits_trains/{AllCountries,TRAINSPreferenceBenficiaries}.xls.
+edition's file, for the fill), raw/wits_trains/{AllCountries,TRAINSPreferenceBenficiaries}.xls and the live
+beneficiaries table (LIVE_GROUPS).
 
 Rules (STATE.md Decisions 2026-11-23 T1-T7, 2026-11-29 §5 and §6):
   T1  applied = preferential rate where TRAINS has one for (importer, exporter, HS6, t), else
@@ -16,11 +17,12 @@ Rules (STATE.md Decisions 2026-11-23 T1-T7, 2026-11-29 §5 and §6):
       has its codes carried forward along the chain (one-to-one links only), the rest dropped;
       files newer than the edition in force are dropped (Q4).
   T4  no interpolation: a reporter-year without a file has no tariff.
-  T5  group partners expanded with TRAINSPreferenceBenficiaries.xls. A row (partner = country,
+  T5  group partners expanded with the beneficiary lists (groups()). A row (partner = country,
       ExcludedFrom = group) is that country's own rate after exclusion from the group's
-      preference; it replaces the group's rate for that country. Group codes the list lacks
-      (all 2018-2023) cannot be expanded: their rows are dropped and the cells they could
-      touch flagged `unknown_group`.
+      preference; it replaces the group's rate for that country. Group codes no list has
+      cannot be expanded: their rows are dropped and the cells they could touch flagged
+      `unknown_group` (the 2026-11-22 list lacked 229 codes, all 2018-2023; the live table
+      has all but the blank code).
   T6  EU (EUN, 918) = its member states in year t, as reporter, as a partner and inside partner
       groups (§6 choice 3: a group with >= 10 of the EU15 states and <= 6 others has its EU part replaced by the members
       in t). A member state's own file is dropped in years EUN covers it. Trade between two
@@ -162,13 +164,22 @@ def countries(raw: Path, tariff: Path) -> dict:
     return {"rows": xw.height, "reporters_with_no_baci_code": nomatch}
 
 
+LIVE_GROUPS = "3229619_E549F290-A.zip"  # WITS live Preference Beneficiaries table, 2026-11-29
+
+
 def groups(raw: Path):
-    """Beneficiaries list -> (group, member numeric code), and the set of EU groups."""
+    """Beneficiaries -> (group, member numeric code). The live WITS table (sources item 23) where
+    it lists the group, else the 2026-11-22 Reference Data list (42 older groups only it has)."""
     import polars as pl
 
-    be = _xls(raw / "wits_trains" / "TRAINSPreferenceBenficiaries.xls")
-    g = pl.DataFrame({"group": be["RegionCode"], "member": [_int(p) for p in be["Partner"]]}).drop_nulls().unique()
-    return g
+    def frame(be):
+        return pl.DataFrame({"group": be["RegionCode"], "member": [_int(p) for p in be["Partner"]]}).drop_nulls()
+
+    old = frame(_xls(raw / "wits_trains" / "TRAINSPreferenceBenficiaries.xls"))
+    with zipfile.ZipFile(raw / "wits_trains" / LIVE_GROUPS) as z:
+        (name,) = [n for n in z.namelist() if n.endswith("_pref.csv")]
+        live = frame(pl.read_csv(io.BytesIO(z.read(name)), infer_schema=False, encoding="utf8-lossy"))
+    return pl.concat([live, old.filter(~pl.col("group").is_in(live["group"].unique().to_list()))]).unique()
 
 
 def carry_map(tariff: Path):
