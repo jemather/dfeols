@@ -3439,6 +3439,8 @@ class Session:
         within: str | None = None,
         attribute: str | None = None,
         expression: str | None = None,
+        interactions: dict | None = None,
+        test: str | None = None,
         stat: str = "t",
         seed: int | None = None,
         batch: int = 20,
@@ -3486,6 +3488,18 @@ class Session:
         expression : str, optional
             With `attribute`: the treatment as an expression of the data's columns, as in
             `add_variable`. Default the treatment's own, if it was created.
+        interactions : dict, optional
+            Regressors that are interactions of the treatment, each with its expression in
+            the treatment's name (`{"upm_x_q": "upm * questec"}`), permuted jointly with it:
+            each draw recomputes them from the placebo treatment and replaces the treatment
+            and all of them. Each expression must reproduce its regressor (checked). i()
+            terms on the treatment (`d:i(region)`) are included without listing; a created
+            regressor built on the treatment and not listed is refused. A declared column
+            that is an interaction cannot be detected: list it.
+        test : str, optional
+            The regressor whose statistic is tested: the treatment (default) or one of its
+            interactions. Every permuted term's draws and p-value are kept
+            (`Permutation.terms`).
         stat : {"t", "coef"}
             "t" (default): the placebo t statistic under the model's vcov, valid more broadly
             under heterogeneous effects (Chung and Romano 2013; DiCiccio and Romano 2017); a
@@ -3521,6 +3535,8 @@ class Session:
             within=within,
             attribute=attribute,
             expression=expression,
+            interactions=interactions,
+            test=test,
             stat=stat,
             seed=seed,
             batch=batch,

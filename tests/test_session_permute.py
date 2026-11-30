@@ -41,6 +41,7 @@ def _data(seed=0):
             "unit": u,
             "t": t,
             "region": u % 3,
+            "w": ((u + t) % 2).astype(float),
             "d": d,
             "x": x,
             "y": y,
@@ -173,6 +174,65 @@ def test_refusals(data, tmp_path_factory, tmp_path):
             s.permute(m, "d", draws=2, time="t")
         with pytest.raises(Exception, match="not a regressor"):
             s.permute(m, "y", draws=2, by="unit")
+
+
+# ------------------------------------------------------------- joint permutation
+
+
+def test_joint_permutation_matches_pyfixest(data, ds, tmp_path):
+    """d and its interactions (a created d * w, and d:i(region)) permuted together; each
+    draw's terms match pyfixest with them rebuilt from the draw."""
+    with _start("j", ds, tmp_path) as s:
+        s.add_variable("d_w", "d * w")
+        m = s.fit("y ~ d + d_w + x", cluster="unit")
+        p = s.permute(
+            m, "d", draws=4, by="unit", time="t", seed=7, batch=3, interactions={"d_w": "d * w"}, test="d_w"
+        )
+        mi = s.fit("y ~ d + d:i(region, ref=0) + x", vcov="hetero")
+        q = s.permute(mi, "d", draws=3, by="unit", time="t", seed=8, batch=2)
+        with pytest.raises(Exception, match="built on 'd'"):
+            s.permute(m, "d", draws=2, by="unit", time="t", seed=1)
+        with pytest.raises(Exception, match="must reproduce the regressor"):
+            s.permute(m, "d", draws=2, by="unit", time="t", seed=1, interactions={"d_w": "d * x"})
+        with pytest.raises(Exception, match="neither the treatment"):
+            s.permute(m, "d", draws=2, by="unit", time="t", interactions={"d_w": "d * w"}, test="x")
+    assert p.test == "d_w" and set(p.terms) == {"d", "d_w"} and "jointly with d_w" in p.summary()
+    w = data["w"].to_numpy()
+    for k in range(4):
+        dk = _placebo(data, 7, k)
+        pdf = data.with_columns(dk=pl.Series(dk), dkw=pl.Series(dk * w)).to_pandas()
+        r = pf.feols(
+            "y ~ dk + dkw + x | unit + t", data=pdf, vcov={"CRV1": "unit"}, **pyfixest_tol_kwargs(1e-13)
+        )
+        np.testing.assert_allclose(p.coefs["y"][k], r.coef()["dkw"], rtol=1e-7)
+        np.testing.assert_allclose(p.draws["y"][k], r.tstat()["dkw"], rtol=1e-6)
+        np.testing.assert_allclose(p.terms["d"]["draws"]["y"][k], r.tstat()["dk"], rtol=1e-6)
+    obs = pf.feols(
+        "y ~ d + d_w + x | unit + t",
+        data=data.with_columns(d_w=pl.col("d") * pl.col("w")).to_pandas(),
+        vcov={"CRV1": "unit"},
+        **pyfixest_tol_kwargs(1e-13),
+    )
+    np.testing.assert_allclose(p.observed["y"]["stat"], obs.tstat()["d_w"], rtol=1e-6)
+    inter = [o for o in q.terms if o != "d"]
+    assert inter and all(o.startswith("region::") and o.endswith(":d") for o in inter)
+    reg = data["region"].to_numpy()
+    for k in range(3):
+        dk = _placebo(data, 8, k)
+        cols = {
+            f"r{o.split('::')[1].split(':')[0]}": dk * (reg == int(o.split("::")[1].split(":")[0]))
+            for o in inter
+        }
+        pdf = data.with_columns(dk=pl.Series(dk), **{c: pl.Series(v) for c, v in cols.items()}).to_pandas()
+        r = pf.feols(
+            f"y ~ dk + {' + '.join(cols)} + x | unit + t",
+            data=pdf,
+            vcov="hetero",
+            **pyfixest_tol_kwargs(1e-13),
+        )
+        np.testing.assert_allclose(q.draws["y"][k], r.tstat()["dk"], rtol=1e-6)
+        for o, c in zip(inter, cols):
+            np.testing.assert_allclose(q.terms[o]["draws"]["y"][k], r.tstat()[c], rtol=1e-6)
 
 
 # ------------------------------------------------------------- row permutation

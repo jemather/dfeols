@@ -19,6 +19,13 @@ break the API).
   draws are reproducible from the seed whatever the batch size. Not yet: IV models, an
   unbalanced panel of paths. Matches pyfixest draw by draw (dense and
   iterated crossing FEs).
+- `Session.permute(..., interactions=, test=)`: interactions of the treatment permuted jointly
+  with it. Each listed regressor (`{"upm_x_q": "upm * questec"}`) and each i() term on the
+  treatment (`d:i(region)`, found without listing) is recomputed from the draw's placebo
+  treatment, and the draw replaces the treatment and all of them; each expression is checked to
+  reproduce its regressor. `test=` picks the tested term; every permuted term's draws and
+  p-value are kept (`Permutation.terms`). A created regressor built on the treatment and not
+  listed is refused. Matches pyfixest draw by draw.
 - `Session.permute` without `by=`: single rows permuted (within `within=` strata of rows). Each
   treatment value's count is split across the shards by multivariate hypergeometric draws on the
   coordinator, and each shard shuffles its share over its rows: an exact uniform permutation for

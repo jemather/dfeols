@@ -304,6 +304,10 @@ def _load(
         raw.update(c for c in (plan.placebo["by"], plan.placebo.get("time")) if c)
         if plan.placebo.get("rows") and plan.placebo.get("within"):  # row permutation's strata
             raw.add(plan.placebo["within"])
+        for _, e in plan.placebo.get("extra") or ():  # interactions of the treatment, per draw
+            from .expr import columns as _expr_columns
+
+            raw.update(set(_expr_columns(e)) - {plan.placebo["treat"]})
         if plan.placebo.get("expression"):  # an attribute's permutation recomputes the treatment
             from .expr import columns as _expr_columns
 

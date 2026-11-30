@@ -17,6 +17,12 @@ treatment is recomputed from its expression on every row (the race match of umpi
 pitcher). Each draw's permutation comes from its own child of the seed's SeedSequence, so
 draws do not depend on the batching.
 
+Interactions of the treatment (`interactions=`, a regressor -> its expression in the
+treatment's name, e.g. {"upm_x_q": "upm * questec"}; i() terms on the treatment by default)
+are permuted jointly: each is recomputed from the draw's placebo treatment, and the draw
+replaces the treatment and all of them in the model. The test is on `test=` (default the
+treatment); every permuted term's draws and p-value are kept.
+
 Without `by=`, single rows are permuted (within `within=` strata, a column of the rows): the
 design randomized each observation. The treatment's values are a multiset over the rows, so a
 uniform permutation of them is: split each value's count across the shards by a multivariate
@@ -56,7 +62,7 @@ import polars as pl
 TREAT_COL = "__ptreat"
 PLACEBO_COL = "__perm"
 STATS = ("t", "coef")
-CHECK_COLS = ("__pchk_expr", "__pchk_treat")
+CHECK_COLS = ("__pchk_e", "__pchk_t")  # prefixes: expression i, and what it must reproduce
 MAX_ROW_VALUES = 1000  # distinct treatment values a row permutation splits across shards
 
 
@@ -115,12 +121,13 @@ def placebo_columns(
     t gets P[donor[u, k], t - shift[k]] for draw k (shift 0 for permutations). Attributes: the
     treatment expression evaluated with the attribute column replaced by P[donor[u, k]]. Rows
     with no value are counted in loaded["created_missing"] (demean_once refuses the batch) and
-    set to 0."""
-    names = list(pz["names"])
+    set to 0. With pz["extra"] (interactions of the treatment), each draw's terms too,
+    named after the draw's column with a suffix _i."""
+    names = list(pz.get("base") or pz["names"])
     n = df.height
     if pz.get("rows"):
         V = _row_values(pz, df, shard_id)
-        return df.with_columns([pl.Series(nm, V[:, j]) for j, nm in enumerate(names)])
+        return _with_terms(pz, df, names, V, loaded)
     u = _lookup(df[pz["by"]], pz["unit_keys"])
     bad = u < 0
     D = pz["donor"][np.where(bad, 0, u)]  # n x b
@@ -154,7 +161,30 @@ def placebo_columns(
         for j, nm in enumerate(names):
             cm[nm] = cm.get(nm, 0) + int(miss[:, j].sum())
     V[miss] = 0.0
-    return df.with_columns([pl.Series(nm, V[:, j]) for j, nm in enumerate(names)])
+    return _with_terms(pz, df, names, V, loaded)
+
+
+def _with_terms(pz: dict, df: pl.DataFrame, names: list, V: np.ndarray, loaded: dict | None):
+    """The draws' columns, and each draw's interaction terms: pz["extra"]'s expressions with
+    the treatment's column (pz["treat"]) replaced by the draw."""
+    cols = [pl.Series(nm, V[:, j]) for j, nm in enumerate(names)]
+    extra = pz.get("extra") or []
+    if extra:
+        from .expr import compile as _expr
+
+        es = [_expr(e) for _, e in extra]
+        cm = loaded.setdefault("created_missing", {}) if loaded is not None else None
+        for j, nm in enumerate(names):
+            d2 = df.with_columns(pl.Series(pz["treat"], V[:, j]))
+            out = d2.select([e.cast(pl.Float64).alias(f"{nm}_{i}") for i, e in enumerate(es)])
+            for c in out.columns:
+                a = out[c].to_numpy().astype(np.float64)
+                miss = ~np.isfinite(a)
+                if cm is not None:
+                    cm[c] = cm.get(c, 0) + int(miss.sum())
+                a[miss] = 0.0
+                cols.append(pl.Series(c, a))
+    return df.with_columns(cols)
 
 
 def assign_task(
@@ -167,15 +197,25 @@ def assign_task(
     df, _, _, _ = _prepare(
         plan, sid, files, {}, extra=tuple(dict.fromkeys([*keys, *([within] if within else [])]))
     )
+    nchk = sum(1 for c in df.columns if c.startswith(CHECK_COLS[0]))
+    chk = [0.0] * nchk  # each expression against what it must reproduce: largest difference
+    if df.height and nchk:
+        chk = list(
+            df.select(
+                [
+                    (pl.col(f"{CHECK_COLS[0]}{i}") - pl.col(f"{CHECK_COLS[1]}{i}")).abs().max()
+                    for i in range(nchk)
+                ]
+            )
+            .fill_null(np.inf)
+            .row(0)
+        )
     if rows:
         g = [*([within] if within else []), TREAT_COL]
-        return {"table": df.group_by(g).len("n").with_columns(sid=pl.lit(sid)), "n": df.height, "check": 0.0}
+        return {"table": df.group_by(g).len("n").with_columns(sid=pl.lit(sid)), "n": df.height, "check": chk}
     aggs = [pl.col(TREAT_COL).min().alias("dmin"), pl.col(TREAT_COL).max().alias("dmax")]
     if within:
         aggs += [pl.col(within).min().alias("wmin"), pl.col(within).max().alias("wmax")]
-    chk = 0.0
-    if CHECK_COLS[0] in df.columns and df.height:  # the expression reproduces the treatment
-        chk = float(df.select((pl.col(CHECK_COLS[0]) - pl.col(CHECK_COLS[1])).abs().max()).item())
     return {"table": df.group_by(keys).agg(aggs), "n": df.height, "check": chk}
 
 
@@ -207,6 +247,13 @@ def _sample_plan(spec, ds, base, created: tuple):
     return plan
 
 
+def _created(treat_expr: str, check) -> tuple:
+    out = ((TREAT_COL, treat_expr),)
+    for i, (e, t) in enumerate(check or ()):
+        out += ((f"{CHECK_COLS[0]}{i}", e), (f"{CHECK_COLS[1]}{i}", t))
+    return out
+
+
 def assignment(
     spec,
     ds,
@@ -217,26 +264,23 @@ def assignment(
     time_col: str | None,
     within: str | None,
     prog,
-    check: tuple[str, str] | None = None,
+    check: list[tuple[str, str]] | None = None,
     what: str = "the treatment",
 ):
     """The design's assignment over the session's rows: sorted unit keys, sorted time keys
     (or None), P (units x times, NaN where a unit is not observed; a vector without time),
     and each unit's stratum code. Refuses a treatment (`what`) that varies within
-    (unit[, time]) or strata that vary within a unit. `check` (expression, treatment): the
-    largest absolute difference between them on the session's rows, as "check"."""
-    created = ((TREAT_COL, treat_expr),)
-    if check:
-        created += tuple(zip(CHECK_COLS, check))
-    plan = _sample_plan(spec, ds, base, created)
+    (unit[, time]) or strata that vary within a unit. `check` [(expression, what it must
+    reproduce)]: the largest absolute difference of each on the session's rows, as "check"."""
+    plan = _sample_plan(spec, ds, base, _created(treat_expr, check))
     keys = [by] + ([time_col] if time_col else [])
     parts: list[pl.DataFrame] = []
-    worst = [0.0]
+    worst = [0.0] * len(check or ())
 
     def on(tid, r):
         if r["n"]:
             parts.append(r["table"])
-            worst[0] = max(worst[0], r["check"])
+            worst[:] = np.maximum(worst, r["check"]).tolist()
 
     tasks = [
         (s["id"], max(s["rows"], 1), (plan, s["id"], ds.shard_paths(s), keys, within)) for s in ds.shards
@@ -258,7 +302,7 @@ def assignment(
         raise ValueError(
             f"{what} varies within {where} on {var.height:,} of {tab.height:,} cells "
             f"(e.g. {var.row(0, named=True)}){hint}: permutation reassigns whole units' "
-            + ("values" if check else "paths")
+            + ("values" if what != "the treatment" else "paths")
         )
     units = tab.select(by).unique().sort(by)
     unit_keys = units[by].to_numpy()
@@ -288,7 +332,7 @@ def assignment(
         "P": P,
         "strata": strata,
         "cells": tab.height,
-        "check": worst[0],
+        "check": worst,
     }
 
 
@@ -309,16 +353,18 @@ def donors(strata: np.ndarray, seed: int, draws: range) -> np.ndarray:
     return out
 
 
-def row_assignment(spec, ds, base, executor, treat_expr: str, within: str | None, prog) -> dict:
+def row_assignment(spec, ds, base, executor, treat_expr: str, within: str | None, prog, check=None) -> dict:
     """Row permutation's assignment: the treatment's distinct values, the strata's keys, and
     per shard the strata it has and its count of each value in them ({sid: (strata, S x V)}).
     Refuses more than MAX_ROW_VALUES distinct values and null strata."""
-    plan = _sample_plan(spec, ds, base, ((TREAT_COL, treat_expr),))
+    plan = _sample_plan(spec, ds, base, _created(treat_expr, check))
     parts: list[pl.DataFrame] = []
+    worst = [0.0] * len(check or ())
 
     def on(tid, r):
         if r["n"]:
             parts.append(r["table"])
+            worst[:] = np.maximum(worst, r["check"]).tolist()
 
     tasks = [
         (s["id"], max(s["rows"], 1), (plan, s["id"], ds.shard_paths(s), [], within, True)) for s in ds.shards
@@ -358,6 +404,7 @@ def row_assignment(spec, ds, base, executor, treat_expr: str, within: str | None
         "counts": counts,
         "cells": int(cnt.sum()),
         "strata": len(strata_keys),
+        "check": worst,
     }
 
 
@@ -411,6 +458,9 @@ class Permutation:
     units: int
     attribute: str | None = None
     expression: str | None = None
+    test: str | None = None  # the tested regressor (default the treatment)
+    interactions: dict = field(default_factory=dict)  # permuted jointly: regressor -> expression
+    terms: dict = field(default_factory=dict)  # every permuted term: observed, draws, coefs, p_value
     ses: dict = field(default_factory=dict)  # outcome -> the draws' SEs (stat "t")
     timing: dict = field(default_factory=dict)
     path: str = ""
@@ -420,6 +470,8 @@ class Permutation:
         lines = [
             f"permutation test: {self.model}, treatment {self.treatment}"
             + (f" = {self.expression}" if self.attribute else "")
+            + (f", jointly with {', '.join(self.interactions)}" if self.interactions else "")
+            + (f", testing {self.test}" if self.test and self.test != self.treatment else "")
             + (
                 f", {self.K} draws of the {what} {self.units:,} {self.by} units"
                 if self.by
@@ -440,6 +492,11 @@ class Permutation:
                 f"{c.std(ddof=1) if len(c) > 1 else float('nan'):.4g}; "
                 f"randomization p = {self.p_value[y]:.4g}"
             )
+        for o, t in self.terms.items():
+            if o == (self.test or self.treatment):
+                continue
+            for y, ob in t["observed"].items():
+                lines.append(f"  {y}, {o}: coef {ob['coef']:.6g}; randomization p = {t['p_value'][y]:.4g}")
         return "\n".join(lines)
 
     def __repr__(self) -> str:
@@ -550,9 +607,68 @@ def _shift_cells(P: np.ndarray, shifts: list[int]) -> dict:
     return edge
 
 
+def _interaction_terms(given: dict, treat: str, kept: list, collinear: list, d) -> list[tuple[str, str]]:
+    """The model's interactions of the treatment, each with its expression in the treatment's
+    name: `given` ({regressor: expression}), and the i() terms on the treatment the session
+    made (`c::level:treat`, (c == level) * treat). Refuses any other regressor named as one
+    (a:b) and given ones that are not regressors."""
+    import ast
+
+    from .expr import columns as _expr_columns
+    from .expr import parse as _parse
+
+    out = []
+    for o, e in given.items():
+        if o == treat or o not in kept:
+            why = (
+                "is the treatment"
+                if o == treat
+                else ("was dropped as collinear" if o in collinear else "is not a regressor of the model")
+            )
+            raise ValueError(f"interactions: {o!r} {why}")
+        if treat not in _expr_columns(e):
+            raise ValueError(f"interactions: {o!r} = {e!r} does not use {treat!r}")
+        out.append((o, e))
+    for o in kept:
+        parts = o.split(":")
+        if o == treat or o in given or treat not in parts:
+            continue
+        stored = d.expression(o)
+        if "::" in o and stored is not None:  # an i() term the session made: c::level:x:...
+            node = _parse(stored)
+            while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+                node = node.left
+            conts = o.split("::", 1)[1].split(":")[1:]
+            out.append((o, " * ".join([f"({ast.unparse(node)})", *conts])))
+            continue
+        raise NotImplementedError(
+            f"{o!r} involves {treat!r}: permuting {treat} alone would leave it at the observed "
+            f"assignment; pass interactions={{{o!r}: <its expression in {treat}>}} to permute it jointly"
+        )
+    # created regressors built on the treatment (its column, or its expression spelled out)
+    from .expr import canonical as _canon
+
+    texp = d.expression(treat)
+    done = {o for o, _ in out}
+    for o in kept:
+        e = d.expression(o)
+        if o == treat or o in done or e is None:
+            continue
+        uses = (texp is None and treat in _expr_columns(e)) or (
+            texp is not None and _canon(texp) in _canon(e) and _canon(texp) != _canon(e)
+        )
+        if uses:
+            raise NotImplementedError(
+                f"{o!r} = {e!r} is built on {treat!r}: permuting {treat} alone would leave it at "
+                f"the observed assignment; pass interactions={{{o!r}: <its expression in {treat}>}}"
+            )
+    return out
+
+
 def run(mgr, req: dict) -> dict:
     """Manager side of Session.permute and Session.placebo."""
     from .expr import columns as _expr_columns
+    from .expr import expand as _expand
     from .linalg import collinear_keep, solve_spd
     from .prep import Dataset
     from .progress import Progress
@@ -631,13 +747,23 @@ def run(mgr, req: dict) -> dict:
     if expr is None:
         raise ValueError(f"{treat!r} is neither declared nor created in this session")
     replace = kind == "permute"  # the draw takes the treatment's place; placebo dates add to it
+    defs = {c["name"]: c["expression"] for c in d.created}
+    terms: list[tuple[str, str]] = []  # interactions: (regressor, expression in the treatment)
+    test = req.get("test") or treat
     if replace:
-        tied = [o for o in kept if o != treat and treat in o.split(":")]
-        if tied:
-            raise NotImplementedError(
-                f"{tied[0]!r} involves {treat!r}: permuting {treat} alone would leave it at the "
-                "observed assignment (permuting interactions with it is not built yet)"
+        terms = _interaction_terms(req.get("interactions") or {}, treat, kept, list(res.collinear), d)
+        if test != treat and test not in [o for o, _ in terms]:
+            raise ValueError(
+                f"test={test!r} is neither the treatment nor one of its interactions "
+                f"({', '.join(o for o, _ in terms) or 'none'})"
             )
+    elif req.get("interactions"):
+        raise ValueError("interactions= is for permute; placebo dates add a lead of the treatment alone")
+    # on the shards: the expression with the session's other created variables spelled out
+    # (the treatment's column is the draw's); the check: with the treatment's too, against
+    # the regressor itself
+    shard_terms = [(o, _expand(e, {k: v for k, v in defs.items() if k != treat})) for o, e in terms]
+    checks = [(_expand(e, {treat: expr}) if expr != treat else e, defs.get(o, o)) for o, e in shard_terms]
     if attr:
         expression = req.get("expression") or (expr if expr != treat else None)
         if not expression:
@@ -697,24 +823,47 @@ def run(mgr, req: dict) -> dict:
             None,
             within,
             prog,
-            check=(expression, expr),
+            check=[(expression, expr), *checks],
             what=f"the attribute {attr!r}",
         )
-        if a["check"] > 1e-9:
+        if a["check"][0] > 1e-9:
             raise ValueError(
-                f"{expression!r} differs from {treat} by up to {a['check']:.3g} on the session's "
+                f"{expression!r} differs from {treat} by up to {a['check'][0]:.3g} on the session's "
                 "rows: the expression must reproduce the treatment"
             )
+        a["check"] = a["check"][1:]
     elif not by:
-        a = row_assignment(spec, ds, d, mgr.executor, expr, within, prog)
+        a = row_assignment(spec, ds, d, mgr.executor, expr, within, prog, check=checks)
     else:
-        a = assignment(spec, ds, d, mgr.executor, expr, by, time_col, within, prog)
+        a = assignment(spec, ds, d, mgr.executor, expr, by, time_col, within, prog, check=checks)
         if kind == "placebo":
             edge = _shift_cells(a["P"], shifts)
+    for (o, e), c in zip(terms, a.get("check") or []):
+        if c > 1e-9:
+            raise ValueError(
+                f"interaction {o}: {e!r} differs from {o} by up to {c:.3g} on the session's rows: "
+                f"the expression (in {treat}) must reproduce the regressor"
+            )
     t_assign = time.time() - ta
     U = len(a["unit_keys"]) if by else int(a["cells"])
+    E = len(terms)
+    block = [treat, *(o for o, _ in terms)] if replace else [treat]  # the draw's columns
 
     def make_pz(rng_k: range) -> dict:
+        pz = _make_pz(rng_k)
+        if E:
+            pz["base"] = pz["names"]
+            pz["names"] = [f"{nm}_{i}" if i >= 0 else nm for nm in pz["base"] for i in range(-1, E)]
+            pz["labels"] = [
+                lb if i < 0 else f"{terms[i][0]} {lb.split(' ', 1)[1]}"
+                for lb in pz["labels"]
+                for i in range(-1, E)
+            ]
+            pz["extra"] = shard_terms
+            pz["treat"] = treat
+        return pz
+
+    def _make_pz(rng_k: range) -> dict:
         if not by:
             return {
                 "names": [f"{PLACEBO_COL}{k}" for k in rng_k],
@@ -748,24 +897,30 @@ def run(mgr, req: dict) -> dict:
             pz["missing_hint"] = "(the unit is not observed at the shifted time)"
         return pz
 
-    others = [x for x in kept if x != treat] if replace else list(kept)
+    others = [x for x in kept if x not in block] if replace else list(kept)
     pos = {n: i for i, n in enumerate(d.names)}
     Gm = d.gram
     io, iy = [pos[o] for o in others], [pos[y] for y in ys]
     yy = np.diag(Gm)[iy]
     raw_o = None if d.raw_ss is None else d.raw_ss[io]
-    k_reg = len(others) + 1
+    m_b = len(block) if replace else 1  # the draw's columns in the model
+    k_reg = len(others) + m_b
     dfk = _df_k(k_reg, fe_levels, nested if vtype == "CRV1" else None)
-    j_t = kept.index(treat)
-    observed = {}
-    for y in ys:
-        b = float(res.coef(y)[j_t])
-        se = float(np.sqrt(res.vcov(y)[j_t, j_t]))
-        observed[y] = {"coef": b, "se": se, "stat": b if stat == "coef" else b / se}
+    tested = block if replace else [treat]
+    obs_t = {}
+    for o in tested:
+        j_t = kept.index(o)
+        obs_t[o] = {}
+        for y in ys:
+            b = float(res.coef(y)[j_t])
+            se = float(np.sqrt(res.vcov(y)[j_t, j_t]))
+            obs_t[o][y] = {"coef": b, "se": se, "stat": b if stat == "coef" else b / se}
+    observed = obs_t[test]
 
-    stats = {y: np.full(K, np.nan) for y in ys}
-    coefs = {y: np.full(K, np.nan) for y in ys}
-    ses = {y: np.full(K, np.nan) for y in ys}
+    S = {o: {y: np.full(K, np.nan) for y in ys} for o in tested}  # per term: statistic
+    C = {o: {y: np.full(K, np.nan) for y in ys} for o in tested}  # coefficient
+    SE = {o: {y: np.full(K, np.nan) for y in ys} for o in tested}
+    stats, coefs, ses = S[test], C[test], SE[test]
     batches = []
     src_rows = {sh["id"]: sh["rows"] for sh in ds.shards}
     meat = stat == "t" and vtype in ("hetero", "CRV1")
@@ -795,15 +950,17 @@ def run(mgr, req: dict) -> dict:
             co, cy = [cn.index(o) for o in others], [cn.index(y) for y in ys]
             Goo, Goy = Gm[np.ix_(io, io)], Gm[np.ix_(io, iy)]
             sols = []  # per draw: (j, coef (k x ny), bread, XX, Xy) or None (collinear)
-            for j in range(len(names)):
-                gop = r["cross"][j, co]
-                XX = np.block([[Goo, gop[:, None]], [gop[None, :], np.array([[r["gram"][j, j]]])]])
-                Xy = np.vstack([Goy, r["cross"][j, cy][None, :]])
+            nb = len(names) // m_b
+            for j in range(nb):
+                ix = list(range(j * m_b, (j + 1) * m_b))  # the draw's columns in names
+                gop = r["cross"][np.ix_(ix, co)]
+                XX = np.block([[Goo, gop.T], [gop, r["gram"][np.ix_(ix, ix)]]])
+                Xy = np.vstack([Goy, r["cross"][np.ix_(ix, cy)]])
                 ref_d = None
                 if raw_o is not None and r["raw_ss"] is not None:
-                    ref_d = np.r_[raw_o, r["raw_ss"][j]]
+                    ref_d = np.r_[raw_o, r["raw_ss"][ix]]
                 keep = collinear_keep(XX, 1e-9, ref_diag=ref_d)
-                if not keep[-1] or not keep.all():
+                if not keep.all():
                     sols.append(None)
                     continue
                 coef, bread = solve_spd(XX, Xy)
@@ -819,10 +976,11 @@ def run(mgr, req: dict) -> dict:
                     A = np.zeros((len(T), ny))
                     A[:ny] = np.eye(ny)
                     A[ny : ny + no] = -coef[:no]
-                    A[ny + no + j] = -coef[no]
                     H = np.zeros((len(T), k_reg))
                     H[ny : ny + no, :no] = np.eye(no)
-                    H[ny + no + j, no] = 1.0
+                    for i in range(m_b):
+                        A[ny + no + j * m_b + i] = -coef[no + i]
+                        H[ny + no + j * m_b + i, no + i] = 1.0
                     maps.append((f"k{j}_", A, H))
                 accs = {gp: _MeatAcc(len(ys), k_reg, (vtype,), cls) for gp, *_ in maps}
 
@@ -865,22 +1023,26 @@ def run(mgr, req: dict) -> dict:
                     continue
                 j, coef, bread, XX, Xy = s
                 k = rng_k[j]
+                no = len(others)
                 for jy, y in enumerate(ys):
-                    b = float(coef[-1, jy])
-                    coefs[y][k] = b
-                    if stat == "coef":
-                        stats[y][k] = b
-                        continue
-                    if vtype == "iid":
-                        c_ = coef[:, jy]
-                        rss = yy[jy] - 2 * c_ @ Xy[:, jy] + c_ @ XX @ c_
-                        V = vcov_iid(bread, rss, N, dfk)
-                    elif vtype == "hetero":
-                        V = vcov_hetero(bread, meats[f"k{j}_"]["hetero"][jy], N, dfk)
-                    else:
-                        V = vcov_crv1(bread, meats[f"k{j}_"]["crv"][jy], N, dfk, G)
-                    ses[y][k] = float(np.sqrt(V[-1, -1]))
-                    stats[y][k] = b / ses[y][k]
+                    V = None
+                    if stat == "t":
+                        if vtype == "iid":
+                            c_ = coef[:, jy]
+                            rss = yy[jy] - 2 * c_ @ Xy[:, jy] + c_ @ XX @ c_
+                            V = vcov_iid(bread, rss, N, dfk)
+                        elif vtype == "hetero":
+                            V = vcov_hetero(bread, meats[f"k{j}_"]["hetero"][jy], N, dfk)
+                        else:
+                            V = vcov_crv1(bread, meats[f"k{j}_"]["crv"][jy], N, dfk, G)
+                    for i, o in enumerate(tested):
+                        b = float(coef[no + i, jy])
+                        C[o][y][k] = b
+                        if V is None:
+                            S[o][y][k] = b
+                            continue
+                        SE[o][y][k] = float(np.sqrt(V[no + i, no + i]))
+                        S[o][y][k] = b / SE[o][y][k]
             shutil.rmtree(out, ignore_errors=True)
             Path(f"{out}.cg_checkpoint.npz").unlink(missing_ok=True)
             batches.append(
@@ -914,6 +1076,19 @@ def run(mgr, req: dict) -> dict:
             "treatment": treat,
             "attribute": attr,
             "expression": expression,
+            "test": test,
+            "interactions": dict(terms),
+            "terms": {
+                o: {
+                    "observed": obs_t[o],
+                    "draws": {y: [_num(v) for v in S[o][y]] for y in ys},
+                    "coefs": {y: [_num(v) for v in C[o][y]] for y in ys},
+                    "p_value": {y: p_value(S[o][y], obs_t[o][y]["stat"]) for y in ys},
+                }
+                for o in tested
+            }
+            if E
+            else {},
             "stat": stat,
             "vcov": vtype,
             "cluster": res.cluster,
@@ -939,6 +1114,8 @@ def run(mgr, req: dict) -> dict:
             "label",
             "treatment",
             "attribute",
+            "test",
+            "interactions",
             "stat",
             "vcov",
             "K",
