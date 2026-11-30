@@ -19,6 +19,11 @@ break the API).
   draws are reproducible from the seed whatever the batch size. Not yet: IV models, an
   unbalanced panel of paths. Matches pyfixest draw by draw (dense and
   iterated crossing FEs).
+- Sessions: `Session.cluster_diagnostic(treatment, clusters=None, time=None)`, the data's
+  evidence on clustered assignment (AAIW 2023): per cluster variable (or a^b), the clusters,
+  how many have more than one treatment value and the share of rows in them, and the
+  between-cluster share of the treatment's variance (R2 on cluster dummies); with `time=`, the
+  same on (cluster, time) cells. One pass over the session's rows (`dfeols.clustering`).
 - `Session.permute(..., interactions=, test=)`: interactions of the treatment permuted jointly
   with it. Each listed regressor (`{"upm_x_q": "upm * questec"}`) and each i() term on the
   treatment (`d:i(region)`, found without listing) is recomputed from the draw's placebo

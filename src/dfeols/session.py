@@ -2100,6 +2100,10 @@ class Manager:
             from .permute import run as _permute
 
             return _permute(self, req)
+        if t == "cluster_diagnostic":
+            from .clustering import run as _clustering
+
+            return _clustering(self, req)
         if t == "attach":
             cid = req.get("client") or str(uuid.uuid4())
             c = {
@@ -3610,6 +3614,48 @@ class Session:
         p = r["placebo"]
         self._say(f"placebo dates: done in {_secs(p['seconds'])}")
         return Placebo.load(self.dir / p["path"])
+
+    def cluster_diagnostic(
+        self,
+        treatment: str,
+        clusters=None,
+        *,
+        time: str | None = None,
+        timeout: float | None = None,
+    ):
+        """The data's evidence on clustered assignment of `treatment` (AAIW 2023, QJE 138(1)).
+
+        For each cluster variable: the number of clusters, how many have rows with different
+        treatment values (and the share of rows in them), and the between-cluster share of the
+        treatment's variance (R2 on cluster dummies; for a binary treatment, the variance of
+        the clusters' treated shares over W(1 - W)). Assignment constant within every cluster
+        is fully clustered: cluster SEs, which CCV cannot narrow. The other half of whether to
+        cluster, clustered sampling, is not in the data. One pass over the session's rows,
+        unweighted.
+
+        Parameters
+        ----------
+        treatment : str
+            A declared or created variable.
+        clusters : str or list of str, optional
+            Columns of the prepared data, or a^b for their combination; default the
+            session's cluster variables.
+        time : str, optional
+            Also each (cluster, time) cell: a treatment that changes over time (staggered
+            adoption) varies within a state but not within a state-year.
+
+        Returns
+        -------
+        dfeols.clustering.ClusterDiagnostic
+        """
+        from .clustering import ClusterDiagnostic
+
+        if isinstance(clusters, str):
+            clusters = [clusters]
+        r = self._request(
+            "cluster_diagnostic", timeout=timeout, treatment=treatment, clusters=clusters, time=time
+        )
+        return ClusterDiagnostic.load(self.dir / r["diagnostic"]["path"])
 
     def calibrate(
         self,
