@@ -9,6 +9,16 @@ break the API).
 
 ### Added
 
+- Sessions: permutation (randomization) inference, `Session.permute(model, treatment, draws=1000,
+  by=, time=, within=, stat="t", seed=, batch=20)`. Treatment paths of the `by` units are
+  shuffled among them (within `within` strata; with `time=`, whole paths, so staggered timing
+  is kept), each draw's placebo is made on the shards and demeaned on the session's FEs in
+  batches, and the model is refitted with it. `stat="coef"` from cross-products alone;
+  `stat="t"` under the model's vcov (one SE pass per batch for hetero/CRV1). Returns the draws,
+  the two-sided randomization p-value and per-batch timing (`dfeols.permute.Permutation`);
+  draws are reproducible from the seed whatever the batch size. Not yet: permuting single rows
+  (`by=None`), IV models, an unbalanced panel of paths. Matches pyfixest draw by draw (dense and
+  iterated crossing FEs).
 - Every model fit lists its steps in the log before the first one starts (`<what> <label>:
   plan` and a bullet per step), with what is known ahead of time. `fit`: the data, workers and
   FEs (nested or crossing, with levels); drop singletons, demean + X'X, FE solve, residuals +

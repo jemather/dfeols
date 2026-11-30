@@ -148,6 +148,9 @@ class Plan:
     # from raw columns after it; rows where one is missing are counted, not dropped
     filter_vars: tuple[str, ...] | None = None
     created: tuple[tuple[str, str], ...] = ()
+    # sessions' permutation draws (dfeols.permute.placebo_columns): placebo treatments made
+    # on each shard's sample from a unit -> donor table, after its rows are settled
+    placebo: dict | None = None
     # two-way clustering: the second cluster (name, column, n_levels) and whether it is nested
     # in the partition key; round 2 adds its meat and the intersection's (prefixes c1_, c2_)
     cluster2: tuple[str, str, int] | None = None
@@ -279,8 +282,9 @@ def _load(
     counts are of rows in the subset."""
     f = plan.formula
     created = dict(plan.created)
+    placebo = set(plan.placebo["names"]) if plan.placebo else set()
     sample = set(plan.filter_vars) if plan.filter_vars is not None else set(f.variables)
-    cols = sample | (set(f.variables) - set(created))
+    cols = sample | (set(f.variables) - set(created) - placebo)
     cols.update(c for _, c in plan.local_fes)
     cols.update(c for _, c, _ in plan.global_fes)
     if plan.cluster:
@@ -296,6 +300,8 @@ def _load(
 
         for e in created.values():
             raw.update(_expr_columns(e))
+    if plan.placebo:
+        raw.update(c for c in (plan.placebo["by"], plan.placebo.get("time")) if c)
     sub = set()
     if plan.subset:
         from .expr import columns as _expr_columns
@@ -912,6 +918,10 @@ def _prepare(
         if not keep.all():
             df = df.filter(pl.Series(keep))
             local_codes = [densify(c[keep])[0] for c in local_codes]
+    if plan.placebo:  # on the settled rows: the assignment table was built from these
+        from .permute import placebo_columns
+
+        df = placebo_columns(plan.placebo, df, loaded)
     w = df[plan.weights].to_numpy().astype(np.float64) if plan.weights else np.ones(df.height)
     return df, n0, local_codes, w
 

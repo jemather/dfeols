@@ -480,7 +480,7 @@ def demean_round1(
         r["gram"] = (Yt * w[:, None]).T @ Yt
         if others:
             r["cross"] = _cross(Yt, w, sid, others)
-        _write_part(out_dir, sid, names, Yt, None if plan.created else w, cls)
+        _write_part(out_dir, sid, names, Yt, None if (plan.created or plan.placebo) else w, cls)
     T["total"] = time.perf_counter() - t0
     T["maxrss_gb"] = _maxrss_gb()
     r["timing"] = T
@@ -563,7 +563,10 @@ def model_meat(parts, T: list[str], maps, vcov_types: tuple, cluster) -> dict:
         if o.height != df.height:
             raise RuntimeError(f"{p_} has {o.height} rows, {path} {df.height}")
         df = df.hstack(o.rename({c: nm for c, nm in cols}))
+    # column-major: each group reads a few of the columns (a permutation batch)
     Tm = df.select(T).to_numpy().astype(np.float64) if T else np.zeros((df.height, 0))
+    if len(maps) > 2:
+        Tm = np.asfortranarray(Tm)
     w = df[WEIGHT_COL].to_numpy()
     codes = []
     for c in cls:
@@ -577,7 +580,10 @@ def model_meat(parts, T: list[str], maps, vcov_types: tuple, cluster) -> dict:
             codes.append(df[_cl_col(c["name"])].to_numpy())
     out: dict = {"n": df.height}
     for gp, A, H in maps:
-        E, X = Tm @ A, Tm @ H
+        # only the columns a group uses (a permutation batch's maps each use a few of many)
+        ra, rh = np.flatnonzero(np.any(A != 0, axis=1)), np.flatnonzero(np.any(H != 0, axis=1))
+        E = Tm[:, ra] @ A[ra] if len(ra) < len(A) else Tm @ A
+        X = Tm[:, rh] @ H[rh] if len(rh) < len(H) else Tm @ H
         if not cls:
             ns = SimpleNamespace(vcov_types=vcov_types, cluster=None, cluster_local=False)
             _meat(ns, X, E, w, None, out, prefix=gp)
@@ -845,9 +851,16 @@ def demean_once(
     base: Demeaned | None = None,
     estimate: tuple[float, float] | None = None,
     estimate_basis: str | None = None,
+    placebo: dict | None = None,
+    cross_with: list[str] | None = None,
 ):
     """Demean every declared variable on all the session's FEs; write out/shards and
     out/manifest.json (last, so a manifest means the data are complete).
+
+    With `placebo` (dfeols.permute: names, labels, by, time, the unit -> donor table) and
+    `base`: permutation draws instead, made on each shard's settled rows and demeaned like
+    created variables, crossed with `cross_with` (base's columns a model needs, default all);
+    returns their Gram and cross-products and keeps nothing but their shard files.
 
     With `create` (expressions on raw columns, dfeols.expr) and `base` (the session's
     demeaned data): those columns instead, demeaned together, on the same rows (the declared
@@ -865,8 +878,13 @@ def demean_once(
     others = None
     if isinstance(create, str):
         create = [create]
+    if placebo is not None:
+        create = list(placebo["labels"])  # the created-variable path, with placebo columns
     if create is not None:
-        names = [f"{CREATED_COL}{i}" for i in range(len(create))]
+        if placebo is not None:
+            names = list(placebo["names"])
+        else:
+            names = [f"{CREATED_COL}{i}" for i in range(len(create))]
         sample = base.root / "sample"
         plan = dataclasses.replace(
             plan,
@@ -877,7 +895,8 @@ def demean_once(
                 fes=tuple(spec.fe),
             ),
             filter_vars=tuple(spec.variables),
-            created=tuple(zip(names, create)),
+            created=() if placebo is not None else tuple(zip(names, create)),
+            placebo=placebo,
             keep_dir=str(sample) if plan.keep_dir else None,
             row_key_cols=(),
         )
@@ -887,7 +906,8 @@ def demean_once(
                 f"{base.root} has no singleton masks (sample/): rebuild it to create variables"
             )
         clusters = []
-        others = base.groups()
+        others = base.groups(cross_with)
+    cross_names = [nm for _, cs in (others or []) for _, nm in cs]
     prog = Progress(progress_dir or out, label=label, every=log_every)
     prog.settle_frac = 0.10  # one pass a stage: its first rows/s are the quick shards'
     rows = {s["id"]: max(s["rows"], 1) for s in ds.shards}
@@ -914,7 +934,7 @@ def demean_once(
         "y_net": np.zeros(len(names)),
         "rss_gb": 0.0,
         "missing": {},
-        "cross": np.zeros((len(names), len(base.names) if create is not None else 0)),
+        "cross": np.zeros((len(names), len(cross_names))),
         "cl": {
             c["name"]: {
                 "G_local": 0,
@@ -1018,6 +1038,13 @@ def demean_once(
     check_sample(int(acc["n"]), int(acc["rows_in"]), acc["load"])
     bad = [(e, acc["missing"].get(nm, 0)) for nm, e in zip(names, create or [])]
     bad = [(e, c_) for e, c_ in bad if c_]
+    if bad and placebo is not None:
+        raise ValueError(
+            f"{bad[0][0]}: no treatment value on {bad[0][1]:,} of the session's {int(acc['n']):,} rows "
+            f"(a unit's donor is not observed at a time the unit is); permuting paths across "
+            f"{placebo['by']!r} needs each unit's donor observed whenever the unit is (a balanced "
+            "panel of units, or within= strata of units observed at the same times)"
+        )
     if bad:
         raise ValueError(
             "; ".join(f"{e!r} is missing or not finite on {c_:,}" for e, c_ in bad)
@@ -1100,6 +1127,18 @@ def demean_once(
         _pack_masks(Path(plan.keep_dir), out / "sample")
     if not acc["converged"]:
         log.warning("%s: FE demeaning did not converge in some shards", label)
+    if placebo is not None:
+        return {
+            "names": names,
+            "gram": (acc["gram"] + acc["gram"].T) / 2,
+            "cross": acc["cross"],
+            "cross_names": cross_names,
+            "raw_ss": ref_y,
+            "rows": int(acc["n"]),
+            "converged": bool(acc["converged"]),
+            "seconds": time.time() - t_start,
+            "max_worker_rss_gb": acc["rss_gb"],
+        }
     if create is not None:
         from . import expr as _expr
 
@@ -1320,6 +1359,29 @@ def _model_plan(label, formula, m, vcov, cls, executor, est, has_x) -> str:
     return plan_text(f"session model {label}", items)
 
 
+def _cluster_setup(m: dict, names_cl: list[str]):
+    """From a demeaned manifest and a model's clusters: the FE levels, the cluster entries
+    model_meat takes (two-way: a, b and their intersection), which FEs are nested in a cluster,
+    G (two-way: the smaller, as pyfixest and fixest) and the `cluster` argument of model_meat."""
+    fe_levels = [int(fe["levels"]) for fe in m["fixed_effects"]]
+    cls = [dict(m["clusters"][c], name=c) for c in names_cl]
+    nested = [any(c["fe_nested"][i] for c in cls) for i in range(len(fe_levels))] if cls else []
+    G = min(int(c["G"]) for c in cls) if cls else None
+    if len(cls) == 2:  # two-way: V_a + V_b - V_ab, ab the intersection
+        a, b = cls
+        cls.append(
+            {
+                "name": f"{a['name']}&{b['name']}",
+                "pair": [a["name"], b["name"]],
+                "levels_b": b["levels"],
+                "levels": None,
+                "local": a["local"] or b["local"],
+            }
+        )
+    cl = cls if len(cls) > 1 else (cls[0] if cls else None)
+    return fe_levels, cls, nested, G, cl
+
+
 def fit_model(
     d: Demeaned,
     formula: str,
@@ -1433,22 +1495,7 @@ def fit_model(
     GT = Gm[np.ix_(it, it)]
     rss_gram = {gp: np.einsum("tj,tu,uj->j", A_, GT, A_) for gp, A_, _ in groups}
     k = len(coefnames)
-    fe_levels = [int(fe["levels"]) for fe in m["fixed_effects"]]
-    cls = [dict(m["clusters"][c], name=c) for c in names_cl]
-    nested = [any(c["fe_nested"][i] for c in cls) for i in range(len(fe_levels))] if cls else []
-    G = min(int(c["G"]) for c in cls) if cls else None  # two-way: the smaller (pyfixest, fixest)
-    if len(cls) == 2:  # two-way: V_a + V_b - V_ab, ab the intersection
-        a, b = cls
-        cls.append(
-            {
-                "name": f"{a['name']}&{b['name']}",
-                "pair": [a["name"], b["name"]],
-                "levels_b": b["levels"],
-                "levels": None,
-                "local": a["local"] or b["local"],
-            }
-        )
-    cl = cls if len(cls) > 1 else (cls[0] if cls else None)
+    fe_levels, cls, nested, G, cl = _cluster_setup(m, names_cl)
     has_x = bool(groups[0][2].shape[1])
     steps = _model_plan(label or "model", formula, m, vcov, cls, executor, estimate, has_x)
     log.info("%s", steps)
@@ -2046,6 +2093,10 @@ class Manager:
             return self.add_variable(req)
         if t == "add_variables":
             return self.add_variables(req)
+        if t == "permute":
+            from .permute import run as _permute
+
+            return _permute(self, req)
         if t == "attach":
             cid = req.get("client") or str(uuid.uuid4())
             c = {
@@ -3373,6 +3424,88 @@ class Session:
         if m["passes"] or m["seconds"] >= 1:
             self._say(f"{m['label']}: done in {_secs(m['seconds'])}")
         return Result.load(self.dir / m["dir"] / "result.json")
+
+    def permute(
+        self,
+        model,
+        treatment: str,
+        *,
+        draws: int = 1000,
+        by: str | None = None,
+        time: str | None = None,
+        within: str | None = None,
+        stat: str = "t",
+        seed: int | None = None,
+        batch: int = 20,
+        label: str | None = None,
+        timeout: float | None = None,
+    ):
+        """Randomization inference: reassign the treatment as the design could have, refit.
+
+        Each draw shuffles the treatment paths of the `by` units among themselves (within
+        `within` strata), makes the placebo treatment on the shards, demeans it on the
+        session's FEs and refits the model with it in place of `treatment`. Draws are demeaned
+        `batch` at a time and only their statistics are kept.
+
+        Parameters
+        ----------
+        model : Result or str
+            The model, or its label.
+        treatment : str
+            The regressor to permute (declared or created).
+        draws : int
+            Number of permutations; default 1000.
+        by : str
+            The unit the treatment was assigned to (a column of the prepared data). Required:
+            permuting single rows is not built yet.
+        time : str, optional
+            With a treatment that changes over time: a unit's path is its value at each
+            time, kept whole (staggered adoption keeps its timing). Each unit's donor must be
+            observed whenever the unit is. Without it, the treatment must be constant within
+            a unit.
+        within : str, optional
+            Strata, constant within a unit: units are shuffled only within them.
+        stat : {"t", "coef"}
+            "t" (default): the placebo t statistic under the model's vcov, valid more broadly
+            under heterogeneous effects (Chung and Romano 2013; DiCiccio and Romano 2017); a
+            hetero or CRV1 model takes one pass per batch for the SEs. "coef": the placebo
+            coefficient, from cross-products alone (Fisher's test).
+        seed : int, optional
+            Recorded in the result; default a fresh one. Draw k is the same for any `batch`.
+        batch : int
+            Draws demeaned together; memory per shard grows with it.
+        label : str, optional
+            The result's name.
+        timeout : float, optional
+            Seconds to wait for the session before `TimeoutError`; default no limit.
+
+        Returns
+        -------
+        dfeols.permute.Permutation
+            The observed statistic, each draw's statistic and coefficient, the two-sided
+            randomization p-value, and the timing of each batch.
+        """
+        from .permute import Permutation
+
+        ref = model.label if isinstance(model, Result) else model
+        r = self._request(
+            "permute",
+            timeout=timeout,
+            watch=self._watch_fit,
+            model=ref,
+            treatment=treatment,
+            draws=draws,
+            by=by,
+            time=time,
+            within=within,
+            stat=stat,
+            seed=seed,
+            batch=batch,
+            label=label,
+        )
+        p = r["permutation"]
+        self._say(f"permutation test: done in {_secs(p['seconds'])}")
+        return Permutation.load(self.dir / p["path"])
 
     def add_variable(self, name: str, expression: str, *, timeout: float | None = None) -> Session:
         """Create a variable from raw columns of the dataset, demeaned on the session's FEs.
