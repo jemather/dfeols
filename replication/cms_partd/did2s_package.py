@@ -148,7 +148,9 @@ Contiguous NPI ranges, sorted by npi within a part.
 
 `ref/data/part-0000.parquet`: the cms_partd_v1 ref NPIs (2%), {info['R0']['rows']:,} rows,
 same columns, entry years from the full panel. `ref/reference.json`: local dfeols did2s fits
-(dfeols {ref['dfeols']}; checked on subsets against the exact dense two-stage computation at
+(dfeols {ref['dfeols']} at `{a.commit}`, did2s defaults: stage-1 singletons kept, as R's did2s;
+equal to R did2s 1.2.1 on the 0.004% tier; checked on subsets against the exact dense
+two-stage computation at
 1e-8 and sparse vs CG at 1e-8, scripts/did2s_partd_local.py on valiant). First coefficient,
 GMM SE:
 
