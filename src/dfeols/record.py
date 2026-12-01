@@ -660,6 +660,9 @@ def to_estimation(
     adds history and the core digest, spills large structures and can redact."""
     from . import __version__
 
+    if (result.options or {}).get("estimator") == "did2s":
+        return _did2s_estimation(result, y, publication=publication, title=title, tags=tags, notes=notes,
+                                 provenance=provenance)  # fmt: skip
     r = result
     y = _response(r, y)
     o = r.outcomes[y]
@@ -998,6 +1001,190 @@ def to_estimation(
     src = dfeols_source() if provenance else {}
     ext["replay"] = {"call": spec["call"], **({"commit": src["commit"]} if src.get("commit") else {})}
     record["extensions"] = {"dfeols": ext}
+    return record
+
+
+DID2S_PROFILES = ["inference/0.1", "did/0.1", "did2s/0.1"]
+
+
+def _did_row(row: dict, treatment: str) -> dict | None:
+    """A second-stage row's `did` object: the treatment dummy is the overall effect, a
+    relative-time factor level an event-time effect; other terms (covariates) none."""
+    facs = (row.get("canonical") or {}).get("factors") or []
+    if row["term"] == treatment:
+        return {"type": "simple"}
+    if len(facs) == 1 and "level" in facs[0]:
+        try:
+            e = float(facs[0]["level"])
+        except ValueError:
+            return None
+        return {"type": "event", "event_time": int(e) if e.is_integer() else e}
+    return None
+
+
+def _did2s_estimation(r, y, *, publication=None, title=None, tags=None, notes=None, provenance=True) -> dict:
+    """The record of a `dfeols.did2s` result: inference/0.1, did/0.1 and did2s/0.1 (the
+    second stage's rows, the two-stage GMM vcov with no small-sample factor, the design),
+    with stage 1's facts in extensions.dfeols.did2s."""
+    from . import __version__
+
+    y = _response(r, y)
+    o = r.outcomes[y]
+    opts = r.options or {}
+    run = r.run or {}
+    d2 = run.get("did2s") or {}
+    k = len(r.coefnames)
+    b = np.asarray(o["coef"], float)
+    V, df_t = o["vcov"][r.vcov_default]
+    se = np.sqrt(np.diag(V))
+    t, p, q = _t_stats(b, se, df_t)
+    pos = {name: i for i, name in enumerate(r.coefnames)}
+    params = []
+    for row in r.terms or [{"term": c} for c in r.coefnames]:
+        out = dict(row)
+        if row["term"] in pos:
+            i = pos[row["term"]]
+            out.update(estimate=b[i], std_error=se[i], statistic=t[i], p_value=p[i],
+                       conf_low=b[i] - q * se[i], conf_high=b[i] + q * se[i])  # fmt: skip
+        elif row["term"] in r.collinear:
+            out.update(estimate=None, std_error=None, statistic=None, p_value=None, dropped="collinear")
+        else:
+            continue
+        did = _did_row(row, opts["treatment"])
+        if did:
+            out["did"] = did
+        params.append(out)
+    n_noid = int(run.get("n_not_identified", 0))
+    messages = []
+    if n_noid:
+        messages.append({"level": "info", "code": "not_identified", "source": "dfeols",
+                         "message": f"{n_noid:,} rows dropped: their unit or period has no untreated "
+                                    "stage-1 row, so their FEs can't be imputed"})  # fmt: skip
+    if r.collinear:
+        messages.append({"level": "info", "code": "collinear", "source": "dfeols",
+                         "message": f"dropped as collinear: {', '.join(r.collinear)}"})  # fmt: skip
+    meta: dict[str, Any] = {
+        "status": "ok",
+        "estimator": {"family": "did", "method": "did2s"},
+        "responses": [y],
+        "profiles": list(DID2S_PROFILES),
+        "title": title or r.label,
+    }
+    if messages:
+        meta["messages"] = messages
+    if tags:
+        meta["tags"] = list(tags)
+    if notes:
+        meta["notes"] = notes
+    vcov = {
+        "kind": "matrix",
+        "labels": list(r.coefnames),
+        "data": V,
+        "type": "two_stage_gmm",
+        "cluster": [r.cluster],
+        "n_clusters": {r.cluster: r.G},
+        "n_clusters_min": r.G,
+        "ssc": {
+            "convention": "dfeols",
+            "formula": "none",
+            "K_counts": "none applied, as did2s (R, Stata) and pyfixest; t on N - K of the second stage",
+        },
+        "df_t": df_t,
+        "default": True,
+    }
+    metrics: dict[str, Any] = {
+        "nobs": r.N,
+        "df_residual": r.N - k,
+        "df_model": k,
+        "n_not_identified": n_noid,
+        "rss": o["rss"],
+        "conf_level": 0.95,
+    }
+    for m in ("n_units", "n_periods", "sum_weights"):
+        if run.get(m) is not None:
+            metrics[m] = run[m]
+    st1 = d2.get("stage1") or {}
+    cg = st1.get("cg")
+    numerics: dict[str, Any] = {
+        "kind": "object",
+        "algorithm": "stage 1 by dfeols.fit on the untreated rows (local FE demeaned within shards; "
+        + {
+            "iterate": "crossing FEs by preconditioned conjugate gradient, Gamma's columns in the same run",
+            "sparse": "crossing FEs by per-level sums and a direct solve",
+            "dense": "crossing FEs as dummy columns",
+        }.get(st1.get("crossing_path"), "crossing FEs")
+        + "); stage 2 and Gamma = (X10'W X10)^-1 X1'W X2 from per-shard sums",
+        "solver": "Cholesky on the second stage's normal equations",
+        "iterative": bool(cg),
+        "converged": True,
+        "collinearity_tolerance": opts.get("collin_tol"),
+        "collinear_terms": list(r.collinear),
+    }
+    if cg:
+        numerics.update(tolerance=opts.get("iter_tol"), max_iterations=opts.get("iter_maxiter"),
+                        iterations=cg.get("steps"))  # fmt: skip
+    design = {
+        "time": d2.get("time"),
+        "unit": d2.get("unit"),
+        "treatment": opts["treatment"],
+        "panel": True,
+        "comparison": "untreated",
+    }
+    if d2.get("covariates"):
+        design["covariates"] = list(d2["covariates"])
+    design = {k_: v for k_, v in design.items() if v is not None}
+    sample = run.get("sample") or {}
+    call_args = [repr(y), f"first_stage={opts['first_stage']!r}", f"second_stage={opts['second_stage']!r}",
+                 f"treatment={opts['treatment']!r}", f"cluster={opts['cluster']!r}"]  # fmt: skip
+    if opts.get("weights"):
+        call_args.append(f"weights={opts['weights']!r}")
+    call = f"dfeols.did2s(ds, {', '.join(call_args)})"
+    spec: dict[str, Any] = {
+        "call": call,
+        "formula": {"text": r.formula, "syntax": "fixest"},
+        "terms": [row["term"] for row in (r.terms or [])],
+        "weights": {"variable": opts["weights"], "type": "analytic"} if opts.get("weights") else None,
+        "fixed_effects": [],
+        "clusters": [r.cluster],
+        "did": design,
+        "sample": {
+            "restriction": f"stage 1 on rows where {opts['treatment']} == 0",
+            **({"rows_input": sample["rows_input"]} if "rows_input" in sample else {}),
+            "dropped": {
+                "not_identified": n_noid,
+                "missing": int(run.get("rows_read", r.N + n_noid)) - r.N - n_noid,
+            },
+        },
+        "options": {
+            "first_stage": opts["first_stage"],
+            "second_stage": opts["second_stage"],
+            "absorbed": list(d2.get("first_stage_fe") or []),
+            **({"tolerance": opts["iter_tol"], "max_iterations": opts["iter_maxiter"]} if cg else {}),
+            **{k_: v for k_, v in opts.items()
+               if k_ not in ("first_stage", "second_stage", "treatment", "cluster", "weights", "vcov",
+                             "iter_tol", "iter_maxiter")},  # fmt: skip
+        },
+    }
+    record = ef.new_record(params, meta=meta, specification=spec, metrics=metrics,
+                           structures={"vcov": [vcov], "numerics": numerics})  # fmt: skip
+    if provenance and run.get("provenance"):
+        record["provenance"] = run["provenance"]
+    if publication:
+        record["publication"] = publication
+    ext: dict[str, Any] = {
+        "schema": "dfeols/0.1",
+        "by": {"name": "dfeols", "version": __version__},
+        "added": _utc(time.time()),
+        "fit": {"id": run.get("fit_id", r.label), "label": r.label, "responses": list(r.outcomes)},
+        "did2s": d2,
+    }
+    dfe = run.get("dfeols") or {}
+    ext.update({k_: v for k_, v in dfe.items() if k_ in ("shards", "dask", "executor")})
+    if r.timing:
+        ext["timing"] = r.timing
+    src = dfeols_source() if provenance else {}
+    ext["replay"] = {"call": call, **({"commit": src["commit"]} if src.get("commit") else {})}
+    record["extensions"] = {"dfeols": ef.to_json(ext)}
     return record
 
 

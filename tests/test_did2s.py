@@ -143,6 +143,48 @@ def test_equals_exact(balanced, executor, first, second, cluster, weights, cross
     assert r.tidy().shape[0] == len(r.coefnames)
 
 
+@pytest.mark.parametrize("level_space_gb", [None, 0])  # level space; a pass over the shards per CG step
+@pytest.mark.parametrize("first,second,cluster,weights", CASES)
+def test_conjugate_gradient(unbalanced, executor, first, second, cluster, weights, level_space_gb, tmp_path):
+    """Plan C: Gamma's columns join stage 1's CG run (fit(_cg_rhs=)); the covariate block by
+    Frisch-Waugh-Lovell from that run. Equal to the exact computation to CG's tolerance."""
+    df, ds = unbalanced
+    r = dfeols.did2s(ds, "y", first, second, "D", cluster, weights=weights, crossing_fe="iterate",
+                     iter_tol=1e-13, level_space_gb=level_space_gb, executor=executor, workdir=str(tmp_path),
+                     log_every=1e9)  # fmt: skip
+    assert r.run["did2s"]["stage1"]["crossing_path"] == "iterate"
+    _check(r, df.to_pandas(), first, second, cluster, weights, rtol=1e-8)
+
+
+def test_record(unbalanced, tmp_path):
+    """The record validates against estrec's schemas (core, inference/0.1, did/0.1, did2s/0.1)."""
+    import estrec
+
+    df, ds = unbalanced
+    r = dfeols.did2s(ds, "y", "~ x | unit + time", "~ i(rel, ref=-1.0)", "D", "state", weights="w",
+                     workdir=str(tmp_path), log_every=1e9)  # fmt: skip
+    path = tmp_path / "result.estrec.json"
+    rec = estrec.read(path) if hasattr(estrec, "read") else __import__("json").loads(path.read_text())
+    errors = [i for i in estrec.validate(rec, base_dir=tmp_path) if i.level == "error"]
+    assert not errors, errors
+    assert rec["meta"]["profiles"] == ["inference/0.1", "did/0.1", "did2s/0.1"]
+    assert rec["meta"]["estimator"] == {"family": "did", "method": "did2s"}
+    vc = rec["structures"]["vcov"][0]
+    assert vc["type"] == "two_stage_gmm" and vc["cluster"] == ["state"] and vc["ssc"]["formula"] == "none"
+    assert rec["specification"]["did"] == {"time": "time", "unit": "unit", "treatment": "D", "panel": True,
+                                           "comparison": "untreated", "covariates": ["x"]}  # fmt: skip
+    assert rec["metrics"]["n_not_identified"] == r.run["n_not_identified"] > 0
+    assert rec["metrics"]["nobs"] == r.N and rec["metrics"]["df_residual"] == r.N - len(r.coefnames)
+    rows = {p["term"]: p for p in rec["parameters"]}
+    assert rows["rel::0.0"]["did"] == {"type": "event", "event_time": 0}
+    np.testing.assert_allclose([rows[t]["std_error"] for t in r.coefnames], np.sqrt(np.diag(r.vcov())))
+    simple = dfeols.did2s(ds, "y", "~ 0 | unit + time", "~ D", "D", "unit", workdir=str(tmp_path / "s"),
+                          log_every=1e9)  # fmt: skip
+    rec2 = __import__("json").loads((tmp_path / "s" / "result.estrec.json").read_text())
+    assert rec2["parameters"][0]["did"] == {"type": "simple"}
+    assert rec2["metrics"]["n_units"] == simple.run["n_units"] > 0
+
+
 @pytest.mark.parametrize("first,second,cluster,weights", CASES[:3])
 def test_unbalanced_drops_and_counts(unbalanced, first, second, cluster, weights, tmp_path):
     """Always-treated units, and units whose one untreated row is a singleton, can't be
@@ -187,22 +229,20 @@ def test_boolean_treatment(tmp_path):
     _check(r, pdf, "~ 0 | unit + time", "~ D", "unit", None)
 
 
-def test_no_fe_nested_in_partition(tmp_path):
-    """Partitioned by state: unit and time both cross the shards (dense dummies)."""
+@pytest.mark.parametrize("crossing_fe", ["auto", "iterate"])
+def test_no_fe_nested_in_partition(crossing_fe, tmp_path):
+    """Partitioned by state: unit and time both cross the shards (dense dummies, or CG)."""
     df = _panel(seed=5, n_units=120)
     ds = _prep(df, tmp_path / "sh", partition="state")
-    r = dfeols.did2s(
-        ds, "y", "~ 0 | unit + time", "~ D", "D", "state", workdir=str(tmp_path / "r"), log_every=1e9
-    )
-    _check(r, df.to_pandas(), "~ 0 | unit + time", "~ D", "state", None)
+    r = dfeols.did2s(ds, "y", "~ 0 | unit + time", "~ D", "D", "state", crossing_fe=crossing_fe,
+                     iter_tol=1e-13, workdir=str(tmp_path / "r"), log_every=1e9)  # fmt: skip
+    _check(r, df.to_pandas(), "~ 0 | unit + time", "~ D", "state", None, rtol=1e-8)
 
 
 def test_errors(balanced, tmp_path):
     _, ds = balanced
-    with pytest.raises(NotImplementedError, match="conjugate gradient"):
-        dfeols.did2s(
-            ds, "y", "~ 0 | unit + time", "~ D", "D", "unit", crossing_fe="iterate", workdir=str(tmp_path)
-        )
+    with pytest.raises(ValueError, match="not a first-stage FE"):
+        dfeols.did2s(ds, "y", "~ 0 | unit + time", "~ D", "D", "unit", time="year", workdir=str(tmp_path))
     with pytest.raises(ValueError, match="no fixed effects"):
         dfeols.did2s(ds, "y", "~ 0 | unit + time", "~ D | time", "D", "unit", workdir=str(tmp_path))
     with pytest.raises(ValueError, match="needs fixed effects"):

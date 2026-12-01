@@ -903,7 +903,7 @@ def _cg_scale(acc: dict, diag: np.ndarray, act: np.ndarray, c: int) -> np.ndarra
     |R|'s column up to A's largest eigenvalue against its largest diagonal (crossing.pcg)."""
     if "ZtZ" not in acc or "YtY" not in acc:  # Session solves: the plain relative criterion
         return None
-    ss = np.r_[np.diag(acc["ZtZ"]), np.diag(acc["YtY"])]
+    ss = np.r_[np.diag(acc["ZtZ"]), np.diag(acc["YtY"]), acc.get("extra_ss", np.zeros(0))]
     if len(ss) != c:
         return None
     dmax = float(diag[act].max(initial=0.0)) if act.any() else 0.0
@@ -1621,6 +1621,7 @@ def fit(
     fixef: bool = False,
     _glm: dict | None = None,
     _internals: dict | None = None,
+    _cg_rhs=None,
 ) -> Result:
     """Estimate an HDFE OLS or IV model on a prepared, sharded dataset.
 
@@ -2161,6 +2162,14 @@ def fit(
         if plan.crossing_iterate:
             plan.cg_checkpoint = str(wd / "cg_checkpoint.npz")
             _zero_absorbed(plan, acc, collin_tol)
+            n_extra = 0
+            if _cg_rhs is not None:
+                # did2s: more right-hand sides for the same A (its Gamma), solved in the same CG
+                # run; CG freezes each column on its own, so the fit's columns are unchanged
+                extra, extra_ss = _cg_rhs(plan, acc)
+                n_extra = extra.shape[1]
+                acc["DR"] = np.hstack([acc["DR"], extra])
+                acc["extra_ss"] = np.asarray(extra_ss, np.float64)
             prog.more = False  # round 2 follows the steps (round 1 set it for them)
             acc["Gamma"] = _crossing_cg(
                 plan,
@@ -2175,6 +2184,11 @@ def fit(
                 crossing_precond,
                 keep_checkpoint=True,
             )
+            if n_extra:
+                acc["Gamma_extra"] = acc["Gamma"][:, -n_extra:]
+                acc["Gamma"] = acc["Gamma"][:, :-n_extra]
+                acc["DR"] = acc["DR"][:, :-n_extra]
+                acc.pop("extra_ss")
         if f.iv and plan.crossing_iterate:
             sol = _iv_solve_iterate(plan, acc, N, estimator, fuller, collin_tol)
         elif f.iv:
@@ -2187,7 +2201,8 @@ def fit(
         fixef_values = _crossing_values(plan, sol, acc, m) if fixef else {}
         if _internals is not None:  # did2s: stage 1's Gram and layout, for its GMM variance
             _internals.update(plan=plan, ZtZ=acc.get("ZtZ"), lin=sol.lin, coefnames=list(sol.coefnames),
-                              coef=np.asarray(sol.coef))
+                              coef=np.asarray(sol.coef), Gamma=acc.get("Gamma"), DR=acc.get("DR"),
+                              Gamma_extra=acc.get("Gamma_extra"), cg=acc.get("cg"))
 
         # ---------------- round 2 ----------------
         acc2: dict = {}
