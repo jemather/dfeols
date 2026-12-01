@@ -89,7 +89,7 @@ def did2s(
     label: str | None = None,
     crossing_fe: str = "auto",
     max_dummy_levels: int = 2000,
-    drop_singletons: bool = True,
+    drop_singletons: bool = False,
     collin_tol: float = 1e-9,
     iter_tol: float = 1e-8,
     iter_maxiter: int = 5_000,
@@ -131,7 +131,9 @@ def did2s(
     executor, workdir, label, crossing_fe, max_dummy_levels, drop_singletons, collin_tol, \
 iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
         As `fit`, for stage 1. The workdir holds stage 1's fit (`stage1/`) and predictions
-        (`stage1_pred/`).
+        (`stage1_pred/`). `drop_singletons` defaults to False here, as in R's did2s (fixest
+        keeps singletons): a unit with one untreated row has its FE pinned by that row, so its
+        treated rows can be imputed; dropping it would drop them too (pyfixest's did2s does).
     record, publication, redact, record_level, purpose
         As `fit`: the estimation record (`<workdir>/result.estrec.json` by default), claiming
         inference/0.1, did/0.1 and did2s/0.1.
@@ -520,7 +522,7 @@ def shard_did2s(spec: dict, shard_id: int, files: list[str], mode: str, state) -
     k_rep = X1.shape[1]
     u, nu = densify(df[plan.local_fes[0][1]].to_numpy()) if plan.local_fes else (None, 0)
 
-    # stage 1's rows (the fit's sample, singletons gone)
+    # stage 1's rows (the fit's sample, less singletons if dropped)
     s1, e1 = np.zeros(n, bool), np.zeros(n)
     if "plan_s1" in spec:  # plan C: stage 1 is still running; its sample from its own row filter
         s1df = _prepare(spec["plan_s1"], shard_id, files)[0]

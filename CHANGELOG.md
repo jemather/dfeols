@@ -20,7 +20,10 @@ break the API).
   (2021) two-stage DiD with its GMM variance (no small-sample factor; t on N - K, as pyfixest).
   Stage 1 is `fit(subset="treat == 0", predict=, fixef=True)`; two more passes give stage 2
   and the cluster scores, with Gamma solved by stage 1's own Gram matrix. Rows that can't be
-  imputed are dropped and counted (`run["n_not_identified"]`). Equal to an exact dense
+  imputed are dropped and counted (`run["n_not_identified"]`). Stage 1 keeps singletons by
+  default (`drop_singletons=False`), as R's did2s: a unit with one untreated row is imputable
+  (on D9, dropping them lost 14% of stage 2's rows); equal to R did2s 1.2.1 on the same rows.
+  Equal to an exact dense
   computation to 1e-10; pyfixest agrees to ~1e-6 (its fixef() is iterative). Every crossing-FE
   path: on conjugate gradient, Gamma's right-hand side joins stage 1's CG run as extra columns
   (one pass before it; `fit(_cg_rhs=)`). Writes an estrec record claiming inference/0.1,

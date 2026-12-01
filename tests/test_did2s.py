@@ -51,13 +51,13 @@ def _panel(seed=3, n_units=400, periods=12, unbalanced=False):
     return df
 
 
-def _exact(pdf, x2, cluster, weights=None, covs=()):
-    """The estimator with dense dummies: stage 1 on the untreated rows less singletons (as
-    fixest drops them), rows whose unit or period has no stage-1 row left out. Returns
+def _exact(pdf, x2, cluster, weights=None, covs=(), drop_singletons=False):
+    """The estimator with dense dummies: stage 1 on the untreated rows (less singletons if
+    drop_singletons), rows whose unit or period has no stage-1 row left out. Returns
     (b, V, N, n_not_identified)."""
     unit, time = pdf["unit"].to_numpy(), pdf["time"].to_numpy()
     s1 = pdf["D"].to_numpy() == 0
-    while True:
+    while drop_singletons:
         cu = pd.Series(unit[s1]).value_counts()
         ct = pd.Series(time[s1]).value_counts()
         drop = s1 & (
@@ -271,6 +271,50 @@ def test_disconnected_components(crossing_fe, tmp_path):
     assert r.run["n_cross_component"] > 0
     assert r.run["did2s"]["fe_components"] == 2
     _check(r, df.to_pandas(), "~ 0 | unit + time", "~ D", "unit", None, rtol=1e-8)
+
+
+def _singleton_panel():
+    """_panel with treated units divisible by 7 cut to their last untreated row: 82 units whose
+    one untreated row pins their FE (singletons in stage 1)."""
+    df = _panel(seed=5, unbalanced=True)
+    last0 = df.filter(pl.col("D") == 0).group_by("unit").agg(pl.col("time").max().alias("t0"))
+    ever = df.group_by("unit").agg(pl.col("D").max().alias("ever"))
+    df = df.join(last0, on="unit", how="left").join(ever, on="unit")
+    cut = (pl.col("unit") % 7 == 0) & (pl.col("ever") == 1) & (pl.col("D") == 0)
+    cut &= pl.col("time") != pl.col("t0")
+    return df.filter(~cut).drop("t0", "ever").sort("unit", "time")
+
+
+# R did2s 1.2.1 (fixest 0.14.2) on _singleton_panel(), y ~ D, first stage ~ 0 | unit + time
+# (scripts/did2s_vs_r.py on valiant): N 3292; b, SE clustered by unit and by state.
+R_SINGLETON = {
+    "N": 3292,
+    "b": 1.65408759041035,
+    "se": {"unit": 0.0842105987133824, "state": 0.0768867859496953},
+}
+
+
+@pytest.mark.parametrize("crossing_fe", ["auto", "dense", "iterate"])
+@pytest.mark.parametrize("cluster", ["unit", "state"])
+def test_singletons_kept(crossing_fe, cluster, tmp_path):
+    """Stage 1 keeps singletons by default, as R's did2s: a unit with one untreated row is
+    imputable. On D9 (0.004% tier) dropping them lost 1,105 of 8,085 stage-2 rows."""
+    df = _singleton_panel()
+    ds = _prep(df, tmp_path / "sh")
+    kw = dict(crossing_fe=crossing_fe, iter_tol=1e-13, log_every=1e9)
+    r = dfeols.did2s(ds, "y", "~ 0 | unit + time", "~ D", "D", cluster, workdir=str(tmp_path / "r"), **kw)
+    _check(r, df.to_pandas(), "~ 0 | unit + time", "~ D", cluster, None, rtol=1e-8)
+    assert r.N == R_SINGLETON["N"]
+    np.testing.assert_allclose(r.coef()[0], R_SINGLETON["b"], rtol=1e-8)  # fixest's fixef is iterative
+    np.testing.assert_allclose(np.sqrt(r.vcov()[0, 0]), R_SINGLETON["se"][cluster], rtol=1e-8)
+    # drop_singletons=True: those units' rows are not identified (pyfixest's did2s does this)
+    r = dfeols.did2s(ds, "y", "~ 0 | unit + time", "~ D", "D", cluster, drop_singletons=True,
+                     workdir=str(tmp_path / "rd"), **kw)  # fmt: skip
+    pdf = df.to_pandas()
+    b, V, N, noid = _exact(pdf, pdf[["D"]].to_numpy(float), cluster, drop_singletons=True)
+    assert (r.N, r.run["n_not_identified"]) == (N, noid) and N < R_SINGLETON["N"]
+    np.testing.assert_allclose(r.coef(), b, rtol=1e-8)
+    np.testing.assert_allclose(r.vcov(), V, rtol=1e-8)
 
 
 def test_errors(balanced, tmp_path):

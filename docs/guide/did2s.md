@@ -25,8 +25,11 @@ implementations. t tests use N - K degrees of freedom, as pyfixest does. The res
 is `"gmm"`.
 
 **Rows that can't be imputed.** A row whose unit has no untreated row in stage 1 can't be
-residualised: an always-treated unit, or a unit whose one untreated row stage 1 drops as a
-singleton. The same goes for a row whose period has no untreated row. These rows are left out of
+residualised: an always-treated unit. The same goes for a row whose period has no untreated
+row. Stage 1 keeps singletons by default (`drop_singletons=False`, as R's did2s): a unit with
+one untreated row has its FE pinned exactly by that row, so its treated rows can be imputed.
+With `drop_singletons=True` those units' rows are not identified too (pyfixest's did2s, whose
+feols drops singletons, behaves this way). These rows are left out of
 stage 2 and counted in `r.run["n_not_identified"]`, as Stata's `e(N_noid)`.
 
 Rows can also fail for a subtler reason: their unit and period both have stage-1 rows, but in
