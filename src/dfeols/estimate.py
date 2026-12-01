@@ -26,7 +26,7 @@ from .executors import Reduce, SerialExecutor, holds_pool
 from .formula import fe_components, parse
 from .linalg import absorbed, collinear_keep, reference_ss, solve_spd
 from .prep import Dataset
-from .progress import Progress, fmt_td, warn_logged
+from .progress import Progress, fmt_td, plural, warn_logged
 from .results import Result
 from .vcov import df_k as _df_k
 from .vcov import vcov_crv1, vcov_hetero, vcov_iid
@@ -1450,7 +1450,6 @@ def _plan_text(
     last = same[-1] if same else None
     sing_last = next((e["singleton_passes"] for e in reversed(same) if e.get("singleton_passes")), None)
     cg_last = next((e["cg_steps"] for e in reversed(same) if e.get("cg_steps")), None)
-    n_sh = plural(len(ds.shards), "shard")
     workers = None
     if executor is not None:
         try:
@@ -1458,64 +1457,35 @@ def _plan_text(
             workers = int(most or running or 0) or None
         except Exception:
             workers = None
-    data = f"data: {ds.n_rows:,} rows in {n_sh}"
-    if workers:
-        data += f", up to {plural(workers, 'worker')}"
-    fe_bits = []
-    if plan.local_fes:
-        local = ", ".join(str(n) for n, *_ in plan.local_fes)
-        fe_bits.append(f"{len(plan.local_fes)} nested in the shards ({local})")
-    if plan.global_fes:
-        fe_bits.append(
-            f"{len(plan.global_fes)} crossing them ("
-            + ", ".join(f"{n} {L:,} levels" for n, *_, L in plan.global_fes)
-            + ")"
-        )
-    if fe_bits:
-        data += "; FEs: " + ", ".join(fe_bits)
-    out: list = [data]
+    # one short line a step (Ted 2026-12-01: several ran over two lines); the data and FEs
+    # are on the lines above the plan
+    out: list = [f"workers: up to {workers:,}"] if workers else []
     if cells:
-        out.append(
-            "cell sums: one pass over the shards, summing each cell's moments (the cells absorb "
-            "every FE); the coefficients and standard errors are then solved on the coordinator"
-        )
+        out.append("cell sums: one pass summing each cell's moments; then solved on the coordinator")
     else:
         if plan.drop_singletons and any(plan.fe_intercept(n) for n, *_ in plan.global_fes):
-            t = "drop singletons: passes over the shards until one drops nothing"
+            t = "drop singletons: passes until one drops nothing"
             if plan.keep_dir and (Path(plan.keep_dir) / SINGLETONS_DONE).exists():
-                t += "; an earlier run's masks are in the workdir (reused if they match)"
+                t += " (an earlier run's masks are in the workdir)"
             elif sing_last:
-                t += f" (the last fit of these FEs took {sing_last} passes)"
+                t += f" (last fit: {sing_last} passes)"
             out.append(t)
-        r1 = f"{TITLES['round1']}: one pass over the {n_sh}, demeaning within the local FEs"
+        r1 = f"{TITLES['round1']}: one pass"
         if plan.global_fes and not plan.crossing_iterate:
-            r1 += f" (crossing FEs as {plan.n_dummy:,} dummy columns)"
-        r1 += " and summing the cross-products"
+            r1 += f", the crossing FEs as {plan.n_dummy:,} dummy columns"
         if _round1_checkpointed(plan) and (wd / ROUND1_CHECKPOINT).exists():
-            r1 += "; an earlier run's checkpoint is in the workdir (used if it matches)"
+            r1 += " (an earlier run's checkpoint is in the workdir)"
         out.append(r1)
         if plan.crossing_iterate:
-            names = ", ".join(str(n) for n, *_ in plan.global_fes)
-            levels = sum(L for *_, L in plan.global_fes)
-            t = (
-                f"FE solve: conjugate gradient for the crossing FEs ({names}; {levels:,} levels) to a "
-                f"residual of {tol:g}; on the coordinator if their matrix fits, else a pass over the "
-                "shards per step"
-            )
-            t += (
-                f" (the last fit of these FEs took {cg_last} steps)"
-                if cg_last
-                else "; steps left are estimated from step 3"
-            )
+            t = f"FE solve: conjugate gradient to {tol:g}"
+            t += f" (last fit: {cg_last} steps)" if cg_last else ", steps left estimated from step 3"
             out.append(t)
-        out.append(
-            f"{TITLES['round2']}: one pass, each shard's residuals and its share of the standard errors"
-        )
+        out.append(f"{TITLES['round2']}: one pass")
     if last:
         w = int(last.get("workers") or 1)
         out.append(
-            f"the last fit of these FEs ({last.get('when', '?')}) took {fmt_td(last['seconds'])} "
-            f"at {plural(w, 'worker')}"
+            f"last fit of these FEs: {fmt_td(last['seconds'])} at {plural(w, 'worker')} "
+            f"({str(last.get('when', '?'))[:10]})"
         )
     if runs and columns and workers:
         try:
@@ -1526,11 +1496,10 @@ def _plan_text(
             )  # fmt: skip
         except Exception:
             est = None
-        if est:
-            t = f"estimate: {fmt_td(est['low'])} to {fmt_td(est['high'])} ({est['basis']})"
-            if est.get("unknown"):
-                t += f", {est['unknown']}"
-            out.append(t)
+        from .planner import useful_estimate
+
+        if useful_estimate(est):  # a range too wide to plan by is left out
+            out.append(f"estimate: {fmt_td(est['low'])} to {fmt_td(est['high'])} ({est['basis']})")
     return plan_text(head or f"fit {label}", out)
 
 
@@ -1863,6 +1832,20 @@ def fit(
     k_rep = len(plan.colnames)
     k_tot = plan.k_x + (0 if plan.crossing_iterate else plan.n_dummy)
     log.info("fit %s: %s", label, _build_text())
+    log.info("fit %s: data %s (partition %s)", label, ds.root, ", ".join(map(str, ds.partition or [])) or "none")
+    # the formula on a line of its own, the model's size on the next (Ted 2026-12-01)
+    log.info("fit %s: %s", label, f.text)
+    fe_bits = []
+    if plan.local_fes:
+        fe_bits.append("nested in the shards: " + ", ".join(str(n) for n, *_ in plan.local_fes))
+    if plan.global_fes:
+        fe_bits.append(
+            "crossing them: " + ", ".join(f"{n} ({L:,} levels)" for n, *_, L in plan.global_fes)
+        )
+    log.info(
+        "fit %s: %s; %s %s rows in %s", label, plural(k_rep, "regressor"),
+        "; ".join(fe_bits) + ";" if fe_bits else "no FEs;", f"{ds.n_rows:,}", plural(len(ds.shards), "shard"),
+    )  # fmt: skip
     if plan.crossing_iterate:  # known now, not only after round 1 (hours at D6 r4's size)
         P_cx = sum(L for *_, L in plan.global_fes)
         log.info(
@@ -1874,25 +1857,15 @@ def fit(
             else "level space off (level_space_gb=0), a pass over the shards per step",
             plan.iter_cache_bytes / 1e9,
         )
-    log.info(
-        "fit %s: %s | %d regressors + %d FE dummies, %d local FEs, %d shards, %s rows",
-        label,
-        f.text,
-        k_rep,
-        plan.n_dummy,
-        len(plan.local_fes),
-        len(ds.shards),
-        f"{ds.n_rows:,}",
-    )
 
     biggest = max(s["rows"] for s in ds.shards)
     need_gb = estimate_worker_gb(plan, biggest, len(ds.columns), cells=cells)
     log.info(
-        "fit %s: largest shard %s rows -> peak worker memory roughly %.1f GB; cache on disk roughly %.1f GB",
+        "fit %s: largest shard %s rows -> peak worker memory roughly %.1f GB%s",
         label,
         f"{biggest:,}",
         need_gb,
-        ds.n_rows * (m + k_tot + 2) * 8 / 1e9 if cache else 0,
+        f"; cache on disk roughly {ds.n_rows * (m + k_tot + 2) * 8 / 1e9:.1f} GB" if cache else "",
     )
     _check_worker_memory(executor, label, biggest, need_gb)
     coord_gb = estimate_coordinator_gb(plan)

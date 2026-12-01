@@ -463,10 +463,14 @@ def test_a_fit_lists_its_plan_and_titles_its_stages(tmp_path, caplog):
         plan = next(r.getMessage() for r in caplog.records if ": plan\n" in r.getMessage())
         items = plan.split("\n")[1:]
         assert [i.split(":")[0] for i in items] == [
-            "  - data", "  - drop singletons", "  - demean + X'X", "  - FE solve", "  - residuals + SEs"
+            "  - workers", "  - drop singletons", "  - demean + X'X", "  - FE solve", "  - residuals + SEs"
         ], plan
-        assert "1 crossing them (cw " in items[0] and "spell" in items[0]
-        assert "cw" in items[3] and "1e-10" in items[3]
+        assert all(len(i) <= 100 for i in items), plan  # one short line a step
+        msgs = [r.getMessage() for r in caplog.records]
+        assert any(": data " in m and "(partition id_a)" in m for m in msgs), msgs  # the data set
+        size = next(m for m in msgs if "regressors;" in m)  # the formula's own line, then the size
+        assert "nested in the shards: spell" in size and "crossing them: cw (" in size, size
+        assert "1e-10" in items[3]
         st = json.loads((tmp_path / "a" / "status.json").read_text())
         titles = {s["stage"]: s.get("title") for s in st["stages"]}
         assert titles["round1"] == "demean + X'X" and titles["round2"] == "residuals + SEs"
@@ -479,8 +483,7 @@ def test_a_fit_lists_its_plan_and_titles_its_stages(tmp_path, caplog):
         with caplog.at_level(logging.INFO, logger="dfeols"):
             dfeols.fit(ds, "eng ~ feat | spell + cw", workdir=tmp_path / "b", **kw)
         plan = next(r.getMessage() for r in caplog.records if ": plan\n" in r.getMessage())
-        assert "the last fit of these FEs took" in plan and "steps)" in plan and "passes)" in plan, plan
-        assert "  - estimate: " in plan, plan  # from the first fit's timings record
+        assert "last fit of these FEs: " in plan and "steps)" in plan and "passes)" in plan, plan
     finally:
         del os.environ["DFEOLS_TIMINGS"]
 
@@ -535,3 +538,55 @@ def test_logged_warning_prints_once(caplog, capsys):
             pr.warn_logged(log, "slow, once", W)
     assert [r.getMessage() for r in caplog.records].count("slow, once") == 2
     assert "slow, once" not in capsys.readouterr().err
+
+
+def test_estimate_line_only_when_narrow():
+    from dfeols.planner import useful_estimate
+
+    assert useful_estimate({"low": 3600, "high": 3 * 3600})
+    assert not useful_estimate({"low": 409, "high": 87604})  # '0:06:49 to 1d 0:20:04' (36563673)
+    assert not useful_estimate(None) and not useful_estimate({"low": 0, "high": 5})
+
+
+def test_finished_stage_shows_its_average_and_one_calibrating_row(tmp_path, monkeypatch):
+    """36563673: a stage's last row showed the recent window's rate (6.91M after 26M a
+    second), and a stage printed two 'calibrating' rows (0% and 4.8%)."""
+    import time as _t
+
+    from dfeols.progress import milestone
+
+    clock = [1000.0]
+    monkeypatch.setattr(_t, "time", lambda: clock[0])
+    prog = Progress(tmp_path, label="f", every=1e9)
+    prog.settle_frac = 0.10
+    prog.set_slots(4, 4)
+    prog.add_stage("round2", {i: 1_000_000 for i in range(100)})
+    prog.start("round2")
+    for i in range(5):  # settling: shown as calibrating, and its milestone state says so
+        clock[0] += 1.0
+        prog.task_done("round2", i, 1.0)
+    snap = prog.snapshot()
+    assert snap["stages"][0]["settling"] and milestone(snap, clock[0])["state"] == "calibrating"
+    for i in range(5, 100):
+        clock[0] += 1.0
+        prog.task_done("round2", i, 1.0)
+    prog.finish("round2", log=False)
+    st = prog.snapshot()["stages"][0]
+    assert abs(st["rows_per_sec"] - 100e6 / 100.0) < 1, st  # all rows over the stage's time
+
+
+def test_header_at_each_new_stage(tmp_path, caplog):
+    """Ted 2026-12-01: the header again at each stage switch, as one-off lines come between
+    stages; CG steps (and singleton passes) count as one stage."""
+    prog = Progress(tmp_path, label="f", every=1e9)
+    prog.set_slots(2, 2)
+    with caplog.at_level(logging.INFO, logger="dfeols"):
+        for name in ("singletons1", "singletons2", "round1", "cg1", "cg2", "round2"):
+            prog.add_stage(name, {0: 10, 1: 10})
+            prog.start(name)
+            prog.task_done(name, 0, 1.0)
+            prog.tick(force=True)
+            prog.task_done(name, 1, 1.0)
+            prog.finish(name, log=False)
+    heads = [r.getMessage() for r in caplog.records if r.getMessage().startswith("run ")]
+    assert len(heads) == 4, heads  # singletons, round1, cg, round2

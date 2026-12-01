@@ -428,7 +428,13 @@ class Progress:
                 rate, projected = kind_rate[kind], True
             elif rate is not None and kind != name:
                 kind_rate[kind] = rate
-            thr = None if st.finished else st.throughput(now)
+            # a finished stage shows its average: the recent window then holds only the last,
+            # slow tasks (36563673: residuals + SEs ended at '6.91M' after running at 26M)
+            if st.finished:
+                span = st.finished - (st.started or st.finished)
+                thr = st.total_rows / span if span > 0 else None
+            else:
+                thr = st.throughput(now)
             if st.finished:
                 eta = 0.0
             else:
@@ -578,7 +584,14 @@ class Progress:
 
     def _log_line(self, snap: dict):
         hdr = status_header(snap)
-        if self._header(hdr):
+        # the header again at each new stage (CG steps are one), as one-off lines such as the
+        # solver's choice come between stages (Ted 2026-12-01)
+        key = stage_kind(milestone(snap, 0.0)["stage"])  # singleton passes share one too
+        new_stage = key != getattr(self, "_header_stage", None)
+        self._header_stage = key
+        if self._header(hdr) or new_stage:
+            if new_stage:
+                self._header.restart(hdr)
             log.info(hdr)
         log.info(self.line(snap))
 
@@ -624,7 +637,8 @@ def milestone(snap: dict, now: float) -> dict:
     eta = cur["eta_seconds"]
     if snap["workers"] == 0 and not cur["finished"]:
         state = "waiting"
-    elif eta is None or not np.isfinite(eta):
+    elif eta is None or not np.isfinite(eta) or cur.get("settling"):
+        # settling shows 'calibrating' too: one row for it, not a second when a rate appears
         state = "calibrating"
     else:
         state = "running"
@@ -762,6 +776,10 @@ class HeaderEvery:
 
     def __init__(self, every: int = HEADER_EVERY):
         self.every, self.n, self.last = every, 0, None
+
+    def restart(self, header: str) -> None:
+        """The header was just printed for another reason: count from it."""
+        self.n, self.last = 1, header
 
     def __call__(self, header: str) -> bool:
         due = self.n % self.every == 0 or header != self.last

@@ -649,6 +649,19 @@ def plan(
     return report
 
 
+# a wall-time range wider than this (high / low) says nothing worth printing (Ted 2026-12-01:
+# '0:06:49 to 1d 0:20:04' for a fit that took 1:12)
+USEFUL_RANGE = 4.0
+
+
+def useful_estimate(e: dict | None) -> bool:
+    """An estimate is worth printing when its range is narrow enough to plan by."""
+    if not e:
+        return False
+    lo, hi = float(e.get("low") or 0), float(e.get("high") or 0)
+    return lo > 0 and hi / lo <= USEFUL_RANGE
+
+
 def _td(seconds: float) -> str:
     from .progress import fmt_td
 
@@ -661,35 +674,39 @@ def format_report(r: dict) -> str:
     out = [f"  {r['formula']}", f"  {r['rows']:,} rows; {r['sample_rows']:,} with no missing values"]
     if r["nulls"]:
         out.append("  missing: " + ", ".join(f"{c} {v:,}" for c, v in sorted(r["nulls"].items())))
-    w = max([len(a) for a in [*r["fes"], r["cluster"]["name"] if r["cluster"] else ""]] + [6])
-    head = f"  {'FE':<{w}} {'levels':>12} {'singletons':>11}   nested in: " + "  ".join(keys)
-    if r["cluster"]:
-        head += "  cluster"
-    out.append(head)
+    # one column per partition key ('in <key>': nested in it) and, with a cluster, 'in
+    # cluster'; every value right-aligned under its header (Ted 2026-12-01: the 'nested in:'
+    # header ran over its yes/no values)
+    w = max([len(a) for a in r["fes"]] + [len("partition"), *(len(k) for k in keys), 6])
+    nest = [(f"in {k}", k) for k in keys] + ([("in cluster", None)] if r["cluster"] else [])
+    out.append(
+        f"  {'FE':<{w}}  {'levels':>12}  {'singletons':>11}  " + "  ".join(f"{h:>{len(h)}}" for h, _ in nest)
+    )
     for a, d in r["fes"].items():
-        line = f"  {a:<{w}} {d['levels']:>12,} {d['singletons']:>11,}   {'':11}"
-        line += "  ".join(f"{'yes' if d['nested_in'][k] else 'no':<{len(k)}}" for k in keys)
-        if "nested_in_cluster" in d:
-            line += "  " + ("yes" if d["nested_in_cluster"] else "no")
-        out.append(line)
+        cells = []
+        for h, k in nest:
+            v = d["nested_in"][k] if k is not None else d.get("nested_in_cluster")
+            cells.append(f"{'-' if v is None else 'yes' if v else 'no':>{len(h)}}")
+        out.append(f"  {a:<{w}}  {d['levels']:>12,}  {d['singletons']:>11,}  " + "  ".join(cells))
     if r["cluster"]:
         c = r["cluster"]
-        out.append(f"  {c['name']:<{w}} {c['levels']:>12,} {'(cluster)':>11}")
+        out.append(f"  cluster: {c['name']} ({c['levels']:,} levels)")
     out.append("")
     if "workers" in r:
         out.append(
             f"  balanced: largest group within {r['max_balanced_group']:,} rows "
             f"(target_rows, or half a worker's share with {r['workers']} workers)"
         )
-    out.append(f"  {'partition':<{w}} {'largest group':>14} {'shards':>7}  path")
+    out.append(f"  {'partition':<{w}}  {'largest group':>13}  {'shards':>7}  path")
     for o in r["options"]:
         cross = ", ".join(f"{a} {L:,}" for a, L in o["crossing_fes"].items()) or "none"
         out.append(
-            f"  {o['key']:<{w}} {o['largest_group']:>14,} {o['shards']:>7,}  {o['path_text']}"
+            f"  {o['key']:<{w}}  {o['largest_group']:>13,}  {o['shards']:>7,}  {o['path_text']}"
             + ("" if o["status"] == "exists" else " [not built]")
         )
+        # the key's details as bullets under it, not continued under the numbers' columns
         out.append(
-            f"  {'':<{w}} crossing: {cross}; workers ~{o['worker_gb']:.1f} GB, "
+            f"    - crossing: {cross}; workers ~{o['worker_gb']:.1f} GB, "
             f"coordinator ~{o['coordinator_gb']:.1f} GB" + ("" if o["fits"] else " (does not fit)")
         )
         if o["A"]:
@@ -698,15 +715,15 @@ def format_report(r: dict) -> str:
             if a["nnz"] and not a["exact"]:
                 how = "lower bound" if a.get("lower") == a["nnz"] else "counted to the budget"
                 size = f"at least {a['nnz']:,} nonzeros ({how})"
-            out.append(f"  {'':<{w}} A: {size}; budget {a['budget']:,}")
+            out.append(f"    - A: {size}; budget {a['budget']:,}")
         e = o.get("estimate")
-        if e:
+        if e and useful_estimate(e):
             out.append(
-                f"  {'':<{w}} wall time ~{_td(e['low'])} to {_td(e['high'])} ({e['basis']})"
+                f"    - wall time ~{_td(e['low'])} to {_td(e['high'])} ({e['basis']})"
                 + (f"; {e['unknown']}" if e.get("unknown") else "")
             )
         for msg in o["warnings"]:
-            out.append(f"  {'':<{w}} ! {msg}")
+            out.append(f"    ! {msg}")
     out.append("")
     if r["recommended"]:
         o = r["options"][0]

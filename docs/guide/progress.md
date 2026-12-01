@@ -6,15 +6,23 @@ variables and models) lists its steps. A session's plans are in the server's log
 printed by the client (Python or R) too, before the request's first progress row:
 
 ```
-09:00:02 fit H:L3: plan
-  - data: 787,451,027 rows in 27,011 shards, up to 40 workers; FEs: 1 nested in the shards (cell), 2 crossing them (donor 1,234,000 levels, dataset 567 levels)
-  - drop singletons: passes over the shards until one drops nothing (the last fit of these FEs took 7 passes)
-  - demean + X'X: one pass over the 27,011 shards, demeaning within the local FEs and summing the cross-products
-  - FE solve: conjugate gradient for the crossing FEs (donor, dataset; 1,234,567 levels) to a residual of 1e-08; on the coordinator if their matrix fits, else a pass over the shards per step (the last fit of these FEs took 14 steps)
-  - residuals + SEs: one pass, each shard's residuals and its share of the standard errors
-  - the last fit of these FEs (2026-11-20T04:12:00Z) took 9:12:40 at 40 workers
-  - estimate: 4:10:00 to 31:00:00 (fit to 122 earlier runs (9 on this path, iterate fallback), 40 workers; their 5-95% misses)
+03:48:06 fit tlc:duration: dfeols 0.9.0 93a81bf from /home/ted/envs/dfeols/lib/python3.12/site-packages/dfeols
+03:48:06 fit tlc:duration: data /scratch/ted/dfeols/runs/tlc_fit/shards_full (partition pickup_date)
+03:48:06 fit tlc:duration: log_time ~ i(service, ref="yellow") | pu^date_hour + do^date_hour + pu^do
+03:48:06 fit tlc:duration: 6 regressors; nested in the shards: pu^date_hour, do^date_hour; crossing them: pu^do (69,246 levels); 4,426,617,367 rows in 4,427 shards
+03:48:06 fit tlc:duration: plan
+  - workers: up to 48
+  - drop singletons: passes until one drops nothing (last fit: 4 passes)
+  - demean + X'X: one pass
+  - FE solve: conjugate gradient to 1e-08 (last fit: 30 steps)
+  - residuals + SEs: one pass
+  - last fit of these FEs: 1:11:48 at 36 workers (2026-12-01)
 ```
+
+The opening lines give the data set, the formula on its own line, then the model's size.
+An `estimate:` line (a wall-time range from earlier runs on the site) is added only when the
+range is narrow enough to plan by (high at most 4 times low); `dfeols plan` follows the same
+rule for its wall times.
 
 `fit_glm` lists the separation passes, the working columns, the IRLS iterations and step
 halving, and quotes the last run of the same model (separation passes, rows dropped,
@@ -38,7 +46,10 @@ run           stage                 shards    rows  workers    rows/s   stage le
 4f6470f8bd9d  FE solve step 12     716/3209   22.3%    31/40   113.24M      0:00:44   1:01:22      10:37        0:00:34  step 11 residual 3.1e-02 (to 1e-08), about 48 more steps
 ```
 
-A row is printed when a stage starts, every 5% of its rows (at least a minute apart), when it
+The column header is printed again at each new stage (the CG steps count as one, and so do
+the singleton passes), so the rows after a one-off line such as the solver's choice have
+their header above them. A stage's last row shows its average rows a second. A row is
+printed when a stage starts, every 5% of its rows (at least a minute apart), when it
 ends, when workers are waited for, and every 10 minutes; in between, the live line (the
 file's last line) moves. CG steps are short and may number hundreds, so they are one stage
 for this: a row when the residual reaches a new power of ten (and when the steps left are

@@ -141,7 +141,10 @@ class Result:
         else:
             cl_text = f"   Clusters ({self.cluster}): {self.G:,}" if self.G else ""
         for y in self.outcomes:
+            # set off from the log lines above it (Ted 2026-12-01)
             lines += [
+                "",
+                "=" * 78,
                 f"Formula: {self.formula}",
                 f"Outcome: {y}",
                 f"Fixed effects: {', '.join(self.fe) or 'none'}  levels: {self.fe_levels}",

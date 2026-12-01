@@ -111,6 +111,16 @@ break the API).
 
 ### Fixed
 
+- Log layout (Ted, OSCER 36563673): a fit's opening lines name the data set, put the formula
+  on its own line and the model's size on the next; the plan's steps are one short line each;
+  the column header is printed again at each new stage (CG steps and singleton passes count
+  as one); a stage's last row shows its average rows a second (it showed the last minutes',
+  6.91M for a stage that ran at 26M); a stage prints one `calibrating` row, not two; the
+  wall-time `estimate:` (fit plans) and `wall time ~` (`dfeols plan`) lines appear only when
+  the range is within 4x; `dfeols plan`'s FE table has a right-aligned column per key and each
+  partition's details as bullets under it; `Result.summary()` starts with a blank line and a
+  rule.
+
 - `Session.permute` failed on a model with `i()` terms (the stored formula has them expanded
   to level names, which did not parse again).
 - Every model fit lists its steps in the log before the first one starts (`<what> <label>:
