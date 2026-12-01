@@ -48,6 +48,7 @@ def test_build_installs_once_and_checks_the_commit(monkeypatch, tmp_path):
     calls, have = [], {}
     monkeypatch.setattr(branch, "installed_commit", lambda v: have.get(v))
     monkeypatch.setattr(branch, "_constraints", lambda: "numpy==2.1.0\n")
+    monkeypatch.setattr(branch, "_extras", lambda: ["amg", "dask"])
 
     def run(cmd, **k):
         calls.append(cmd)
@@ -62,7 +63,7 @@ def test_build_installs_once_and_checks_the_commit(monkeypatch, tmp_path):
     sha, venv = branch.build(SHA, root=tmp_path, log=lambda m: None)
     assert (sha, venv) == (SHA, tmp_path / f"dfeols-{SHA[:12]}")
     assert calls[0] == [sys.executable, "-m", "venv", str(venv)]
-    assert calls[1][-1] == f"git+{branch.GIT_URL}@{SHA}" and "-c" in calls[1]
+    assert calls[1][-1] == f"dfeols[amg,dask] @ git+{branch.GIT_URL}@{SHA}" and "-c" in calls[1]
     assert (venv / "constraints.txt").read_text() == "numpy==2.1.0\n"
     calls.clear()
     branch.build(SHA, root=tmp_path, log=lambda m: None)  # already there: nothing to do
@@ -115,3 +116,15 @@ def test_submit_build_gives_the_job_a_config_with_the_branch_venv(monkeypatch, t
     assert lines[0] == f"export DFEOLS_CONFIG={conf}"  # its workers, whatever dfeols it runs
     assert lines[1] == branch.check_line(SHA)
     assert lines[-1].endswith("run.py --x 1")
+
+
+def test_extras_are_the_ones_this_venv_has():
+    import importlib.metadata as md
+
+    have = branch._extras()
+    assert not {"test", "docs", "dev"} & set(have)
+    try:
+        md.version("distributed"), md.version("dask_jobqueue")
+        assert "dask" in have
+    except md.PackageNotFoundError:
+        assert "dask" not in have

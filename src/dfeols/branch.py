@@ -67,6 +67,33 @@ def _constraints() -> str:
     return "\n".join(l for l in r.stdout.splitlines() if re.match(r"^[A-Za-z0-9_.\-\[\]]+==", l)) + "\n"
 
 
+def _extras() -> list[str]:
+    """dfeols's extras whose packages are all in this venv (`dask` on a cluster), so the
+    branch's venv gets them too. Test, docs and dev tooling aren't carried over."""
+    import importlib.metadata as md
+
+    try:
+        reqs = md.requires("dfeols") or []
+    except md.PackageNotFoundError:
+        return ["dask"]
+    need: dict[str, list[str]] = {}
+    for r in reqs:
+        m = re.search(r"""extra\s*==\s*["']([^"']+)["']""", r)
+        if m:
+            need.setdefault(m.group(1), []).append(re.match(r"[A-Za-z0-9_.\-]+", r).group(0))
+    have = []
+    for extra, pkgs in need.items():
+        if extra in ("test", "docs", "dev"):
+            continue
+        try:
+            for name in pkgs:
+                md.version(name)
+            have.append(extra)
+        except md.PackageNotFoundError:
+            pass
+    return sorted(have)
+
+
 def build(ref: str, url: str = GIT_URL, root=None, log=print) -> tuple[str, Path]:
     """Make sure a venv with dfeols at `ref` exists; returns (sha, venv path)."""
     sha = resolve(ref, url)
@@ -80,7 +107,10 @@ def build(ref: str, url: str = GIT_URL, root=None, log=print) -> tuple[str, Path
     cons = venv / "constraints.txt"
     cons.write_text(_constraints())
     py = str(venv / "bin" / "python")
-    subprocess.run([py, "-m", "pip", "install", "-q", "-c", str(cons), f"git+{url}@{sha}"], check=True)
+    extras = _extras()
+    target = f"dfeols[{','.join(extras)}] @ git+{url}@{sha}" if extras else f"dfeols @ git+{url}@{sha}"
+    log(f"build: pip install {target}")
+    subprocess.run([py, "-m", "pip", "install", "-q", "-c", str(cons), target], check=True)
     got = installed_commit(venv)
     if got != sha:
         raise RuntimeError(f"{venv} has dfeols {got or 'with no git commit'} after the install, not {sha}")
