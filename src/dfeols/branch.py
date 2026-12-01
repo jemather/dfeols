@@ -3,8 +3,11 @@
 One shared venv on a cluster gets reinstalled for whichever job comes next, so a branch job
 can start on someone else's build and waste its run (OSCER 2026-11-30: a parking test ran on
 main because main had been installed in between). Here each commit gets its own venv,
-`<envs>/dfeols-<sha12>`, next to the venv running this command. It's built once, from the
-current venv's package versions as constraints plus dfeols at that commit, and reused after.
+`<envs>/dfeols-<sha12>`, next to the venv running this command. It's built once, with every
+package of the current venv at its version (`pip freeze`, so optional ones such as dask and
+Polars' 64-bit runtime come along) plus dfeols at that commit, and reused after. A file written
+when the install has finished and checked marks it done, so a venv a failed or older build left
+is installed into again, not reused.
 The job gets a copy of the config whose prologues source it in place of the profile's venv
 (`$DFEOLS_CONFIG`), so the coordinator and its workers run that commit.
 """
@@ -61,7 +64,9 @@ def installed_commit(venv: Path) -> str | None:
 
 
 def _constraints() -> str:
-    """This venv's pinned packages (dfeols left out), so the branch gets the same versions."""
+    """This venv's pinned packages (dfeols left out). The branch's venv installs all of them, at
+    these versions: as constraints only, packages dfeols doesn't require went missing
+    (polars-runtime-64, so plans over 2^32 rows failed; OSCER 2026-12-01)."""
     r = subprocess.run([sys.executable, "-m", "pip", "freeze", "--exclude", "dfeols"],
                        capture_output=True, text=True, check=True)
     return "\n".join(l for l in r.stdout.splitlines() if re.match(r"^[A-Za-z0-9_.\-\[\]]+==", l)) + "\n"
@@ -95,11 +100,19 @@ def _extras() -> list[str]:
     return sorted(have)
 
 
+DONE = ".dfeols-build"
+
+
+def _done(venv: Path, sha: str) -> bool:
+    f = venv / DONE
+    return f.is_file() and f.read_text().strip() == sha
+
+
 def build(ref: str, url: str = GIT_URL, root=None, log=print) -> tuple[str, Path]:
     """Make sure a venv with dfeols at `ref` exists; returns (sha, venv path)."""
     sha = resolve(ref, url)
     venv = venv_for(sha, root)
-    if installed_commit(venv) == sha:
+    if _done(venv, sha) and installed_commit(venv) == sha:
         log(f"build: {venv} already has dfeols {sha[:12]}")
         return sha, venv
     log(f"build: dfeols {sha[:12]} ({ref}) into {venv}")
@@ -111,10 +124,11 @@ def build(ref: str, url: str = GIT_URL, root=None, log=print) -> tuple[str, Path
     extras = _extras()
     target = f"dfeols[{','.join(extras)}] @ git+{url}@{sha}" if extras else f"dfeols @ git+{url}@{sha}"
     log(f"build: pip install {target}")
-    subprocess.run([py, "-m", "pip", "install", "-q", "-c", str(cons), target], check=True)
+    subprocess.run([py, "-m", "pip", "install", "-q", "-r", str(cons), "-c", str(cons), target], check=True)
     got = installed_commit(venv)
     if got != sha:
         raise RuntimeError(f"{venv} has dfeols {got or 'with no git commit'} after the install, not {sha}")
+    (venv / DONE).write_text(sha + "\n")
     log(f"build: done, {venv} has dfeols {sha[:12]}")
     return sha, venv
 

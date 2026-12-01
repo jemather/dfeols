@@ -64,9 +64,31 @@ def test_build_installs_once_and_checks_the_commit(monkeypatch, tmp_path):
     assert (sha, venv) == (SHA, tmp_path / f"dfeols-{SHA[:12]}")
     assert calls[0] == [sys.executable, "-m", "venv", str(venv)]
     assert calls[1][-1] == f"dfeols[amg,dask] @ git+{branch.GIT_URL}@{SHA}" and "-c" in calls[1]
+    # every package of this venv is installed, not only constrained (polars-runtime-64)
+    assert calls[1][calls[1].index("-r") + 1] == str(venv / "constraints.txt")
     assert (venv / "constraints.txt").read_text() == "numpy==2.1.0\n"
+    assert (venv / branch.DONE).read_text().strip() == SHA
     calls.clear()
     branch.build(SHA, root=tmp_path, log=lambda m: None)  # already there: nothing to do
+    assert calls == []
+
+
+def test_build_installs_again_into_a_venv_an_earlier_build_left(monkeypatch, tmp_path):
+    # the commit is there but the build didn't finish (or predates the marker): install again
+    venv = tmp_path / f"dfeols-{SHA[:12]}"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").write_text("")
+    monkeypatch.setattr(branch, "installed_commit", lambda v: SHA)
+    monkeypatch.setattr(branch, "_constraints", lambda: "polars-runtime-64==2.0.0\n")
+    monkeypatch.setattr(branch, "_extras", lambda: [])
+    calls = []
+    monkeypatch.setattr(branch.subprocess, "run",
+                        lambda cmd, **k: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    branch.build(SHA, root=tmp_path, log=lambda m: None)
+    assert len(calls) == 1 and "install" in calls[0] and "-r" in calls[0]
+    assert (venv / branch.DONE).is_file()
+    calls.clear()
+    branch.build(SHA, root=tmp_path, log=lambda m: None)
     assert calls == []
 
 

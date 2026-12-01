@@ -11,8 +11,10 @@ break the API).
 
 - `dfeols submit --build REF`: run a job and its workers on dfeols at a branch, tag or full
   sha pushed to GitHub, in a venv of its own (`<envs>/dfeols-<sha12>`, next to the running
-  venv). Built on the login node the first time (this venv's package versions as constraints,
-  plus dfeols at that commit) and reused after. The job gets a copy of the config whose
+  venv). Built on the login node the first time (every package of this venv at its version,
+  so optional ones such as dask and polars-runtime-64 come along, plus dfeols at that commit)
+  and reused after; a marker written once the install is checked keeps a half-built venv from
+  being reused. The job gets a copy of the config whose
   prologues source that venv (`$DFEOLS_CONFIG`, so it works for any commit, even one older
   than this option), and it stops at once if its dfeols isn't that commit. Two OSCER runs
   were lost to the shared venv being reinstalled under them (2026-11-30, 2026-12-01).
