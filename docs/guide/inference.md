@@ -310,15 +310,16 @@ The 40 estimates go to `calibrate(controls=...)`:
 
 ```
 negative-control calibration (Schuemie et al. 2014): S1, D; 40 controls
-  systematic error: mu 0.01802 (se 0.00632), tau 0.008788; test of tau = 0: p = 0.398
+  systematic error: mu 0.01221 (se 0.00614), tau 4.689e-09; test of tau = 0: p = 0.5
   as fitted:         -0.7895 (se 0.1685), p = 2.78e-06, 95% CI [-1.12, -0.4593]
-  calibrated, shifted by mu, widened: -0.807524 (se 0.1687), p = 1.69e-06, 95% CI [-1.138, -0.4769]
-  (alternative) widened by tau:      -0.7895 (se 0.1687), p = 2.87e-06, 95% CI [-1.12, -0.4589]
-  note: the controls are biased on average (mu / se = 2.85); the widened interval ignores that bias
+  calibrated, shifted by mu, widened: -0.801713 (se 0.1685), p = 1.95e-06, 95% CI [-1.132, -0.4715]
+  (alternative) widened by tau:      -0.7895 (se 0.1685), p = 2.78e-06, 95% CI [-1.12, -0.4593]
+  note: the controls are biased on average (mu / se = 1.99); the widened interval ignores that bias
 ```
 
-The borrowed dates find a small bias (μ = 0.018, a tenth of the SE) and no spread beyond
-their SEs, so calibration barely moves the estimate. The leads say the bias is large.
+The borrowed dates find a small bias (μ = 0.012, under a tenth of the SE) and no spread
+beyond their SEs (τ ≈ 0), so calibration barely moves the estimate. The leads say the bias
+is large.
 
 **Randomization by molecule.** `permute` shuffles entry years among the molecules that get a
 generic and those that never do, and recomputes `D`. It shuffles across the whole pool, then
