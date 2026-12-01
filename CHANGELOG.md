@@ -9,6 +9,13 @@ break the API).
 
 ### Added
 
+- `dfeols submit --build REF`: run a job and its workers on dfeols at a branch, tag or full
+  sha pushed to GitHub, in a venv of its own (`<envs>/dfeols-<sha12>`, next to the running
+  venv). Built on the login node the first time (this venv's package versions as constraints,
+  plus dfeols at that commit) and reused after. The job gets a copy of the config whose
+  prologues source that venv (`$DFEOLS_CONFIG`, so it works for any commit, even one older
+  than this option), and it stops at once if its dfeols isn't that commit. Two OSCER runs
+  were lost to the shared venv being reinstalled under them (2026-11-30, 2026-12-01).
 - `dfeols.did2s(ds, y, first_stage, second_stage, treatment, cluster, weights=)`: Gardner's
   (2021) two-stage DiD with its GMM variance (no small-sample factor; t on N - K, as pyfixest).
   Stage 1 is `fit(subset="treat == 0", predict=, fixef=True)`; two more passes give stage 2

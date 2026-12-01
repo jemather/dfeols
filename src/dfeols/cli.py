@@ -217,11 +217,13 @@ def _submit_options(args):
     for k in COORDINATOR_OPTIONS:
         op.add_argument(f"--coordinator-{k}", default=getattr(args, f"coordinator_{k}", None))
     op.add_argument("--coordinator-directives", default=getattr(args, "coordinator_directives", None))
+    op.add_argument("--build", default=getattr(args, "build", None))
     known, extra = op.parse_known_args(own)
     args.profile, args.name, args.module = known.profile, known.name, known.module
     for k in COORDINATOR_OPTIONS:
         setattr(args, f"coordinator_{k}", getattr(known, f"coordinator_{k}"))
     args.coordinator_directives = known.coordinator_directives
+    args.build = known.build
     return extra + rest
 
 
@@ -235,6 +237,25 @@ def submit_cmd(args):
     if not args.module and args.script and not Path(args.script).is_file():
         # the job would start, fail at once, and leave only a "can't open file" in its output
         sys.exit(f"dfeols submit: no script at {Path(args.script).resolve()} (from {Path.cwd()})")
+    setup = ""
+    if args.build:
+        # a branch job: its own venv, built here once per commit; the job and its workers
+        # source it, and the job stops at once if it holds anything else
+        from . import branch
+
+        from .site import config_path
+
+        sha, venv = branch.build(args.build)
+        src = config_path()
+        if not src.is_file():
+            sys.exit(f"dfeols submit --build: no config at {src} to point at {venv}")
+        conf = profile(args.profile).scratch_dir("jobs") / f"config-{sha[:12]}.toml"
+        conf.parent.mkdir(parents=True, exist_ok=True)
+        conf.write_text(branch.config_with_venv(src.read_text(), venv))
+        os.environ["DFEOLS_CONFIG"] = str(conf)  # the coordinator's prologue, below
+        setup = (f"export DFEOLS_CONFIG={_sh.quote(str(conf))}\n"  # the workers' prologue
+                 f"{branch.check_line(sha)}\n")
+        print(f"build: the job's config {conf}")
     p = profile(args.profile)
     # e.g. --coordinator-memory 120G for a fit whose coordinator holds large level arrays
     over = {k: getattr(args, f"coordinator_{k}", None) for k in COORDINATOR_OPTIONS}
@@ -260,7 +281,7 @@ def submit_cmd(args):
     cmd = f"python {target} " + " ".join(_sh.quote(a) for a in rest)
     output = str(jobs / f"{args.name}-%j.out")
     script = coordinator_script(
-        p, f"cd {_sh.quote(str(Path.cwd()))}\n" + cmd.strip(), job_name=args.name, output=output
+        p, setup + f"cd {_sh.quote(str(Path.cwd()))}\n" + cmd.strip(), job_name=args.name, output=output
     )
     _submit_and_report(p, script, jobs / f"{args.name}-{stamp}.sh", output)
 
@@ -408,6 +429,10 @@ def main(argv=None):
     s_.add_argument("--coordinator-directives", default=None,
                     help="the coordinator job's extra directives in place of the profile's, as one "
                          "string: --coordinator-directives= for none, or --coordinator-directives='--constraint=fdr'")
+    s_.add_argument("--build", default=None, metavar="REF",
+                    help="run the job and its workers on dfeols at REF (a branch, tag or full sha "
+                         "pushed to GitHub), in its own venv <envs>/dfeols-<sha12>, built here first "
+                         "if missing; the job stops at once if its dfeols isn't that commit")
     bn = sub.add_parser("bench", help="submit a benchmark as a coordinator job (other options go to it)")
     bn.add_argument("--profile")
     bn.add_argument("--name", default="dfeols-bench")
