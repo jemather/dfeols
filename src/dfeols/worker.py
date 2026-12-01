@@ -268,6 +268,10 @@ def sidecar_path(folder, shard_id: int) -> Path:
     return Path(folder) / f"part-{shard_id:05d}.parquet"
 
 
+# the raw row position within a shard's files, before any row is dropped: fit(predict_keep=[ROW])
+ROW = "__row"
+
+
 def _load(
     plan: Plan,
     files: list[str],
@@ -318,6 +322,7 @@ def _load(
 
         sub = set(_expr_columns(plan.subset))
     side = set(plan.sidecar_cols)
+    extra = tuple(c for c in extra if c != ROW)  # ROW is made here, not read
     df = pl.read_parquet(files, columns=sorted((cols | raw | sub | set(extra)) - side))
     if plan.sidecar_dir:
         if shard_id is None:
@@ -326,8 +331,10 @@ def _load(
         if sc.height != df.height:
             raise RuntimeError(f"shard {shard_id}: sidecar has {sc.height} rows, the shard {df.height}")
         df = df.hstack(sc)
-    if plan.glm or plan.glm_warm:  # the raw row position: round 2 writes the next sidecar
-        df = df.with_row_index("__row")  # aligned to it, round 1 the warm start
+    if plan.glm or plan.glm_warm or ROW in plan.predict_keep:
+        # the raw row position: round 2 writes the next GLM sidecar aligned to it, round 1 the
+        # warm start; predict_keep=["__row"] carries it (did2s joins its stage 1 by it)
+        df = df.with_row_index(ROW)
     # listwise deletion on the variables of this spec (a session's: its declared variables)
     num = [c for c in sorted(sample) if df.schema[c].is_float()]
     n_read = df.height

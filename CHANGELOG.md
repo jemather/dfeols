@@ -9,6 +9,21 @@ break the API).
 
 ### Added
 
+- `dfeols.did2s(ds, y, first_stage, second_stage, treatment, cluster, weights=)`: Gardner's
+  (2021) two-stage DiD with its GMM variance (no small-sample factor; t on N - K, as pyfixest).
+  Stage 1 is `fit(subset="treat == 0", predict=, fixef=True)`; two more passes give stage 2
+  and the cluster scores, with Gamma solved by stage 1's own Gram matrix. Rows that can't be
+  imputed are dropped and counted (`run["n_not_identified"]`). Equal to an exact dense
+  computation to 1e-10; pyfixest agrees to ~1e-6 (its fixef() is iterative). Every crossing-FE
+  path: on conjugate gradient, Gamma's right-hand side joins stage 1's CG run as extra columns
+  (one pass before it; `fit(_cg_rhs=)`). Writes an estrec record claiming inference/0.1,
+  did/0.1 and did2s/0.1 (two_stage_gmm vcov, ssc none, event/simple rows, n_not_identified).
+  Not yet: several local FEs, two-way clustering.
+- `fit(fixef=True)`: the crossing FEs' values per level in `Result.fixef` (dense, sparse and
+  CG paths; NaN for a level with no rows). Saved with the result.
+- FE-only formulas, `y ~ 1 | fe` (or `~ 0 |`): no reported coefficients, e.g. did2s's first stage.
+- `fit(predict_keep=["__row"])`: the row's position in its shard's files, to join predictions
+  back when the data have no id.
 - Sessions: permutation (randomization) inference, `Session.permute(model, treatment, draws=1000,
   by=, time=, within=, stat="t", seed=, batch=20)`. Treatment paths of the `by` units are
   shuffled among them (within `within` strata; with `time=`, whole paths, so staggered timing

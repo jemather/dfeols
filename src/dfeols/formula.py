@@ -14,6 +14,8 @@ RHS   terms separated by '+':
         x:i(c)       x times a full set of dummies for c (like Stata c.x#ibn.c);
                      add ref=... to drop one level
         0            suppress the intercept (only matters without fixed effects)
+      With fixed effects the RHS can be `1` or `0` alone, e.g. `y ~ 1 | unit + time`:
+      the FEs only, no reported coefficients (fixest's spelling; did2s's first stage).
 FE    absorbed fixed effects separated by '+'; a^b is the interaction of a and b.
       Every FE must have been encoded by prep().
 IV    a last part `endog ~ instruments` (docs/design/iv.md), with or without FEs:
@@ -179,6 +181,11 @@ def _term(raw: str) -> Term:
     return Term(tuple(conts), cat, ref, drop_first)
 
 
+def intercept_written(rhs: str) -> bool:
+    """The RHS is written as just `1`, `0` or `-1` (an FE-only model)."""
+    return rhs.strip() in ("1", "0", "-1")
+
+
 def parse(text: str) -> Formula:
     if "~" not in text:
         raise ValueError("Formula needs '~'")
@@ -222,8 +229,10 @@ def parse(text: str) -> Formula:
             continue
         terms.append(_term(raw))
 
-    if not terms and not endog:
-        raise ValueError("No regressors")
+    if not terms and not endog and not (fes and intercept_written(rhs)):
+        raise ValueError(
+            "No regressors (with fixed effects, `y ~ 1 | fe` or `y ~ 0 | fe` fits the FEs alone)"
+        )
     labels = [t.label for t in (*terms, *endog, *instruments)]
     dup = sorted({x for x in labels if labels.count(x) > 1})
     if dup:

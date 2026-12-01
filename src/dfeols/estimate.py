@@ -775,6 +775,7 @@ def _ols_solve(plan: Plan, acc: dict, collin_tol: float) -> _iv.Solution:
         lin["G"] = lin["GH"] = None
         bread_use = bread
         meat_idx = rep_kept_pos
+    lin["kept_z"] = kept  # every kept column of Z, dummies too (did2s's Gamma solve)
     names = [plan.colnames[i] for i in rep_idx]
     return _iv.Solution(names, beta_k[rep_kept_pos], [bread_use] * m, meat_idx, lin, dropped)
 
@@ -836,6 +837,38 @@ def _iv_solve_iterate(plan: Plan, acc: dict, N: int, estimator, fuller, collin_t
     return sol
 
 
+def _crossing_values(plan: Plan, sol: _iv.Solution, acc: dict, m: int) -> dict:
+    """fit(fixef=True): each crossing FE's value per level code, {fe: {y: array}}, NaN for
+    levels with no rows. The sparse path and plan C carry them in lin["G"] (level space, the
+    dummies' coefficients); the dense path has them among the kept columns' coefficients,
+    -A[m:] (a dropped first level is 0). A hidden constant (no local FE intercept) goes into
+    the first crossing FE, so the values sum to round 2's d with the local FEs."""
+    from .worker import _global_layout
+
+    if not plan.global_fes:
+        return {}
+    lin = sol.lin
+    offs, zpos, P = _global_layout(plan)
+    if lin.get("G") is not None:
+        lev = np.array(lin["G"], np.float64)
+    else:
+        k_tot = acc["ZtZ"].shape[0]
+        beta = np.zeros((k_tot, m))
+        beta[lin["cols"]] = -np.asarray(lin["A"])[m:]
+        lev = np.zeros((P, m))
+        has = zpos >= 0
+        lev[has] = beta[zpos[has]]
+        if plan.const_hidden:
+            L0 = plan.global_fes[0][2]
+            lev[offs[0] : offs[0] + L0] += beta[k_tot - 1]
+    out = {}
+    for i, ((name, _, L), o) in enumerate(zip(plan.global_fes, offs)):
+        v = lev[o : o + L].copy()
+        v[~np.asarray(acc["gpresent"][i], bool)] = np.nan
+        out[name] = {y: v[:, j] for j, y in enumerate(plan.formula.depvars)}
+    return out
+
+
 def _tss(plan: Plan, acc: dict, m: int, collin_tol: float, cols=None) -> np.ndarray:
     """Each outcome's weighted sum of squares net of all the FEs (as fixest's within R2,
     and the cell path's), so it does not depend on which FEs the partition makes local:
@@ -870,7 +903,7 @@ def _cg_scale(acc: dict, diag: np.ndarray, act: np.ndarray, c: int) -> np.ndarra
     |R|'s column up to A's largest eigenvalue against its largest diagonal (crossing.pcg)."""
     if "ZtZ" not in acc or "YtY" not in acc:  # Session solves: the plain relative criterion
         return None
-    ss = np.r_[np.diag(acc["ZtZ"]), np.diag(acc["YtY"])]
+    ss = np.r_[np.diag(acc["ZtZ"]), np.diag(acc["YtY"]), acc.get("extra_ss", np.zeros(0))]
     if len(ss) != c:
         return None
     dmax = float(diag[act].max(initial=0.0)) if act.any() else 0.0
@@ -1585,7 +1618,10 @@ def fit(
     fuller: float | None = None,
     predict: str | os.PathLike | None = None,
     predict_keep: list[str] | tuple[str, ...] = (),
+    fixef: bool = False,
     _glm: dict | None = None,
+    _internals: dict | None = None,
+    _cg_rhs=None,
 ) -> Result:
     """Estimate an HDFE OLS or IV model on a prepared, sharded dataset.
 
@@ -1701,7 +1737,16 @@ def fit(
         `xb_<y>`, `d_<y>`, `resid_<y>`. Part files already in the folder are replaced. OLS
         only.
     predict_keep : list of str, optional
-        Raw columns carried into the `predict` files unchanged, e.g. a row id.
+        Raw columns carried into the `predict` files unchanged, e.g. a row id. `"__row"` is
+        the row's position in its shard's files (UInt32, before any row is dropped): with the
+        part file's shard number it identifies the row when the data have no id.
+    fixef : bool, default False
+        Keep the crossing FEs' estimated values in `Result.fixef` (`{fe: {y: array}}`, one
+        entry per level code, NaN for a level with no rows), as fixest's `fixef()` does for
+        them. The FEs nested in the partition stay in the shards: `predict`'s `d` minus the
+        crossing values gives them. Normalisation is the solver's (a dropped first level, or
+        CG's), so only sums along the data's FE graph are identified. OLS, crossing FEs
+        without varying slopes; not with `cells=True`.
 
     Returns
     -------
@@ -1771,13 +1816,15 @@ def fit(
             raise ValueError("predict= needs each row's residual; not with cells=True")
         if probe.iv:
             raise NotImplementedError("predict= is OLS only for now")
-        miss = [c for c in predict_keep if c not in ds.columns]
+        miss = [c for c in predict_keep if c not in ds.columns and c != "__row"]
         if miss:
             raise KeyError(f"predict_keep: not in the dataset: {miss}")
         pdir = Path(predict)
         pdir.mkdir(parents=True, exist_ok=True)
         for old in list(pdir.glob("part-*.parquet")) + list(pdir.glob("part-*.parquet.tmp")):
             old.unlink()
+    if fixef and (cells or probe.iv or any(t.slopes or not t.intercept for t in probe.fe_terms)):
+        raise NotImplementedError("fixef=True: OLS, without cells=True or varying slopes (fe[x])")
     if cells:
         from . import cells as _cells
 
@@ -1888,6 +1935,7 @@ def fit(
         dropped = sol.dropped
         if dropped:
             log.info("fit %s: dropped collinear regressors: %s", label, dropped)
+        fixef_values = {}  # fixef=True is refused with cells=True
         peak = {"rss": cres["peak_rss"]}
         timing = cres["timing"]
     else:
@@ -2114,6 +2162,14 @@ def fit(
         if plan.crossing_iterate:
             plan.cg_checkpoint = str(wd / "cg_checkpoint.npz")
             _zero_absorbed(plan, acc, collin_tol)
+            n_extra = 0
+            if _cg_rhs is not None:
+                # did2s: more right-hand sides for the same A (its Gamma), solved in the same CG
+                # run; CG freezes each column on its own, so the fit's columns are unchanged
+                extra, extra_ss = _cg_rhs(plan, acc)
+                n_extra = extra.shape[1]
+                acc["DR"] = np.hstack([acc["DR"], extra])
+                acc["extra_ss"] = np.asarray(extra_ss, np.float64)
             prog.more = False  # round 2 follows the steps (round 1 set it for them)
             acc["Gamma"] = _crossing_cg(
                 plan,
@@ -2128,6 +2184,11 @@ def fit(
                 crossing_precond,
                 keep_checkpoint=True,
             )
+            if n_extra:
+                acc["Gamma_extra"] = acc["Gamma"][:, -n_extra:]
+                acc["Gamma"] = acc["Gamma"][:, :-n_extra]
+                acc["DR"] = acc["DR"][:, :-n_extra]
+                acc.pop("extra_ss")
         if f.iv and plan.crossing_iterate:
             sol = _iv_solve_iterate(plan, acc, N, estimator, fuller, collin_tol)
         elif f.iv:
@@ -2137,6 +2198,11 @@ def fit(
         dropped = sol.dropped
         if dropped:
             log.info("fit %s: dropped collinear regressors: %s", label, dropped)
+        fixef_values = _crossing_values(plan, sol, acc, m) if fixef else {}
+        if _internals is not None:  # did2s: stage 1's Gram and layout, for its GMM variance
+            _internals.update(plan=plan, ZtZ=acc.get("ZtZ"), lin=sol.lin, coefnames=list(sol.coefnames),
+                              coef=np.asarray(sol.coef), Gamma=acc.get("Gamma"), DR=acc.get("DR"),
+                              Gamma_extra=acc.get("Gamma_extra"), cg=acc.get("cg"))
 
         # ---------------- round 2 ----------------
         acc2: dict = {}
@@ -2200,7 +2266,8 @@ def fit(
                 glm={"family": _glm["family"], "y": _glm["y"], "out": str(_glm["write"])} if _glm else None,
             )
             idx = np.array([plan.colnames.index(n) for n in sol.coefnames], dtype=np.int64)
-            lin2 = dict(sol.lin, xb_idx=idx, xb_beta=np.asarray(sol.coef).reshape(len(idx), -1))
+            # reshaped by m: k may be 0 (y ~ 1 | fe)
+            lin2 = dict(sol.lin, xb_idx=idx, xb_beta=np.asarray(sol.coef).reshape(len(idx), m))
         tasks2 = [(s["id"], rows[s["id"]], (plan2, s["id"], ds.shard_paths(s), lin2)) for s in ds.shards]
         prog.start("round2")
         executor.run(shard_round2, tasks2, on2, prog, "round2")
@@ -2435,6 +2502,7 @@ def fit(
         terms=_record.term_rows(f, plan.cat_levels, has_fe=any(t.intercept for t in f.fe_terms)),
         run=run,
         iv=iv_info,
+        fixef=fixef_values if not cells else {},
     )
     res.save(wd / "result.json")
     if acc.get("cg_checkpoint") is not None:  # kept through round 2 (_crossing_cg)

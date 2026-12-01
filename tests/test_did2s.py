@@ -1,0 +1,249 @@
+"""dfeols.did2s: Gardner's two-stage DiD equals an exact dense computation of the same
+estimator (pyfixest's formulas, every FE a dummy column), and pyfixest's did2s up to its
+own FE-recovery error (about 1e-6: pyfixest's fixef() is iterative)."""
+
+import functools
+import importlib
+import warnings
+
+import numpy as np
+import pandas as pd
+import polars as pl
+import pytest
+
+import dfeols
+from dfeols.formula import pyfixest_tol_kwargs
+
+warnings.filterwarnings("ignore")
+
+
+def _panel(seed=3, n_units=400, periods=12, unbalanced=False):
+    rng = np.random.default_rng(seed)
+    unit = np.repeat(np.arange(n_units), periods)
+    t = np.tile(np.arange(periods), n_units)
+    cohorts = [0, 4, 7, 9] + (
+        [-1, 1] if unbalanced else []
+    )  # -1: treated from the start; 1: one untreated row
+    g = rng.choice(cohorts, n_units)
+    G = g[unit]
+    D = (((G > 0) & (t >= G)) | (G == -1)).astype(np.int64)
+    rel = np.where(G > 0, t - G, -1).astype(np.float64)
+    y = (
+        rng.normal(size=n_units)[unit]
+        + 0.1 * t
+        + (1 + 0.2 * np.clip(rel, 0, None)) * D
+        + rng.normal(size=len(t))
+    )
+    df = pl.DataFrame(
+        {
+            "unit": unit,
+            "time": t,
+            "D": D,
+            "y": y,
+            "rel": rel,
+            "state": unit % 20,
+            "w": rng.uniform(0.5, 2, len(t)),
+            "x": rng.normal(size=len(t)),
+        }
+    )
+    if unbalanced:
+        df = df.filter(pl.Series(rng.uniform(size=df.height) > 0.1))
+    return df
+
+
+def _exact(pdf, x2, cluster, weights=None, covs=()):
+    """The estimator with dense dummies: stage 1 on the untreated rows less singletons (as
+    fixest drops them), rows whose unit or period has no stage-1 row left out. Returns
+    (b, V, N, n_not_identified)."""
+    unit, time = pdf["unit"].to_numpy(), pdf["time"].to_numpy()
+    s1 = pdf["D"].to_numpy() == 0
+    while True:
+        cu = pd.Series(unit[s1]).value_counts()
+        ct = pd.Series(time[s1]).value_counts()
+        drop = s1 & (
+            (pd.Series(unit).map(cu).fillna(0).to_numpy() < 2)
+            | (pd.Series(time).map(ct).fillna(0).to_numpy() < 2)
+        )
+        if not drop.any():
+            break
+        s1 &= ~drop
+    imp = np.isin(unit, unit[s1]) & np.isin(time, time[s1])
+    pdf, x2, s1 = pdf[imp], np.asarray(x2, float)[imp], s1[imp]
+    x2 = x2[:, np.abs(x2).sum(0) > 0]  # event times with no row left: dropped (collinear), as fixest
+    n = len(pdf)
+    w = pdf[weights].to_numpy(float) if weights else np.ones(n)
+    uc, tc = pd.factorize(pdf["unit"])[0], pd.factorize(pdf["time"])[0]
+    blocks = [pdf[list(covs)].to_numpy(float)] if covs else []
+    X1 = np.hstack([*blocks, np.eye(uc.max() + 1)[uc], np.eye(tc.max() + 1)[tc][:, 1:]])
+    sw = np.sqrt(w)
+    th = np.linalg.lstsq(X1[s1] * sw[s1, None], pdf["y"].to_numpy(float)[s1] * sw[s1], rcond=None)[0]
+    yt = pdf["y"].to_numpy(float) - X1 @ th
+    B = np.linalg.inv(x2.T @ (w[:, None] * x2))
+    b = B @ (x2.T @ (w * yt))
+    e2 = yt - x2 @ b
+    X10 = X1 * s1[:, None]
+    Gam = np.linalg.lstsq(X10.T @ (w[:, None] * X10), X1.T @ (w[:, None] * x2), rcond=None)[0]
+    s = w[:, None] * x2 * e2[:, None] - (w * np.where(s1, yt, 0.0))[:, None] * (X10 @ Gam)
+    cl = pd.factorize(pdf[cluster])[0]
+    S = np.zeros((cl.max() + 1, x2.shape[1]))
+    np.add.at(S, cl, s)
+    return b, B @ (S.T @ S) @ B, n, int((~imp).sum())
+
+
+def _x2(pdf, second):
+    if second == "~ D":
+        return pdf[["D"]].to_numpy(float)
+    rel = pdf["rel"].to_numpy()
+    return np.column_stack([(rel == v).astype(float) for v in sorted(set(rel) - {-1.0})])
+
+
+def _prep(df, path, partition="unit"):
+    return dfeols.prep(
+        df, shard_dir=path, partition=partition, fixed_effects=["unit", "time"], clusters=["unit", "state"],
+        target_rows=1200,
+    )  # fmt: skip
+
+
+@pytest.fixture(scope="module")
+def balanced(tmp_path_factory):
+    df = _panel()
+    return df, _prep(df, tmp_path_factory.mktemp("bal"))
+
+
+@pytest.fixture(scope="module")
+def unbalanced(tmp_path_factory):
+    df = _panel(seed=7, unbalanced=True)
+    return df, _prep(df, tmp_path_factory.mktemp("unbal"))
+
+
+CASES = [
+    ("~ 0 | unit + time", "~ D", "unit", None),
+    ("~ 0 | unit + time", "~ i(rel, ref=-1.0)", "unit", None),
+    ("~ 0 | unit + time", "~ D", "state", "w"),  # a cluster crossing the partition
+    ("~ x | unit + time", "~ D", "unit", "w"),  # a first-stage covariate
+]
+
+
+def _check(r, pdf, first, second, cluster, weights, rtol=1e-10):
+    b, V, N, noid = _exact(pdf, _x2(pdf, second), cluster, weights, ("x",) if "x |" in first else ())
+    assert r.N == N
+    assert r.run["n_not_identified"] == noid
+    np.testing.assert_allclose(r.coef(), b, rtol=rtol, atol=1e-12)
+    np.testing.assert_allclose(r.vcov(), V, rtol=rtol, atol=1e-12 * np.abs(V).max())
+
+
+@pytest.mark.parametrize("crossing_fe", ["auto", "dense"])
+@pytest.mark.parametrize("first,second,cluster,weights", CASES)
+def test_equals_exact(balanced, executor, first, second, cluster, weights, crossing_fe, tmp_path):
+    df, ds = balanced
+    r = dfeols.did2s(ds, "y", first, second, "D", cluster, weights=weights, crossing_fe=crossing_fe,
+                     executor=executor, workdir=str(tmp_path), log_every=1e9)  # fmt: skip
+    _check(r, df.to_pandas(), first, second, cluster, weights)
+    assert r.vcov_default == "gmm"
+    assert r.tidy().shape[0] == len(r.coefnames)
+
+
+@pytest.mark.parametrize("level_space_gb", [None, 0])  # level space; a pass over the shards per CG step
+@pytest.mark.parametrize("first,second,cluster,weights", CASES)
+def test_conjugate_gradient(unbalanced, executor, first, second, cluster, weights, level_space_gb, tmp_path):
+    """Plan C: Gamma's columns join stage 1's CG run (fit(_cg_rhs=)); the covariate block by
+    Frisch-Waugh-Lovell from that run. Equal to the exact computation to CG's tolerance."""
+    df, ds = unbalanced
+    r = dfeols.did2s(ds, "y", first, second, "D", cluster, weights=weights, crossing_fe="iterate",
+                     iter_tol=1e-13, level_space_gb=level_space_gb, executor=executor, workdir=str(tmp_path),
+                     log_every=1e9)  # fmt: skip
+    assert r.run["did2s"]["stage1"]["crossing_path"] == "iterate"
+    _check(r, df.to_pandas(), first, second, cluster, weights, rtol=1e-8)
+
+
+def test_record(unbalanced, tmp_path):
+    """The record validates against estrec's schemas (core, inference/0.1, did/0.1, did2s/0.1)."""
+    import estrec
+
+    df, ds = unbalanced
+    r = dfeols.did2s(ds, "y", "~ x | unit + time", "~ i(rel, ref=-1.0)", "D", "state", weights="w",
+                     workdir=str(tmp_path), log_every=1e9)  # fmt: skip
+    path = tmp_path / "result.estrec.json"
+    rec = estrec.read(path) if hasattr(estrec, "read") else __import__("json").loads(path.read_text())
+    errors = [i for i in estrec.validate(rec, base_dir=tmp_path) if i.level == "error"]
+    assert not errors, errors
+    assert rec["meta"]["profiles"] == ["inference/0.1", "did/0.1", "did2s/0.1"]
+    assert rec["meta"]["estimator"] == {"family": "did", "method": "did2s"}
+    vc = rec["structures"]["vcov"][0]
+    assert vc["type"] == "two_stage_gmm" and vc["cluster"] == ["state"] and vc["ssc"]["formula"] == "none"
+    assert rec["specification"]["did"] == {"time": "time", "unit": "unit", "treatment": "D", "panel": True,
+                                           "comparison": "untreated", "covariates": ["x"]}  # fmt: skip
+    assert rec["metrics"]["n_not_identified"] == r.run["n_not_identified"] > 0
+    assert rec["metrics"]["nobs"] == r.N and rec["metrics"]["df_residual"] == r.N - len(r.coefnames)
+    rows = {p["term"]: p for p in rec["parameters"]}
+    assert rows["rel::0.0"]["did"] == {"type": "event", "event_time": 0}
+    np.testing.assert_allclose([rows[t]["std_error"] for t in r.coefnames], np.sqrt(np.diag(r.vcov())))
+    simple = dfeols.did2s(ds, "y", "~ 0 | unit + time", "~ D", "D", "unit", workdir=str(tmp_path / "s"),
+                          log_every=1e9)  # fmt: skip
+    rec2 = __import__("json").loads((tmp_path / "s" / "result.estrec.json").read_text())
+    assert rec2["parameters"][0]["did"] == {"type": "simple"}
+    assert rec2["metrics"]["n_units"] == simple.run["n_units"] > 0
+
+
+@pytest.mark.parametrize("first,second,cluster,weights", CASES[:3])
+def test_unbalanced_drops_and_counts(unbalanced, first, second, cluster, weights, tmp_path):
+    """Always-treated units, and units whose one untreated row is a singleton, can't be
+    imputed: dropped from stage 2 and counted (Stata's e(N_noid))."""
+    df, ds = unbalanced
+    r = dfeols.did2s(
+        ds, "y", first, second, "D", cluster, weights=weights, workdir=str(tmp_path), log_every=1e9
+    )
+    assert r.run["n_not_identified"] > 0
+    _check(r, df.to_pandas(), first, second, cluster, weights)
+
+
+@pytest.mark.parametrize("second", ["~ D", "~ i(rel, ref=-1.0)"])
+def test_vs_pyfixest(balanced, second, tmp_path):
+    pf = pytest.importorskip("pyfixest")
+    mod = importlib.import_module("pyfixest.did.did2s")
+    df, ds = balanced
+    r = dfeols.did2s(ds, "y", "~ 0 | unit + time", second, "D", "unit", workdir=str(tmp_path), log_every=1e9)
+    orig = mod.feols
+    mod.feols = functools.partial(orig, **pyfixest_tol_kwargs(1e-13))
+    try:
+        m = pf.did2s(df.to_pandas(), yname="y", first_stage="~ 0 | unit + time", second_stage=second,
+                     treatment="D", cluster="unit")  # fmt: skip
+    finally:
+        mod.feols = orig
+    t = m.tidy()
+    assert list(r.coefnames) == [str(c) for c in t.index]
+    np.testing.assert_allclose(r.coef(), t["Estimate"].to_numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(r.tidy()["Std. Error"].to_numpy(), t["Std. Error"].to_numpy(), rtol=1e-5)
+    np.testing.assert_allclose(
+        r.tidy()["Pr(>|t|)"].to_numpy(), t["Pr(>|t|)"].to_numpy(), rtol=1e-3, atol=1e-8
+    )
+
+
+def test_boolean_treatment(tmp_path):
+    df = _panel(seed=11, n_units=150).with_columns(pl.col("D").cast(pl.Boolean))
+    ds = _prep(df, tmp_path / "sh")
+    r = dfeols.did2s(
+        ds, "y", "~ 0 | unit + time", "~ D", "D", "unit", workdir=str(tmp_path / "r"), log_every=1e9
+    )
+    pdf = df.with_columns(pl.col("D").cast(pl.Int64)).to_pandas()
+    _check(r, pdf, "~ 0 | unit + time", "~ D", "unit", None)
+
+
+@pytest.mark.parametrize("crossing_fe", ["auto", "iterate"])
+def test_no_fe_nested_in_partition(crossing_fe, tmp_path):
+    """Partitioned by state: unit and time both cross the shards (dense dummies, or CG)."""
+    df = _panel(seed=5, n_units=120)
+    ds = _prep(df, tmp_path / "sh", partition="state")
+    r = dfeols.did2s(ds, "y", "~ 0 | unit + time", "~ D", "D", "state", crossing_fe=crossing_fe,
+                     iter_tol=1e-13, workdir=str(tmp_path / "r"), log_every=1e9)  # fmt: skip
+    _check(r, df.to_pandas(), "~ 0 | unit + time", "~ D", "state", None, rtol=1e-8)
+
+
+def test_errors(balanced, tmp_path):
+    _, ds = balanced
+    with pytest.raises(ValueError, match="not a first-stage FE"):
+        dfeols.did2s(ds, "y", "~ 0 | unit + time", "~ D", "D", "unit", time="year", workdir=str(tmp_path))
+    with pytest.raises(ValueError, match="no fixed effects"):
+        dfeols.did2s(ds, "y", "~ 0 | unit + time", "~ D | time", "D", "unit", workdir=str(tmp_path))
+    with pytest.raises(ValueError, match="needs fixed effects"):
+        dfeols.did2s(ds, "y", "~ x", "~ D", "D", "unit", workdir=str(tmp_path))

@@ -5,6 +5,7 @@
 import logging as _logging
 
 from .cluster import executor
+from .did2s import did2s
 from .dthazard import lpm_dthazard
 from .estimate import build_plan, fit
 from .executors import DaskExecutor, SerialExecutor, keep_pool
@@ -35,6 +36,7 @@ __all__ = [
     "write_collection",
     "Session",
     "lpm_dthazard",
+    "did2s",
     "stack",
     "Equation",
     "Stacked",
