@@ -66,8 +66,20 @@ permutation test (14.5 minutes).
 - Thirty negative-control outcomes share the trend, each with its own loading, but the
   policy cannot affect them.
 
-The scripts are `scripts/guide_parsons.py` and `scripts/guide_synth_calibration.py` in the
-project folder (not in the package).
+**Generic entry in Medicare Part D**, for negative controls on real data, where the bias is
+unknown:
+
+- Prescriber × molecule × year panel, 2013–2024, from CMS's Part D prescriber files.
+- Of its 2,602 molecules, 203 get a generic during the panel at staggered dates, 1,798
+  never do, and 601 have one throughout.
+- `D` is 1 once a generic version of the molecule is on the market (`year >= entry`), and
+  the outcome is log cost per claim.
+- The examples use a 2% sample of prescribers: 5.7 million rows, with 1,567 molecules in the
+  estimation sample.
+- TWFE with prescriber × molecule and year FEs, SEs clustered by molecule.
+
+The scripts are `scripts/guide_parsons.py`, `scripts/guide_synth_calibration.py` and
+`scripts/calibration_partd.py` in the project folder (not in the package).
 
 ## Clustered assignment
 
@@ -189,7 +201,16 @@ c.calibrated      # coef, se, p, ci
 
 **Placebo dates.** `placebo` shifts each unit's treatment path along `time` and adds the
 shifted column next to the real one. Shift −k is a lead, k periods early. Past the panel's
-ends, a path is held at its end value; the result counts these held values per shift. In the
+ends, a path is held at its end value; the result counts these held values per shift. A unit
+with a gap in its times has no path value at some shifted times, so it is refused. When the
+treatment is a formula in time, as with staggered adoption, pass it as `expression=`. Each
+shift is then that formula at time − shift on every row (calendar arithmetic). This is exact
+whatever the gaps:
+
+```python
+pl = s.placebo(m, "D", unit="generic", time="year", shifts=[-1, -2, -3],
+               expression="year >= entry")
+``` In the
 synthetic panel at 8 million rows (200 × 2,000 × 20), all three leads pick up the pre-trend:
 
 ```
@@ -252,6 +273,92 @@ sampling, sets the precision.
   outcomes measured before the treatment could act.
 - **With fewer than 20 controls**, μ and τ are poorly determined. dfeols warns but does
   not refuse. Their own uncertainty is not carried into the calibrated SE.
+
+### On real data: generic entry
+
+On the Part D panel the true effect is unknown, so this example cannot show that calibration
+gets the right answer. It shows what the tools report, and how to read them when they
+disagree. TWFE gives D = −0.790 (SE 0.168): costs per claim fall by more than half once a
+generic is available.
+
+**Placebo dates.** Many molecules are missing some years in a 2% sample of prescribers, so
+the leads use `expression=`:
+
+```
+placebo dates: S1, D = year >= entry_or_never at year - shift, added next to D (CRV1)
+  log_cost_per_claim: D -0.7895 (se 0.1685)
+    shift -1: 0.231435 (se 0.05487, t 4.22)
+    shift -2: 0.33299 (se 0.06307, t 5.28)
+    shift -3: 0.458801 (se 0.08174, t 5.61)
+```
+
+All three leads are large, and they grow with distance from entry. Molecules that get a
+generic were already on a different path in the years before it arrived, so the TWFE
+estimate is biased by that difference.
+
+**Borrowed dates as controls.** The panel has no outcome that generic entry cannot affect.
+Days' supply and fills per claim can both shift when a generic arrives (for example, through
+switches to 90-day fills). The controls are placebo entries instead, on molecules that never
+get a generic:
+
+- Each of 40 draws gives every never-generic molecule a fake entry year.
+- The fake year is set by drawing an age at entry from the real entries (entry year minus
+  first year), so the fake dates follow the same molecule lifecycle.
+- Each draw is fitted on the never-generic molecules alone, where the true effect is zero.
+
+The 40 estimates go to `calibrate(controls=...)`:
+
+```
+negative-control calibration (Schuemie et al. 2014): S1, D; 40 controls
+  systematic error: mu 0.01802 (se 0.00632), tau 0.008788; test of tau = 0: p = 0.398
+  as fitted:         -0.7895 (se 0.1685), p = 2.78e-06, 95% CI [-1.12, -0.4593]
+  calibrated, shifted by mu, widened: -0.807524 (se 0.1687), p = 1.69e-06, 95% CI [-1.138, -0.4769]
+  (alternative) widened by tau:      -0.7895 (se 0.1687), p = 2.87e-06, 95% CI [-1.12, -0.4589]
+  note: the controls are biased on average (mu / se = 2.85); the widened interval ignores that bias
+```
+
+The borrowed dates find a small bias (μ = 0.018, a tenth of the SE) and no spread beyond
+their SEs, so calibration barely moves the estimate. The leads say the bias is large.
+
+**Randomization by molecule.** `permute` shuffles entry years among the molecules that get a
+generic and those that never do, and recomputes `D`. It shuffles across the whole pool, then
+again within groups of similar molecules (`within=`): by first year in the data, and by
+thirds of first-year spending. 500 draws each:
+
+```python
+p = s.permute(m, "D", by="generic", attribute="entry_or_never",
+              expression="year >= entry_or_never", within="first_year", draws=500)
+```
+
+| Shuffled within | Randomization p | Placebo D: mean | Placebo D: sd |
+|---|---|---|---|
+| all molecules | 0.002 | −0.092 | 0.19 |
+| first year | 0.002 | −0.112 | 0.16 |
+| first-year spending third | 0.004 | −0.101 | 0.17 |
+
+- **The test rejects.** The observed t is beyond all but at most one of 500 draws.
+- **The placebo spread (0.16–0.19) is close to the clustered SE (0.168).** Clustering by
+  molecule captures the assignment.
+- **The draws centre near −0.1, not zero.** The real post-entry drop is still in the data:
+  when the dates are shuffled, part of it lines up with the placebo dates. A randomization
+  test centres on zero only under its null of no effect.
+- **The strata barely matter.** Selection on first year or size does not show up here.
+
+**Reading it together.** A large `n` is not the issue in this design: with SEs clustered
+by molecule, precision is set by the 1,567 molecules, not the 5.7 million rows. Every check
+is consistent with a large drop in cost per claim at entry, but the leads show a bias the
+controls do not capture.
+
+- Borrowed dates reproduce the timing of entry, not the selection of which molecules get
+  generics (those whose patents expire, often the most prescribed).
+- Shuffling entry dates removes selection by construction.
+- Only the leads look at the molecules that actually get generics, and they show a
+  pre-trend.
+
+Calibration corrects only the bias its controls share. When a placebo test says otherwise,
+trust the placebo test, report the calibrated interval as a lower bound on the uncertainty,
+and change the design: for example, use an estimator robust to staggered timing, or
+comparisons among molecules that all get generics.
 
 ## Design-based standard errors
 
