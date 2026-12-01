@@ -38,6 +38,10 @@ break the API).
   summary prints lambda and the SE at cluster shares 0, .25, .5, .75 and 1; records carry
   lambda, q and c in `ssc`. Follows eq. (20), not the approximation in the paper's text after
   it (a Monte Carlo of the paper's setup agrees with eq. 20).
+- Docs: guide page "Inference at large N" (cluster_diagnostic, permute, placebo and calibrate,
+  the AAIW 2020 design-based SEs, CCV), with the Parsons et al. (2011) permutation as the
+  worked example; the Session reference lists permute, placebo, calibrate and
+  cluster_diagnostic and the result classes.
 - Sessions: `Session.cluster_diagnostic(treatment, clusters=None, time=None)`, the data's
   evidence on clustered assignment (AAIW 2023): per cluster variable (or a^b), the clusters,
   how many have more than one treatment value and the share of rows in them, and the

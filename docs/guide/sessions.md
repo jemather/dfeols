@@ -32,3 +32,6 @@ and setting change, so `dfeols session replay` can run them again. Demeaned
 data are kept under `<scratch>/demeaned/` and reused by a later session with
 the same inputs; `dfeols demeaned list` and `dfeols demeaned rm` manage them.
 Design: [Sessions design note](../design/sessions.md). API: [`Session`](../reference/sessions.md).
+
+Randomization inference, negative-control calibration, design-based SEs and CCV run in a
+session too: see [Inference at large N](inference.md).

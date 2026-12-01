@@ -9,6 +9,10 @@
         - refit
         - add_variable
         - add_variables
+        - permute
+        - placebo
+        - calibrate
+        - cluster_diagnostic
         - variables
         - record
         - status
@@ -18,3 +22,13 @@
         - persist
         - close
         - stop
+
+## Inference results
+
+::: dfeols.permute.Permutation
+
+::: dfeols.permute.Placebo
+
+::: dfeols.calibrate.Calibration
+
+::: dfeols.clustering.ClusterDiagnostic

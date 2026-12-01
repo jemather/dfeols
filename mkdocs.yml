@@ -60,6 +60,7 @@ nav:
       - Site profiles: guide/site-profiles.md
       - Progress and ETA: guide/progress.md
       - Interactive sessions: guide/sessions.md
+      - Inference at large N: guide/inference.md
       - R client: guide/r-client.md
       - Stacked equations: guide/stacked.md
       - Poisson and cloglog: guide/glm.md
