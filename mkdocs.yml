@@ -65,6 +65,7 @@ nav:
       - Stacked equations: guide/stacked.md
       - Poisson and cloglog: guide/glm.md
       - Discrete-time hazard models: guide/hazard.md
+      - Two-stage DiD (Gardner): guide/did2s.md
   - Reference:
       - reference/index.md
       - Fitting: reference/fitting.md
