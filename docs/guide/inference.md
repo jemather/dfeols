@@ -7,6 +7,40 @@ specification carries, and what population the estimate describes. A session has
 each of these. They run on the session's demeaned data like any model, so they scale the
 same way.
 
+## Why the usual SEs are not enough
+
+**Bias does not shrink with N, but the SE does.** An SE falls like 1/√N, while the bias from
+a confounder or a misspecified trend stays the same at any N. With enough rows, any bias is
+many SEs wide, so "significant" ends up measuring N rather than the effect. In the synthetic
+panel used [below](#negative-controls-and-calibration), the true effect is 0.02 and TWFE is
+biased upward by 0.0238:
+
+| Rows | TWFE estimate | SE (CRV1) | Bias ÷ SE | 95% CI covers 0.02? |
+|---|---|---|---|---|
+| 200,000 | 0.032 | 0.0080 | 3.0 | yes, [0.016, 0.048] |
+| 2,000,000 | 0.044 | 0.0032 | 7.4 | no, [0.038, 0.051] |
+| 8,000,000 | 0.046 | 0.0023 | 10.6 | no, [0.041, 0.050] |
+
+More data makes the same wrong answer more certain. A large sample needs the SE to carry
+the design's error too, and that error has to be measured from estimates you know should be
+zero (negative controls).
+
+**The sampling question may be empty.** Robust and cluster SEs ask what would happen with
+another sample from the same population. Large datasets are often the whole population: every
+called pitch in three seasons, every tax return, every claim. Then the uncertainty that
+remains comes from how the treatment was assigned, not from which rows were drawn. Abadie,
+Athey, Imbens and Wooldridge (2020) give the variance for that case, and it can be much
+smaller than the robust one.
+
+**Clustering is decided by the design, not by habit.** Clustering at the coarsest plausible
+level is the usual rule. AAIW (2023) show that it is right when clusters were sampled or the
+treatment was assigned by cluster, and too conservative otherwise. The second condition can
+be checked in the data, and between the two extremes the right variance is a mix of the two.
+
+**A permutation test asks the design's question directly.** Reassigning the treatment the way
+the design could have gives the spread of estimates under no effect, without any model of
+the errors.
+
 | Question | Tool | Cost |
 |---|---|---|
 | Was the treatment assigned in clusters? | [`cluster_diagnostic`](#clustered-assignment) | one group-by pass |
@@ -15,44 +49,64 @@ same way.
 | What is the variance when the uncertainty comes from assignment, not sampling? | [`vcov="causal_sample"`, `"causal"`, `"descriptive"`](#design-based-standard-errors) | one pass |
 | Should I cluster, when assignment is partly clustered? | [`vcov="CCV"`](#causal-cluster-variance-ccv) | one group-by pass on top of hetero and CRV1 |
 
-The examples use [Parsons et al. (2011)](https://doi.org/10.1257/aer.101.4.1410) ("Strike
-Three"): 1.84 million called pitches, with called strikes regressed on `upm` (umpire and
-pitcher are the same race) and pitcher, umpire and batter FEs. Race varies across the 102
-umpires, so umpires are the unit of assignment.
+## The examples
+
+**Parsons et al. (2011)** ("Strike Three", AER 101(4)): 1.84 million called pitches from the
+2004–06 seasons, with called strikes regressed on `upm` (umpire and pitcher are the same
+race), pitch-situation controls, and pitcher and umpire FEs (Table 3 col. 8). `upm` is
+`ump_race == pitcher_race`. Race varies across the 102 umpires, so the umpire is the unit of
+assignment. Every example on this data runs in under a minute on one machine, except the
+permutation test (14.5 minutes).
+
+**A synthetic panel** where the bias is known, for the negative controls:
+
+- 200 states × 500 people × 20 years = 2 million rows.
+- A policy adopted by states at staggered dates (142 adopt), with a true effect of 0.02.
+- Early adopters were already on rising trends, so TWFE is biased by 0.0238.
+- Thirty negative-control outcomes share the trend, each with its own loading, but the
+  policy cannot affect them.
+
+The scripts are `scripts/guide_parsons.py` and `scripts/guide_synth_calibration.py` in the
+project folder (not in the package).
 
 ## Clustered assignment
 
-Whether to cluster has two parts (Abadie, Athey, Imbens and Wooldridge 2023, QJE 138(1)):
-whether clusters were sampled, which the data cannot tell you, and whether the treatment
-was assigned by cluster, which they can. `cluster_diagnostic` reports the second:
+Whether to cluster has two parts (AAIW 2023): whether clusters were sampled, which the data
+cannot tell you, and whether the treatment was assigned by cluster, which they can.
+`cluster_diagnostic` reports the second:
 
 ```python
-s.cluster_diagnostic("upm", ["umpire", "pitcher", "batter", "umpire^pitcher"])
+d = s.cluster_diagnostic("upm", ["umpire", "pitcher", "batter", "umpire^pitcher"])
+print(d.summary())
 ```
 
-For each grouping it reports:
+```
+clustered assignment of upm: 1,838,675 rows, mean 0.6857, variance 0.2155 (binary)
+  by                             clusters    varying  rows in them  between share
+  umpire                              102        102       100.0%         0.1588
+  pitcher                           1,175        907        97.2%         0.6870
+  batter                            1,851      1,548        99.9%         0.0053
+  umpire^pitcher                   44,446          0         0.0%         1.0000
+  umpire^pitcher: upm is constant within every cluster (fully clustered assignment at this level or above): cluster SEs; CCV cannot narrow them
+```
 
-- the number of clusters;
-- how many clusters contain more than one treatment value, and the share of rows in them;
-- the between-cluster share of the treatment's variance (the R² of the treatment on
-  cluster dummies).
+For each grouping, "varying" counts the clusters with more than one treatment value.
+"Between share" is the R² of the treatment on cluster dummies.
 
-A share of 1 with no cluster varying means fully clustered assignment. Use cluster SEs:
-CCV can't narrow them. A small share with most clusters varying means assignment happens
-below that level.
+- **umpire^pitcher, share 1, none varying:** `upm` is fixed within every umpire–pitcher
+  pair, as it must be, since it is a function of the two races. Assignment is fully
+  clustered at this level or above.
+- **umpire, share 0.16, all 102 varying:** each umpire calls pitches for both matched and
+  unmatched pitchers. The umpire's race is assigned as a whole, but `upm` within an umpire
+  also depends on the pitcher. That is why the [permutation test](#randomization-inference)
+  shuffles race across umpires and recomputes `upm`, rather than shuffling `upm`.
+- **pitcher, share 0.69:** 91 of the 102 umpires are white, so `upm` is mostly set by the
+  pitcher's race: white pitchers are matched on 92% of their pitches, other pitchers on 3–4%.
+- **batter, share 0.005:** `upm` is close to random with respect to batters, so clustering
+  by batter is not called for by the assignment.
 
-For `upm` in Parsons, the between shares are:
-
-| Grouping | Between share |
-|---|---|
-| umpire | 0.16 |
-| pitcher | 0.69 |
-| batter | 0.005 |
-| umpire^pitcher | 1.00 |
-
-`upm` is fixed within each umpire–pitcher pair, the level at which race is matched. With
-`time=`, the same numbers are also reported on (cluster, time) cells. That suits staggered
-adoption: the treatment varies within a state, but not within a state-year.
+With `time=`, the same numbers are also reported on (cluster, time) cells. That suits
+staggered adoption, where the treatment varies within a state but not within a state-year.
 
 ## Randomization inference
 
@@ -70,8 +124,8 @@ p.p_value         # {outcome: two-sided randomization p}
   shards exactly.
 - **`within=`** restricts shuffling to within strata (blocks, cohorts, regions).
 - **`attribute=` and `expression=`** handle a treatment computed from an attribute of the
-  unit. In Parsons, `upm` is `ump_race == pitcher_race`. The design randomizes the
-  umpire's race, not `upm`, so each draw shuffles race across umpires and recomputes `upm`:
+  unit. In Parsons, the design randomizes the umpire's race, not `upm`, so each draw
+  shuffles race across umpires and recomputes `upm`:
 
     ```python
     p = s.permute(m, "upm", by="umpire", attribute="ump_race",
@@ -100,52 +154,115 @@ permutation test: m1, treatment upm = ump_race == pitcher_race, jointly with upm
   strike, upm: coef 0.00615333; randomization p = 0.01698
 ```
 
-The spread of the placebo coefficients (0.00355) is about the size of the robust SE (0.00372).
-Reassigning race across 102 umpires adds no uncertainty the robust SE misses.
+**Reading it.** The spread of the placebo coefficients (0.00355) is about the size of the
+robust SE (0.00372), and the randomization p (0.007) is close to the analytic one. Reassigning
+race across 102 umpires adds no uncertainty the robust SE misses, so the paper's robust SEs
+hold up under the design. Had the placebo spread been, say, three times the SE, the robust SE
+would have overstated the evidence threefold, and only this test would show it.
 
-**Cost.** Draws are demeaned `batch` at a time, and only their statistics are kept.
-- A batch of 10 costs about as much as the session's original demeaning; a batch of 50
-  costs about 1.5 times as much.
+**Cost.**
+- Draws are demeaned `batch` at a time, and only their statistics are kept. A batch of 10
+  costs about as much as the session's original demeaning; a batch of 50 about 1.5 times as
+  much.
 - `stat="t"` adds one SE pass per batch.
 - Memory per shard grows with `batch`.
 - A draw is reproducible from `seed`, whatever the batch size.
 
 ## Negative controls and calibration
 
-A negative control is an estimate whose true effect is zero, so any spread in such
-estimates beyond their own SEs is systematic error (Schuemie et al. 2014). `calibrate` fits
-that error and carries it into the treatment's estimate:
+A negative control is an estimate whose true effect is zero, so any spread in such estimates
+beyond their own SEs is systematic error (Schuemie et al. 2014). There are two kinds:
+
+- **placebo dates:** the treatment moved earlier in time (leads), which should have no
+  effect without anticipation or pre-trends;
+- **negative-control outcomes:** outcomes exposed to the same confounding as `y`, but which
+  the treatment cannot affect.
+
+`calibrate` fits the systematic error to them and carries it into the treatment's estimate:
 
 ```python
-pl = s.placebo(m, "d", unit="state", time="year", shifts=[-2, -3, -4])   # leads
-c = s.calibrate(m, "d", outcomes=["y_pre", "y_unrelated"], placebos=pl)
+m  = s.fit("y ~ d", vcov="CRV1", cluster="state")
+pl = s.placebo(m, "d", unit="unit", time="t", shifts=[-1, -2, -3])   # leads
+c  = s.calibrate(m, "d", outcomes=[f"z{k}" for k in range(1, 31)])
 c.calibrated      # coef, se, p, ci
 ```
 
-- **`placebo`** shifts each unit's treatment path along `time` and adds the shifted column
-  next to the real one. Shift −k is a lead, k periods early. Past the panel's ends, a path
-  is held at its end value; the result counts these held values per shift.
-- **`calibrate`** collects controls from:
-  - `outcomes=`: outcomes the treatment can't affect, fitted in one model;
-  - `placebos=`: each shift of a `placebo` result;
-  - `controls=`: `(name, coef, se)` estimates made elsewhere.
+**Placebo dates.** `placebo` shifts each unit's treatment path along `time` and adds the
+shifted column next to the real one. Shift −k is a lead, k periods early. Past the panel's
+ends, a path is held at its end value; the result counts these held values per shift. In the
+synthetic panel at 8 million rows (200 × 2,000 × 20), all three leads pick up the pre-trend:
 
-  It fits bias ~ N(μ, τ²), with each control b_i ~ N(μ, τ² + se_i²).
-- **The headline result** keeps the estimate and widens its SE to sqrt(se² + τ²). The
-  summary also shows an estimate shifted by −μ; to make that the headline, pass
-  `shift=True`. Shifting assumes the treatment carries the controls' average bias.
+```
+placebo dates: m1, d shifted along t within 400,000 unit units, added next to d (CRV1)
+  y: d 0.0455768 (se 0.002251)
+    shift -1: 0.00766819 (se 0.002239, t 3.42); 400,000 unit-times held at the end value
+    shift -2: 0.00673426 (se 0.001948, t 3.46); 800,000 unit-times held at the end value
+    shift -3: 0.00715737 (se 0.001973, t 3.63); 1,200,000 unit-times held at the end value
+```
+
+At 2 million rows only one of the three is significant. Leads are a test that something is
+wrong, but they measure the pre-trend, not the bias in the estimate, and three are too few
+to calibrate on.
+
+**Calibration.** `calibrate` collects controls from:
+- `outcomes=`: outcomes the treatment can't affect, fitted in one model;
+- `placebos=`: each shift of a `placebo` result;
+- `controls=`: `(name, coef, se)` estimates made elsewhere.
+
+It fits the bias as N(μ, τ²), with each control b_i ~ N(μ, τ² + se_i²). On the 30
+negative-control outcomes at 2 million rows:
+
+```
+negative-control calibration (Schuemie et al. 2014): m1, d; 30 controls
+  systematic error: mu 0.02354 (se 0.00174), tau 0.008979; test of tau = 0: p = 9.23e-35
+  as fitted:         0.0444689 (se 0.003195), p = 4.76e-44, 95% CI [0.03821, 0.05073]
+  calibrated, shifted by mu, widened: 0.0209309 (se 0.009531), p = 0.0281, 95% CI [0.002251, 0.03961]
+  (alternative) widened by tau:      0.0444689 (se 0.009531), p = 3.07e-06, 95% CI [0.02579, 0.06315]
+  note: the controls are biased on average (mu / se = 13.5); the widened interval ignores that bias
+```
+
+**Reading it.** The true bias is 0.0238; the controls estimate it as μ = 0.0235. The headline
+subtracts μ and widens the SE to sqrt(se² + τ²), giving 0.021 against a true effect of 0.02,
+with an interval that covers it. The alternative only widens: it keeps 0.044 and still
+excludes 0.02, because adding spread cannot absorb a bias that has a consistent sign. The
+note flags this.
+
+The same calibration across sizes:
+
+| Rows | As fitted, 95% CI | Shifted (headline) | Widened only |
+|---|---|---|---|
+| 200,000 | [0.016, 0.048] | [−0.020, 0.033] ✓ | [0.005, 0.059] ✓ |
+| 2,000,000 | [0.038, 0.051] ✗ | [0.002, 0.040] ✓ | [0.026, 0.063] ✗ |
+| 8,000,000 | [0.041, 0.050] ✗ | [0.004, 0.040] ✓ | [0.028, 0.063] ✗ |
+
+The calibrated SE stays near 0.009 from 2 to 8 million rows: once N is large, τ, not
+sampling, sets the precision.
+
+**Choices and limits.**
+- **Shifting** assumes the treatment carries the controls' average bias. Here it does by
+  construction (its loading is the controls' mean). If the treatment is more exposed to the
+  confounder than the typical control, shifting under-corrects, but widening alone is worse.
+  `shift=False` makes the widened-only version the headline. That is right only when the
+  controls' biases centre on zero, and dfeols warns when μ is clearly nonzero.
+- **Controls must share the outcome's scale and its confounding.** In Parsons, the only
+  candidates are the pitch situation before the call (`top`, `score_adv`, `inning`). They are
+  balance checks on different scales, not negative controls for strike calls: calibrating on
+  them gives τ = 0.044, 23 times the SE, which says nothing about bias in strike calls.
+  Real data need outcomes of the same kind as `y`: other rates, other years' outcomes, or
+  outcomes measured before the treatment could act.
 - **With fewer than 20 controls**, μ and τ are poorly determined. dfeols warns but does
-  not refuse.
+  not refuse. Their own uncertainty is not carried into the calibrated SE.
 
 ## Design-based standard errors
 
-With a large sample drawn from a population, or the whole population, sampling uncertainty
-may be close to zero. Abadie, Athey, Imbens and Wooldridge (2020, Econometrica 88(1)) treat
-the uncertainty as coming from assignment of the causes instead:
+When the sample is a large share of the population, or the whole of it, sampling uncertainty
+is close to zero. Abadie, Athey, Imbens and Wooldridge (2020, Econometrica 88(1)) treat the
+uncertainty as coming from assignment of the causes instead:
 
 ```python
-m = s.fit("y ~ d + x", vcov=["hetero", "causal_sample", "causal", "descriptive"],
-          treatments="d", attributes="region^year", sample_share=0.05)
+m = s.fit("strike ~ upm + i(count) + i(inning) + top + score_adv",
+          vcov=["hetero", "CRV1", "causal_sample", "causal", "descriptive"],
+          cluster="umpire", treatments="upm", attributes="pitcher_race", sample_share=1.0)
 s.refit(m, vcov="causal", sample_share=0.3)   # reuses treatments and attributes
 ```
 
@@ -162,13 +279,39 @@ s.refit(m, vcov="causal", sample_share=0.3)   # reuses treatments and attributes
   both at ρ = 0, .25, .5, .75 and 1. That range is the most the design-based view can move
   the SE.
 
+On Parsons (`upm` coefficient 0.00206, hetero SE 0.001792, CRV1 by umpire 0.001992):
+
+```
+Design-based (AAIW 2020): treatments upm; attributes pitcher_race, 3 strata; sample share 1
+  only the treatments' entries are design-based; the others are as computed
+  SE of upm (strike) by sample share:
+    share                 0      0.25       0.5      0.75         1
+    causal         0.001792  0.001792  0.001792  0.001792  0.001792
+    descriptive    0.001792  0.001552  0.001267 0.0008959         0
+```
+
+**Reading it.**
+- **causal_sample equals hetero** to 9 digits with pitcher-race strata, and within 0.1%
+  with 1,175 pitcher or 102 umpire strata. Demeaning within strata narrows the SE only by
+  the variation of the effect across strata, and here the effect of `upm` is too small
+  relative to the noise in a 0/1 outcome for that to matter. So the causal SE is the robust
+  SE at every ρ.
+- **descriptive falls to zero at ρ = 1.** If the question is how strike rates differed
+  between matched and unmatched pitches in 2004–06, and the data hold all of them, there is
+  nothing left to estimate: the difference is a fact about those pitches. If the question
+  is causal (would changing the umpire's race change the call?), the causal row applies,
+  and it does not shrink.
+- **The choice of ρ is the decision.** Treat 2004–06 as a sample from many seasons (ρ near
+  0) and every row agrees with hetero.
+
 **Limits, from the paper:**
 - Assignment must be independent across rows. When it is clustered, use CRV1 or CCV.
 - `attributes=` should be coarse, for example `region^year` rather than unit. Small strata
   soak up the scores' variance and make the SE too small (a one-row stratum's score
   demeans to zero); dfeols warns about one-row strata.
-- The strata should be among the model's own attributes, meaning spanned by its FEs. Other
-  strata fall outside the paper, and dfeols warns.
+- The strata should be among the model's own attributes, meaning spanned by its FEs (an FE's
+  own column, as `attributes="pitcher"`, is). Other strata fall outside the paper, and
+  dfeols warns.
 - OLS and unweighted only.
 
 ## Causal cluster variance (CCV)
@@ -178,8 +321,8 @@ robust SEs too narrow. Eq. 20 of AAIW (2023) blends them for the fixed-effects e
 with a binary treatment:
 
 ```python
-m = s.fit("y ~ d", vcov=["CCV", "hetero", "CRV1"], cluster="state",
-          treatments="d", cluster_share=0.5)
+m = s.fit("strike ~ upm", vcov=["CCV", "hetero", "CRV1"], cluster="umpire",
+          treatments="upm", cluster_share=1.0)
 ```
 
 The blend is V = λ · CRV1 + (1 − λ) · hetero, with λ = 1 − q · (mean g)² / mean(g²):
@@ -189,21 +332,37 @@ The blend is V = λ · CRV1 + (1 − λ) · hetero, with λ = 1 − q · (mean g
 - g is each cluster's treated share times its control share.
 
 With all clusters sampled and a common assignment rate, CCV is close to hetero. As q falls,
-it approaches CRV1. The summary shows λ and the SE at q = 0, .25, .5, .75 and 1:
+it approaches CRV1. The summary shows λ and the SE at q = 0, .25, .5, .75 and 1.
+
+On Parsons, in the paper's own setup (the umpire FE alone, `upm` the only regressor), with
+q = 1 because the 102 umpires are essentially all MLB umpires of those seasons:
 
 ```
-CCV (AAIW 2023, eq. 20): treatment d, cluster st; 30 of 30 clusters have treated and
-  control rows; cluster share 0.5, lambda 0.5127 on CRV1
-  SE of d (y) by cluster share:
+CCV (AAIW 2023, eq. 20): treatment upm, cluster umpire; 102 of 102 clusters have treated and control rows; cluster share 1, lambda 0.04707 on CRV1
+  only upm's entries have the paper's meaning; the others blend CRV1 and hetero alike
+  SE of upm (strike) by cluster share:
     share            0      0.25       0.5      0.75         1
-    lambda           1     0.756     0.513     0.269    0.0254
-    CCV         0.1925    0.1695    0.1427    0.1096   0.06051
+    lambda           1     0.762     0.524     0.285    0.0471
+    CCV      0.0007771 0.0007837 0.0007903 0.0007968 0.0008033
+```
+
+**Reading it.** Umpires' treated shares are similar enough (mean g² close to (mean g)²) that
+at q = 1 almost all weight goes to hetero: λ = 0.047. Here CRV1 by umpire is no wider than
+hetero to begin with (0.00078 against 0.00080), so the choice hardly matters. In the full
+Table 3 col. 8 model, CRV1 is 11% wider than hetero (0.00199 against 0.00179), and CCV at
+q = 1 gives 0.00180, essentially hetero. The same conclusion as the permutation test,
+reached differently: clustering by umpire is not needed for `upm`. That model has pitcher
+FEs and controls, which fall outside the paper, and dfeols says so:
+
+```
+  note: FEs pitcher + umpire: AAIW (2023)'s estimator has the umpire FE alone; outside the paper
+  note: regressors besides upm (count::1, ..., top, score_adv): outside the paper
 ```
 
 **When dfeols refuses or warns:**
 - It refuses a treatment that isn't 0/1, more than one treatment, two-way clustering, and
   a treatment that is constant within every cluster (the estimator is undefined there; use
-  `cluster_diagnostic` to see this first).
+  `cluster_diagnostic` to see this first, as with umpire^pitcher above).
 - The paper covers the cluster's FE alone, with the treatment as the only regressor and no
   weights. Anything else runs, but with a warning that it is outside the paper.
 
