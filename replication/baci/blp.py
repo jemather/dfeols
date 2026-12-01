@@ -26,6 +26,16 @@ applied rate in t-2, t-1 and t:
          t-1 and t
   flags  any over t-2..t: filled, within, na_lines, unknown_group, blp_drop (BLP's missing-rate
          rule, Appendix A), intra_eu (t-1 or t)
+Replication options (Ted 2026-12-01; docs/tariff_panel_plan.md 'The rest of the gap'):
+  --rules blp  BLP's code (openICPSR 182781, d07/r01), which the default skips: mfn_b = applied
+         equals MFN for every row, intra-EU rows included (d07 mfn_binding; AHS 0 there, so on MFN
+         terms when the EU MFN is 0); major_b = mfn_b in t and t-1 and a major partner in t or t-1;
+         major_bl = the same one year earlier (r01 instruments L.D0 ln tariff with L.iv, missing
+         then); trade_t = trade in t (d07 drops cells without it, at every horizon). major is then
+         major_b | major_bl | ~trade_t (blp.py's own flag kept as major_ours).
+  --floor F    drop flows under F (thousand USD) everywhere, majors included: BACI V202001, BLP's
+         release, lists flows of USD 1,000 and up (F = 1); V202601 keeps flows from USD 1.
+  --out-name   the output directory under --tariff (default blp).
 Positive trade in t is not required (only y0 needs it). A rate in t for a row with no trade in
 t comes from panel/mfn and panel/pref as stage 4 builds it; where both exist, the two must agree
 (checked, counted in the summary).
@@ -58,25 +68,30 @@ KEY = ["i", "j", "chain"]
 FLAGS = ["filled", "within", "na_lines", "unknown_group", "blp_drop"]
 
 
-def _year(tariff: Path, s: int):
-    """Flows of year s with logs, MFN-terms indicator and flags, keyed (i, j, chain)."""
+def _year(tariff: Path, s: int, floor: float = 0.0):
+    """Flows of year s (v >= floor) with logs, MFN-terms indicators and flags, keyed (i, j, chain)."""
     import polars as pl
 
     p = pl.scan_parquet(tariff / "panel" / f"y{s}.parquet")
+    if floor:
+        p = p.filter(pl.col("v") >= floor)
     lt = (1 + pl.col("applied") / 100).log()
     lm = (1 + pl.col("mfn") / 100).log()
     mfnt = ~pl.col("intra_eu") & ((pl.col("applied") - pl.col("mfn")).abs() < 1e-9)
+    mfnb = ((pl.col("applied") - pl.col("mfn")).abs() < 1e-9).fill_null(False)  # --rules blp (intra-EU included)
     return p.select(
         "i", "j", "chain", "k", hs4=pl.col("k") // 100, lv=pl.col("v").log(), lt=lt, lm=lm,
-        mfnt=mfnt, intra_eu="intra_eu", **{f: pl.col(f).fill_null(False) for f in FLAGS},
+        mfnt=mfnt, mfnb=mfnb, intra_eu="intra_eu", **{f: pl.col(f).fill_null(False) for f in FLAGS},
     )  # fmt: skip
 
 
-def _majors(tariff: Path, s: int):
-    """(i, j) and (i, j, hs4) pairs where i is one of j's top-10 exporters in s."""
+def _majors(tariff: Path, s: int, floor: float = 0.0):
+    """(i, j) and (i, j, hs4) pairs where i is one of j's top-10 exporters in s (flows v >= floor)."""
     import polars as pl
 
     p = pl.scan_parquet(tariff / "panel" / f"y{s}.parquet").select("i", "j", "v", hs4=pl.col("k") // 100)
+    if floor:
+        p = p.filter(pl.col("v") >= floor)
     # ties broken by the lower exporter code, so the top 10 is deterministic
     top = lambda by: pl.int_range(pl.len()).over(by) < TOP  # noqa: E731
     agg = (p.group_by("j", "i").agg(pl.col("v").sum()).sort(["j", "v", "i"], descending=[False, True, False])
@@ -121,6 +136,7 @@ def _rate_t(tariff: Path, t: int, keys, levels: bool = False):
         "i", "j", "chain", hs4=pl.col("k") // 100,
         lt=(1 + pl.col("applied") / 100).log(), lm=(1 + pl.col("mfn") / 100).log(),
         mfnt=~pl.col("intra_eu") & ((pl.col("applied") - pl.col("mfn")).abs() < 1e-9),
+        mfnb=((pl.col("applied") - pl.col("mfn")).abs() < 1e-9).fill_null(False),
         intra_eu="intra_eu", **flags,
     )  # fmt: skip
 
@@ -133,20 +149,20 @@ def _nomen(tariff: Path, s: int):
     return m.select("j", nom=(in_force(s) - pl.col("lag")).cast(pl.Int8)).collect()
 
 
-def year(t: int, tariff: str, out: str, threads: int) -> dict:
+def year(t: int, tariff: str, out: str, threads: int, rules: str = "ours", floor: float = 0.0) -> dict:
     os.environ["POLARS_MAX_THREADS"] = str(threads)
     import polars as pl
 
     t0 = time.time()
     tariff, out = Path(tariff), Path(out)
     s: dict = {"t": t}
-    p2 = _year(tariff, t - 2).filter(pl.col("chain").is_not_null() & pl.col("lt").is_not_null()).collect()
-    p1 = _year(tariff, t - 1).filter(pl.col("chain").is_not_null() & pl.col("lt").is_not_null()).collect()
-    b = p1.join(p2.select(*KEY, "lv", "lt", "lm", "mfnt", *FLAGS), on=KEY, suffix="_2")
+    p2 = _year(tariff, t - 2, floor).filter(pl.col("chain").is_not_null() & pl.col("lt").is_not_null()).collect()
+    p1 = _year(tariff, t - 1, floor).filter(pl.col("chain").is_not_null() & pl.col("lt").is_not_null()).collect()
+    b = p1.join(p2.select(*KEY, "hs4", "lv", "lt", "lm", "mfnt", "mfnb", *FLAGS), on=KEY, suffix="_2")
     s["rows_t1_t2"] = b.height
     # rate in t: from the tariff files for every key, checked against the flow panel where t has trade
     r = _rate_t(tariff, t, b.select(KEY))
-    p0 = _year(tariff, t).filter(pl.col("chain").is_not_null()).collect()
+    p0 = _year(tariff, t, floor).filter(pl.col("chain").is_not_null()).collect()
     chk = r.join(p0.select(*KEY, lt0="lt", mfnt0="mfnt"), on=KEY)
     s["rate_t_checked"] = chk.height
     bad = (((pl.col("lt") - pl.col("lt0")).abs() > 1e-12).fill_null(False)
@@ -158,10 +174,13 @@ def year(t: int, tariff: str, out: str, threads: int) -> dict:
 
     # (2.6) major partners in t-1 and t
     keep = []
-    for lag, (agg, h4), hs in ((1, _majors(tariff, t - 1), "hs4"), (0, _majors(tariff, t), "hs4_0")):
+    lags = ((2, "hs4_2"), (1, "hs4"), (0, "hs4_0")) if rules == "blp" else ((1, "hs4"), (0, "hs4_0"))
+    for lag, hs in lags:
+        agg, h4 = _majors(tariff, t - lag, floor)
         b = (b.join(agg.with_columns(**{f"ma{lag}": pl.lit(True)}), on=["i", "j"], how="left")
              .join(h4.rename({"hs4": hs}).with_columns(**{f"mh{lag}": pl.lit(True)}), on=["i", "j", hs], how="left"))  # fmt: skip
-        keep += [f"ma{lag}", f"mh{lag}"]
+        if lag < 2:
+            keep += [f"ma{lag}", f"mh{lag}"]
     mfn2 = pl.col("mfnt_0") & pl.col("mfnt")
     b = b.with_columns(
         z=pl.when(mfn2).then(pl.col("lm_0") - pl.col("lm")).otherwise(0.0),
@@ -204,17 +223,27 @@ def year(t: int, tariff: str, out: str, threads: int) -> dict:
         if th > LAST_YEAR:
             b = b.with_columns(**{f"y{h}": pl.lit(None, pl.Float64), **({} if h == 0 else {f"x{h}": pl.lit(None, pl.Float64)})})
             continue
-        ph = _year(tariff, th).filter(pl.col("chain").is_not_null()).select(*KEY, lvh="lv", lth="lt").collect()
+        ph = _year(tariff, th, floor).filter(pl.col("chain").is_not_null()).select(*KEY, lvh="lv", lth="lt").collect()
         b = b.join(ph, on=KEY, how="left").with_columns(
             **{f"y{h}": pl.col("lvh") - pl.col("lv")},
             **({} if h == 0 else {f"x{h}": pl.col("lth") - pl.col("lt")}),
         ).drop("lvh", "lth")  # fmt: skip
+    rule_cols = []
+    if rules == "blp":
+        mj = lambda lag: pl.col(f"ma{lag}").fill_null(False) | pl.col(f"mh{lag}").fill_null(False)  # noqa: E731
+        b = b.with_columns(
+            major_b=pl.col("mfnb_0").fill_null(False) & pl.col("mfnb") & (mj(0) | mj(1)),
+            major_bl=pl.col("mfnb") & pl.col("mfnb_2") & (mj(1) | mj(2)),
+            trade_t=pl.col("y0").is_not_null(),
+            major_ours=pl.col("major"),
+        ).with_columns(major=pl.col("major_b") | pl.col("major_bl") | ~pl.col("trade_t"))
+        rule_cols = ["major_ours", "major_b", "major_bl", "trade_t"]
     b = b.with_columns(
         t=pl.lit(t, pl.Int16), hs4=pl.col("hs4_0").cast(pl.Int32),
         ijc=(pl.col("i").cast(pl.Int64) * 1000 + pl.col("j")) * 100_000 + pl.col("chain"),
     )  # fmt: skip
     cols = ["t", "i", "j", "chain", "hs4", "ijc", *[f"y{h}" for h in H], "x0", *[f"x{h}" for h in H if h],
-            "dlv_l", "dlt_l", "z", "z_l", "mfn_tt", "major", "intra_eu", "nom_switch", "pcov_h", "rta_both", *FLAGS]  # fmt: skip
+            "dlv_l", "dlt_l", "z", "z_l", "mfn_tt", "major", "intra_eu", "nom_switch", "pcov_h", "rta_both", *FLAGS, *rule_cols]  # fmt: skip
     b = b.select(cols).sort("hs4", "i", "j", "chain")
     b.write_parquet(out / f"y{t}.parquet", compression="zstd", statistics=True)
     s.update(
@@ -236,15 +265,18 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--years", type=int, nargs="*")
+    ap.add_argument("--rules", choices=["ours", "blp"], default="ours")
+    ap.add_argument("--floor", type=float, default=0.0, help="drop flows under this (thousand USD); BLP's BACI: 1")
+    ap.add_argument("--out-name", default="blp")
     a = ap.parse_args()
-    out = a.tariff / "blp"
+    out = a.tariff / a.out_name
     out.mkdir(exist_ok=True)
-    summf = a.tariff / "blp_summary.json"
+    summf = a.tariff / f"{a.out_name}_summary.json"
     summ = json.loads(summf.read_text()) if summf.exists() else {"years": {}}
     t0 = time.time()
     years = a.years or list(range(FIRST, LAST_TARIFF + 1))
     with ProcessPoolExecutor(a.workers, mp_context=get_context("spawn")) as ex:
-        futs = [ex.submit(year, t, str(a.tariff), str(out), a.threads) for t in years]
+        futs = [ex.submit(year, t, str(a.tariff), str(out), a.threads, a.rules, a.floor) for t in years]
         for f in as_completed(futs):
             s = f.result()
             summ["years"][str(s["t"])] = s
