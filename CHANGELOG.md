@@ -186,6 +186,11 @@ break the API).
 
 ### Changed
 
+- pyfixest is no longer a dependency, only the `compare` extra (also in `test`). dfeols
+  never needed it to fit: demeaning is its own (one-way, exact two-way, and fixest's
+  algorithm in `demean_fx`); pyfixest served `dfeols bench`'s baseline, which now skips
+  with a warning without it, and `DFEOLS_DEMEAN=pyfixest`, which falls back to NumPy. A
+  fresh install loses 42 packages (seaborn, matplotlib, maketables, ...).
 - Progress output is quieter on long runs. By default (`dfeols.set_verbosity(1)`, or
   `DFEOLS_VERBOSITY=1`) the log gets a line when the stage, CG step or worker state changes,
   and otherwise once the stage has moved 5% or 10 minutes have passed, whichever comes first.

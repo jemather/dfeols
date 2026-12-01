@@ -69,7 +69,8 @@ def _constraints() -> str:
 
 def _extras() -> list[str]:
     """dfeols's extras whose packages are all in this venv (`dask` on a cluster), so the
-    branch's venv gets them too. Test, docs and dev tooling aren't carried over."""
+    branch's venv gets them too. Test, docs and dev tooling and pyfixest (`compare`) aren't
+    carried over."""
     import importlib.metadata as md
 
     try:
@@ -83,7 +84,7 @@ def _extras() -> list[str]:
             need.setdefault(m.group(1), []).append(re.match(r"[A-Za-z0-9_.\-]+", r).group(0))
     have = []
     for extra, pkgs in need.items():
-        if extra in ("test", "docs", "dev"):
+        if extra in ("test", "docs", "dev", "compare"):
             continue
         try:
             for name in pkgs:

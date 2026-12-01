@@ -118,7 +118,12 @@ def eta_and_workers(workdir: Path) -> dict:
 
 
 def pyfixest_baseline(raw: Path, spec: dict, res) -> dict:
-    import pyfixest as pf
+    try:
+        import pyfixest as pf
+    except ImportError:
+        logging.getLogger("dfeols").warning(
+            "baseline: pyfixest isn't installed (pip install 'dfeols[compare]'); skipped")
+        return {}
 
     pdf = pl.read_parquet(str(raw / "*.parquet")).to_pandas()
     t = time.perf_counter()

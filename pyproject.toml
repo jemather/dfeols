@@ -41,8 +41,7 @@ dependencies = [
   "polars>=1.37,<3",
   "pandas>=2.0",
   "pyarrow>=14",
-  "pyfixest>=0.50.1,<1",
-  # demean_fx (fixest's demeaning for 3+ FEs) is numba-compiled; pyfixest lists numba only as an extra
+  # demean_fx (fixest's demeaning for 3+ FEs) is numba-compiled
   "numba>=0.58",
   "psutil>=5.9",
   # estimation records (reader, writer, validator, schemas). Capped below the next minor
@@ -57,7 +56,10 @@ dask = ["dask>=2024.1", "distributed>=2024.1", "dask-jobqueue>=0.8"]
 estrec = ["jsonschema>=4.18"]
 # AMG block solves for plan C's preconditioner on large sparse crossing-FE components
 amg = ["pyamg>=5"]
-test = ["pytest>=7", "pytest-xdist>=3", "jsonschema>=4.18", "threadpoolctl>=3"]
+# pyfixest, for comparisons only: `dfeols bench`'s baseline, DFEOLS_DEMEAN=pyfixest, and the
+# tests that check dfeols against it. Not needed to fit (2026-12-01: it brought 42 packages)
+compare = ["pyfixest>=0.50.1,<1"]
+test = ["pytest>=7", "pytest-xdist>=3", "jsonschema>=4.18", "threadpoolctl>=3", "pyfixest>=0.50.1,<1"]
 # the docs site (zensical build); CI pins exact versions in docs/requirements.txt
 docs = ["zensical>=0.1.2", "mkdocstrings-python>=2.0"]
 dev = ["dfeols[dask,test,amg]", "ruff>=0.6", "mypy>=1.10", "build", "twine", "pre-commit"]
