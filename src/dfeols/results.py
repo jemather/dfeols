@@ -55,6 +55,8 @@ class Result:
     options, timing, run, iv : dict
         The resolved `fit` arguments; timings by stage; sample counts and provenance; and,
         for IV fits, the estimator, instruments and first-stage statistics.
+    fixef : dict
+        With `fit(fixef=True)`: each crossing FE's values, `{fe: {y: array by level code}}`.
     """
 
     formula: str
@@ -76,6 +78,7 @@ class Result:
     terms: list = field(default_factory=list)  # every regressor, collinear ones too: {term, canonical}
     run: dict = field(default_factory=dict)  # sample counts, provenance, dfeols facts (record.run_info)
     iv: dict = field(default_factory=dict)  # IV: estimator, endogenous, instruments, first_stage
+    fixef: dict = field(default_factory=dict)  # fit(fixef=True): {crossing fe: {y: values by level code}}
 
     def coef(self, y: str | None = None) -> np.ndarray:
         """Coefficients for outcome `y` (default the first), in `coefnames` order."""
@@ -198,8 +201,12 @@ class Result:
                 k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in o.items() if k != "vcov"
             }
             outs[y]["vcov"] = {t: {"V": V.tolist(), "df_t": float(df)} for t, (V, df) in o["vcov"].items()}
-        d = {k: v for k, v in self.__dict__.items() if k != "outcomes"}
+        d = {k: v for k, v in self.__dict__.items() if k not in ("outcomes", "fixef")}
         d["outcomes"] = outs
+        d["fixef"] = {  # NaN (a level with no rows) as null: strict JSON
+            fe: {y: [None if np.isnan(x) else float(x) for x in np.asarray(v)] for y, v in ys.items()}
+            for fe, ys in (getattr(self, "fixef", None) or {}).items()
+        }
         return d
 
     def save(self, path) -> None:
@@ -213,6 +220,10 @@ class Result:
         for o in d["outcomes"].values():
             o["coef"] = np.array(o["coef"])
             o["vcov"] = {t: (np.array(v["V"]), v["df_t"]) for t, v in o["vcov"].items()}
+        d["fixef"] = {
+            fe: {y: np.array(v, dtype=np.float64) for y, v in ys.items()}
+            for fe, ys in d.get("fixef", {}).items()
+        }
         return cls(**d)
 
 
