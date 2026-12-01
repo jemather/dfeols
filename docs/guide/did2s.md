@@ -29,6 +29,14 @@ residualised: an always-treated unit, or a unit whose one untreated row stage 1 
 singleton. The same goes for a row whose period has no untreated row. These rows are left out of
 stage 2 and counted in `r.run["n_not_identified"]`, as Stata's `e(N_noid)`.
 
+Rows can also fail for a subtler reason: their unit and period both have stage-1 rows, but in
+different connected components of the stage-1 FE graph (fine time FEs such as specialty x state
+x year can split it). There, alpha + lambda is fixed only by each component's arbitrary
+normalisation, so these rows are dropped too, and counted in `run["n_cross_component"]` as part
+of `n_not_identified`. One extra pass over the shards finds the components (`fe_components`
+in `run["did2s"]`). With two FEs the test is exact; with three or more it is necessary but not
+sufficient.
+
 ## How it runs
 
 Stage 1 is a normal fit: its singleton passes, then two rounds. The second round also writes

@@ -208,6 +208,7 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
             plan_s1=replace(plan, predict_keep=(ROW,), cache_dir=None),
             present=np.concatenate([np.asarray(p, bool) for p in acc["gpresent"]]),
         )
+        spec["comp"] = held["comp"] = _components(executor, prog, ds, rows, spec)
         out = _run_pass(
             executor, prog, ds, rows, spec, "rhs", None, "did2s_rhs", "did2s Gamma right-hand side"
         )
@@ -237,6 +238,10 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
 
     spec = dict(base, plan=replace(plan1, subset=None, predict_keep=(ROW,), cache_dir=None), lam=lam,
                 beta1=beta1, want_c=not iterate)  # fmt: skip
+    # the stage-1 FE graph's connected components: a row whose FE levels sit in different
+    # components has alpha + lambda fixed only by each component's normalisation, so it
+    # can't be imputed (plan C computed them inside stage 1, before its CG)
+    spec["comp"] = held["comp"] if iterate else _components(executor, prog, ds, rows, spec)
 
     # ---------------- pass B: stage 2's cross-products (and, off plan C, c) ----------------
     acc = _run_pass(executor, prog, ds, rows, spec, "sums", None, "did2s_sums", "did2s stage 2 sums")
@@ -300,6 +305,7 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
     run.update(
         fit_id=str(uuid.uuid4()),
         n_not_identified=int(acc["n_noid"]),
+        n_cross_component=int(acc["n_cross"]),
         rows_read=int(acc["rows"]),
         n_clusters={cluster: G},
         did2s={
@@ -307,6 +313,7 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
             "time": time_,
             "covariates": list(plan1.colnames),
             "first_stage_fe": list(r1.fe),
+            "fe_components": int(spec["comp"].max(initial=-1)) + 1 if spec["comp"] is not None else 1,
             "stage1": {
                 "N": r1.N,
                 "N_dropped": r1.N_dropped,
@@ -389,6 +396,35 @@ def _unit_time(plan, unit, time_):
     return unit, time_
 
 
+def _components(executor, prog, ds, rows, spec) -> np.ndarray | None:
+    """Each crossing level's connected component in the stage-1 FE graph (levels joined by a
+    stage-1 row, directly or through its unit), -1 for a level with no stage-1 row; None with
+    no crossing FE (one local FE: every unit is its own component). Each shard sends a spanning
+    forest of its levels' components (at most its levels' count of edges); the coordinator
+    joins them."""
+    import scipy.sparse as sp
+    from scipy.sparse.csgraph import connected_components
+
+    plan = spec["plan"]
+    if not plan.global_fes:
+        return None
+    P = _global_layout(plan)[2]
+    acc = _run_pass(executor, prog, ds, rows, spec, "comp", None, "did2s_comp", "did2s FE components")
+    e = acc.get("edges", np.zeros((0, 2), np.int64))
+    used = np.zeros(P, bool)
+    used[acc.get("levels", np.zeros(0, np.int64))] = True
+    g = sp.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(P, P))
+    _, lab = connected_components(g, directed=False)
+    lab = np.where(used, lab, -1)
+    # dense labels over the levels in use
+    uniq, inv = np.unique(lab[used], return_inverse=True)
+    out = np.full(P, -1, np.int64)
+    out[used] = inv
+    if len(uniq) > 1:
+        log.info("did2s: the stage-1 FE graph has %s connected components", f"{len(uniq):,}")
+    return out
+
+
 def _run_pass(executor, prog, ds, rows, spec, mode, state, stage, title, cluster_local=False) -> dict:
     """One did2s pass over the shards (shard_did2s), its results summed."""
     P = _global_layout(spec["plan"])[2]
@@ -403,6 +439,10 @@ def _run_pass(executor, prog, ds, rows, spec, mode, state, stage, title, cluster
             scores.append((r.pop("codes"), r.pop("scores")))
         if "c_idx" in r:
             acc["c_lev"][r.pop("c_idx")] += r.pop("c_vals")
+        for k in ("edges", "levels"):
+            if k in r:
+                v = r.pop(k)
+                acc[k] = np.concatenate([acc[k], v]) if k in acc else v
         for c, x in r.pop("counts", {}).items():
             cs = acc["counts"]
             if isinstance(x, (int, np.integer)):
@@ -482,7 +522,7 @@ def shard_did2s(spec: dict, shard_id: int, files: list[str], mode: str, state) -
 
     # stage 1's rows (the fit's sample, singletons gone)
     s1, e1 = np.zeros(n, bool), np.zeros(n)
-    if mode == "rhs":  # stage 1 is still running: its sample from its own row filter
+    if "plan_s1" in spec:  # plan C: stage 1 is still running; its sample from its own row filter
         s1df = _prepare(spec["plan_s1"], shard_id, files)[0]
         s1[_positions(rows, s1df[ROW].to_numpy().astype(np.int64), shard_id)] = True
         imputable = np.ones(n, bool)
@@ -512,6 +552,22 @@ def shard_did2s(spec: dict, shard_id: int, files: list[str], mode: str, state) -
             alpha = np.zeros(n)
         ytil = y - xb1 - alpha - lam_r
         imputable = np.isfinite(ytil)
+
+    if mode == "comp":
+        return _shard_forest(s1, u, nu, gcodes, _global_layout(plan)[2])
+    cross = np.zeros(n, bool)
+    comp = spec.get("comp")
+    if comp is not None and gcodes:  # every FE level in one component of the stage-1 graph
+        ref = comp[gcodes[0]]
+        if u is not None:  # the unit's component: its stage-1 rows' (all one component)
+            uc = np.full(nu, -1, np.int64)
+            uc[u[s1]] = ref[s1]
+            ref = uc[u]
+        same = ref >= 0
+        for g in gcodes:
+            same &= comp[g] == ref
+        cross = imputable & ~same
+        imputable = imputable & same
 
     # stage 2's rows: complete in its variables and imputable
     x2ok = np.ones(n, bool)
@@ -563,6 +619,7 @@ def shard_did2s(spec: dict, shard_id: int, files: list[str], mode: str, state) -
             "Xty": X2.T @ (w2 * yt2),
             "n2": int(st2.sum()),
             "n_noid": int((x2ok & ~imputable).sum()),
+            "n_cross": int((x2ok & cross).sum()),
             "rows": n,
             "sumw2": float(w2.sum()),
             "sum_y": float((w2 * yt2).sum()),
@@ -595,3 +652,35 @@ def shard_did2s(spec: dict, shard_id: int, files: list[str], mode: str, state) -
     else:
         out.update(codes=uq, scores=S)
     return out
+
+
+def _shard_forest(s1, u, nu, gcodes, P) -> dict:
+    """The shard's part of the stage-1 FE graph: its crossing levels with a stage-1 row, and a
+    spanning forest joining those its rows connect (through a shared unit, or one row's levels
+    of several crossing FEs)."""
+    import scipy.sparse as sp
+    from scipy.sparse.csgraph import connected_components
+
+    g1 = [g[s1] for g in gcodes]
+    levels = np.unique(np.concatenate(g1)) if g1 else np.zeros(0, np.int64)
+    if not len(levels):
+        return {"edges": np.zeros((0, 2), np.int64), "levels": levels}
+    L = len(levels)
+    idx = [np.searchsorted(levels, g) for g in g1]
+    if u is not None:  # bipartite: units (after the L levels) to their rows' levels
+        uu = u[s1] + L
+        rows_, cols_ = np.concatenate([idx_ for idx_ in idx]), np.tile(uu, len(idx))
+        size = L + nu
+    else:  # one row's levels of several FEs
+        rows_ = np.concatenate(idx[1:]) if len(idx) > 1 else np.zeros(0, np.int64)
+        cols_ = np.tile(idx[0], len(idx) - 1) if len(idx) > 1 else np.zeros(0, np.int64)
+        size = L
+    g = sp.coo_matrix((np.ones(len(rows_)), (rows_, cols_)), shape=(size, size))
+    _, lab = connected_components(g, directed=False)
+    lab = lab[:L]
+    # each level to its component's first level: at most L edges
+    first = np.full(lab.max() + 1, -1, np.int64)
+    order = np.arange(L)[::-1]
+    first[lab[order]] = order
+    edges = np.column_stack([levels, levels[first[lab]]])
+    return {"edges": edges[edges[:, 0] != edges[:, 1]], "levels": levels}

@@ -68,6 +68,16 @@ def _exact(pdf, x2, cluster, weights=None, covs=()):
             break
         s1 &= ~drop
     imp = np.isin(unit, unit[s1]) & np.isin(time, time[s1])
+    # unit and period in one connected component of the stage-1 graph: else alpha + lambda is
+    # fixed only by each component's normalisation
+    import scipy.sparse as sp
+    from scipy.sparse.csgraph import connected_components
+
+    uc, tc = pd.factorize(unit)[0], pd.factorize(time)[0]
+    U, T = uc.max() + 1, tc.max() + 1
+    g = sp.coo_matrix((np.ones(s1.sum()), (uc[s1], U + tc[s1])), shape=(U + T, U + T))
+    lab = connected_components(g, directed=False)[1]
+    imp &= lab[uc] == lab[U + tc]
     pdf, x2, s1 = pdf[imp], np.asarray(x2, float)[imp], s1[imp]
     x2 = x2[:, np.abs(x2).sum(0) > 0]  # event times with no row left: dropped (collinear), as fixest
     n = len(pdf)
@@ -88,6 +98,16 @@ def _exact(pdf, x2, cluster, weights=None, covs=()):
     S = np.zeros((cl.max() + 1, x2.shape[1]))
     np.add.at(S, cl, s)
     return b, B @ (S.T @ S) @ B, n, int((~imp).sum())
+
+
+def _split_panel(seed=13, n_units=200, periods=10):
+    """Two groups of units whose untreated rows use disjoint period codes (two components of
+    the stage-1 graph), and treated rows of some units coded with the other group's periods:
+    their unit and period are both estimated, but in different components."""
+    df = _panel(seed=seed, n_units=n_units, periods=periods)
+    grp = pl.col("unit") % 2
+    swap = (pl.col("D") == 1) & (pl.col("unit") % 5 == 0)
+    return df.with_columns(time=pl.when(swap).then(1 - grp).otherwise(grp) * 100 + pl.col("time"))
 
 
 def _x2(pdf, second):
@@ -237,6 +257,20 @@ def test_no_fe_nested_in_partition(crossing_fe, tmp_path):
     r = dfeols.did2s(ds, "y", "~ 0 | unit + time", "~ D", "D", "state", crossing_fe=crossing_fe,
                      iter_tol=1e-13, workdir=str(tmp_path / "r"), log_every=1e9)  # fmt: skip
     _check(r, df.to_pandas(), "~ 0 | unit + time", "~ D", "state", None, rtol=1e-8)
+
+
+@pytest.mark.parametrize("crossing_fe", ["auto", "dense", "iterate"])
+def test_disconnected_components(crossing_fe, tmp_path):
+    """Rows whose unit and period sit in different components of the stage-1 FE graph can't be
+    imputed (D9 R0 with spec^state^year: 1,497 components, 126 such rows; CG stalled on them):
+    dropped and counted, on every crossing-FE path."""
+    df = _split_panel()
+    ds = _prep(df, tmp_path / "sh")
+    r = dfeols.did2s(ds, "y", "~ 0 | unit + time", "~ D", "D", "unit", crossing_fe=crossing_fe,
+                     iter_tol=1e-13, workdir=str(tmp_path / "r"), log_every=1e9)  # fmt: skip
+    assert r.run["n_cross_component"] > 0
+    assert r.run["did2s"]["fe_components"] == 2
+    _check(r, df.to_pandas(), "~ 0 | unit + time", "~ D", "unit", None, rtol=1e-8)
 
 
 def test_errors(balanced, tmp_path):

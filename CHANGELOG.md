@@ -18,6 +18,10 @@ break the API).
   path: on conjugate gradient, Gamma's right-hand side joins stage 1's CG run as extra columns
   (one pass before it; `fit(_cg_rhs=)`). Writes an estrec record claiming inference/0.1,
   did/0.1 and did2s/0.1 (two_stage_gmm vcov, ssc none, event/simple rows, n_not_identified).
+  Rows whose unit and period sit in different connected components of the stage-1 FE graph
+  are not identified either (their alpha + lambda depends on each component's normalisation;
+  fine time FEs split the graph, as on D9 with spec^state^year, where CG stalled on them):
+  dropped and counted (`run["n_cross_component"]`), the components found in one extra pass.
   Not yet: several local FEs, two-way clustering.
 - `fit(fixef=True)`: the crossing FEs' values per level in `Result.fixef` (dense, sparse and
   CG paths; NaN for a level with no rows). Saved with the result.
