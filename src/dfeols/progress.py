@@ -647,6 +647,7 @@ def milestone(snap: dict, now: float) -> dict:
         # a CG step is a short pass and there may be hundreds: the steps are one stage for
         # printed rows, which come when the residual reaches a new power of ten (Progress.mark)
         "stage": "cg" if stage_kind(cur["stage"]) == "cg" else cur["stage"],
+        "step": cur["stage"],  # the CG step itself: a row per step once MIN_GAP_S has passed
         "state": state,
         "pct": float(cur["pct_rows"]),
         "note": mark if mark is not None else (snap.get("note") or ""),
@@ -657,8 +658,8 @@ def milestone(snap: dict, now: float) -> dict:
 
 def milestone_due(m: dict, last: dict | None, now: float) -> bool:
     """A printed line is due: the first, a new stage, state or note, LOG_PCT% more of the
-    stage's rows since the last line (once MIN_GAP_S has passed), or HEARTBEAT_S seconds
-    since it."""
+    stage's rows since the last line (once MIN_GAP_S has passed), a new CG step (once
+    MIN_GAP_S has passed), or HEARTBEAT_S seconds since it."""
     since = now - last["t"] if last is not None else 0.0
     return (
         last is None
@@ -666,6 +667,9 @@ def milestone_due(m: dict, last: dict | None, now: float) -> bool:
         # the CG steps left are first estimated (step 3): the first total time left
         or (m["stage"] == "cg" and m.get("known") and not last.get("known"))
         or (m["stage"] != "cg" and m["pct"] - last["pct"] >= LOG_PCT and since >= MIN_GAP_S)
+        # steps of a minute or more get a row each, short ones about a row a minute (Ted
+        # 2026-12-01: a 30-step solve of 65 s steps showed a row every 2 to 6 minutes)
+        or (m["stage"] == "cg" and m.get("step") != last.get("step") and since >= MIN_GAP_S)
         or since >= HEARTBEAT_S  # all count from the last line printed: whichever comes first
     )
 

@@ -53,7 +53,8 @@ printed when a stage starts, every 5% of its rows (at least a minute apart), whe
 ends, when workers are waited for, and every 10 minutes; in between, the live line (the
 file's last line) moves. CG steps are short and may number hundreds, so they are one stage
 for this: a row when the residual reaches a new power of ten (and when the steps left are
-first estimated), not each step. `at 40 workers` is the stage's time left had all the
+first estimated), and a row at a new step once a minute has passed since the last row, so
+steps of a minute or more get a row each and shorter ones about one a minute. `at 40 workers` is the stage's time left had all the
 workers come. Per-pass details (late tasks copied to another worker, the combines that sum
 the parts) are debug lines; the fit's `done in` line gives the late-task total. The cluster's
 "a worker has waited N min in the queue" line prints the first time and then at most every

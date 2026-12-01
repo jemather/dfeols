@@ -207,6 +207,18 @@ def test_a_short_stage_does_not_scroll():
     assert milestone_due({**m, "stage": "bread", "t": 5.0}, last, 5.0)  # a new stage still shows
 
 
+def test_a_cg_step_of_a_minute_gets_its_own_row():
+    """A new CG step prints a row once MIN_GAP_S has passed since the last, not only when the
+    residual reaches a new power of ten (65 s steps showed a row every 2 to 6 minutes)."""
+    from dfeols.progress import MIN_GAP_S, milestone_due
+
+    last = {"stage": "cg", "step": "cg4", "state": "running", "pct": 50.0, "note": "-2", "t": 0.0}
+    nxt = {**last, "step": "cg5", "pct": 0.0}
+    assert not milestone_due({**nxt, "t": 10.0}, last, 10.0)  # short steps: not each one
+    assert milestone_due({**nxt, "t": MIN_GAP_S}, last, MIN_GAP_S)
+    assert not milestone_due({**last, "pct": 90.0, "t": MIN_GAP_S}, last, MIN_GAP_S)  # same step
+
+
 def test_settle_frac_holds_the_first_times_back(tmp_path):
     """With settle_frac the first tenth of a stage shows "calibrating" (the quick shards
     come back first: fpp_eng3 m6 showed 316M rows/s at 0.4%, 7M from 15%)."""

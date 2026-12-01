@@ -119,6 +119,8 @@ break the API).
 
 ### Fixed
 
+- Progress: a CG step of a minute or more gets its own row (a new step prints a row once a minute has passed since the last), not only when the residual reaches a new power of ten; a 30-step solve of 65 s steps showed a row every 2 to 6 minutes.
+
 - Log layout (Ted, OSCER 36563673): a fit's opening lines name the data set, put the formula
   on its own line and the model's size on the next; the plan's steps are one short line each;
   the column header is printed again at each new stage (CG steps and singleton passes count
