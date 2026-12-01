@@ -3951,7 +3951,7 @@ class Session:
         outcomes=None,
         placebos=None,
         controls=None,
-        shift: bool = False,
+        shift: bool = True,
         label: str | None = None,
         timeout: float | None = None,
     ):
@@ -3960,9 +3960,11 @@ class Session:
         Negative controls are estimates whose true effect is zero; their spread beyond their
         own SEs measures systematic error. Bias ~ N(mu, tau^2) is fitted to them by maximum
         likelihood, each control b_i ~ N(mu, tau^2 + se_i^2), and the treatment's estimate is
-        reported with that error. The headline (`Calibration.calibrated`) keeps the estimate
-        and widens its SE to sqrt(se^2 + tau^2); the version that also subtracts mu (assuming
-        the treatment carries the controls' average bias) is reported beside it.
+        reported with that error. The headline (`Calibration.calibrated`) subtracts mu and
+        widens the SE to sqrt(se^2 + tau^2), assuming the treatment carries the controls'
+        average bias; the version that only widens is reported beside it. Widening alone is
+        right only when the controls' biases centre on zero: when mu is clearly nonzero the
+        summary says so, and with `shift=False` a warning does too.
 
         Parameters
         ----------
@@ -3979,7 +3981,8 @@ class Session:
         controls : list of (name, coef, se), optional
             Controls estimated elsewhere.
         shift : bool
-            Make the version that subtracts mu the headline; default False (only widen).
+            Subtract mu in the headline (default); False makes the widened-only version the
+            headline.
         label : str, optional
             Name of the negative-control outcomes' model.
         timeout : float, optional

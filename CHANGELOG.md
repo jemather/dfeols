@@ -39,8 +39,10 @@ break the API).
   lambda, q and c in `ssc`. Follows eq. (20), not the approximation in the paper's text after
   it (a Monte Carlo of the paper's setup agrees with eq. 20).
 - Docs: guide page "Inference at large N" (cluster_diagnostic, permute, placebo and calibrate,
-  the AAIW 2020 design-based SEs, CCV), with the Parsons et al. (2011) permutation as the
-  worked example; the Session reference lists permute, placebo, calibrate and
+  the AAIW 2020 design-based SEs, CCV), with why each is needed at large N and worked
+  examples run for real: Parsons et al. (2011) for the clustering diagnostic, permutation,
+  design-based SEs and CCV, and a synthetic panel with a known bias for placebo dates and
+  calibration; the Session reference lists permute, placebo, calibrate and
   cluster_diagnostic and the result classes.
 - Sessions: `Session.cluster_diagnostic(treatment, clusters=None, time=None)`, the data's
   evidence on clustered assignment (AAIW 2023): per cluster variable (or a^b), the clusters,
@@ -73,9 +75,13 @@ break the API).
   outcomes=, placebos=, controls=)` and `dfeols.calibrate`: fits bias ~ N(mu, tau^2) to the
   controls by ML (each b_i ~ N(mu, tau^2 + se_i^2)) and reports the estimate as fitted,
   shifted by mu, and only widened by tau, with p-values and intervals, plus a test of tau = 0.
-  The headline (`Calibration.calibrated`) only widens; `shift=True` makes the shifted version
-  the headline. Negative-control outcomes are fitted in one multi-outcome model. Warns below
-  20 controls.
+  The headline (`Calibration.calibrated`) is the shifted version, as in Schuemie et al.;
+  `shift=False` makes the widened-only version the headline. When mu is clearly nonzero
+  (|mu| / se(mu) above the level's z) the summary notes that the widened interval ignores the
+  controls' average bias, and with `shift=False` a warning says so (a synthetic panel with a
+  known confounding trend: the widened interval missed the true effect at 2M and 8M rows, the
+  shifted one covered it). Negative-control outcomes are fitted in one multi-outcome model.
+  Warns below 20 controls.
 
 ### Fixed
 

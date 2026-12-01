@@ -144,7 +144,7 @@ def design_task(plan, sid: int, files, parts, T: list[str], A, H, zcols: list[st
         .group_by(key.columns)
         .agg([pl.len().alias("n"), *(pl.col(n).sum() for n in cols)])
     )
-    pairs = [raw.select([*f, *zcols]).unique() for f in fes] if zcols else []
+    pairs = [raw.select(list(dict.fromkeys([*f, *zcols]))).unique() for f in fes] if zcols else []
     return {"n": df.height, "ss": ss, "cells": cells, "pairs": pairs}
 
 

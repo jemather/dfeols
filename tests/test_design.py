@@ -132,6 +132,7 @@ def test_session_design_vcovs(panel, tmp_path):
         one = s.fit("y ~ d + x", vcov=["hetero", "causal_sample"], treatments="d")
         r = s.refit(m, vcov="causal", sample_share=0.6)
         off = s.refit(m, vcov="causal_sample", attributes="g")
+        own = s.refit(m, vcov="causal_sample", attributes="unit")  # an FE's own column
         with pytest.raises(Exception, match="needs treatments"):
             s.fit("y ~ d + x", vcov="causal_sample")
         with pytest.raises(Exception, match="sample_share"):
@@ -161,6 +162,9 @@ def test_session_design_vcovs(panel, tmp_path):
     assert dz["strata"] == 4 and dz["spanned_by"] == ["unit"] and not dz["notes"]
     assert "SE of d (y) by sample share" in m.summary()
     assert any("not spanned" in n for n in off.options["design"]["notes"])
+    Du = (u[:, None] == np.arange(U)).astype(float)
+    np.testing.assert_allclose(own.vcov("y", "causal_sample"), c * bread @ delta_z(S, Du) @ bread, rtol=1e-7)
+    assert own.options["design"]["strata"] == U and "unit" in own.options["design"]["spanned_by"]
     rec = m.to_estimation()
     vc = {v["type"]: v for v in rec["structures"]["vcov"]}
     assert {"HC1", "causal_sample", "causal", "descriptive"} <= set(vc)

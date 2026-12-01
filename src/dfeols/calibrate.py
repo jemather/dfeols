@@ -9,11 +9,14 @@ systematic error of the design. Following Schuemie et al. (2014, Stat. Med. 33(2
 controls' bias is modelled as N(mu, tau^2): control i's estimate b_i ~ N(mu, tau^2 + se_i^2),
 fitted by maximum likelihood. The treatment's estimate b (se) is then reported against
 N(mu, tau^2 + se^2): calibrated p = 2 Phi(-|b - mu| / sqrt(tau^2 + se^2)), and the interval
-(b - mu) +/- z sqrt(tau^2 + se^2). Since whether to subtract mu is a choice (it assumes the
-treatment carries the controls' average bias), the headline by default only widens:
-b +/- z sqrt(tau^2 + se^2), p = 2 Phi(-|b| / sqrt(tau^2 + se^2)); `shift=True` makes the
-shifted version the headline. Both are always reported. The uncertainty of mu-hat and tau-hat
-themselves is not propagated; with few controls it is large, so fewer than MIN_CONTROLS draws a warning.
+(b - mu) +/- z sqrt(tau^2 + se^2). That is the headline (Schuemie et al.'s calibration); it
+assumes the treatment carries the controls' average bias. `shift=False` makes the headline
+only widen, b +/- z sqrt(tau^2 + se^2), p = 2 Phi(-|b| / sqrt(tau^2 + se^2)), which is right
+only when the controls' biases centre on zero: when mu is clearly nonzero (|mu| / se(mu) above
+the level's z) the widened interval ignores that bias, which the summary notes and, with the
+widened headline, warns. Both are always reported. The uncertainty of mu-hat and tau-hat
+themselves is not propagated; with few controls it is large, so fewer than MIN_CONTROLS draws a
+warning.
 """
 
 from __future__ import annotations
@@ -89,8 +92,14 @@ class Calibration:
     uncalibrated: dict = field(default_factory=dict)  # p, ci
     shifted: dict = field(default_factory=dict)  # coef - mu; se sqrt(se^2 + tau^2); p, ci
     widened: dict = field(default_factory=dict)  # coef; se sqrt(se^2 + tau^2); p, ci
-    headline: str = "widened"  # or "shifted" (calibrate(..., shift=True))
+    headline: str = "shifted"  # or "widened" (calibrate(..., shift=False))
+    mu_z: float = 0.0  # mu / se(mu): the controls' average bias, studentized
     path: str = ""
+
+    @property
+    def mu_biased(self) -> bool:
+        """mu is clearly nonzero (|mu| / se(mu) above the level's z): widening alone misses it."""
+        return abs(self.mu_z) > float(stats.norm.ppf(0.5 + self.level / 2))
 
     @property
     def calibrated(self) -> dict:
@@ -116,6 +125,11 @@ class Calibration:
         }
         other = "shifted" if self.headline == "widened" else "widened"
         lines += [f"  calibrated, {rows[self.headline]}", f"  (alternative) {rows[other]}"]
+        if self.mu_biased:
+            lines.append(
+                f"  note: the controls are biased on average (mu / se = {self.mu_z:.3g}); the widened "
+                "interval ignores that bias"
+            )
         if self.n < MIN_CONTROLS:
             lines.append(f"  note: {self.n} controls (< {MIN_CONTROLS}); mu and tau are poorly determined")
         return "\n".join(lines)
@@ -149,10 +163,10 @@ def calibrate(
     model: str = "",
     treatment: str = "",
     level: float = 0.95,
-    shift: bool = False,
+    shift: bool = True,
 ) -> Calibration:
     """Calibrate `coef` (`se`) on `controls`, a list of (name, coef, se). The headline
-    widens the SE by tau; `shift=True` also subtracts mu."""
+    subtracts mu and widens the SE by tau; `shift=False` only widens."""
     controls = [(str(n), float(b), float(s)) for n, b, s in controls]
     if not controls:
         raise ValueError("no negative controls: pass outcomes=, placebos= or controls=")
@@ -165,6 +179,13 @@ def calibrate(
         )
     z = float(stats.norm.ppf(0.5 + level / 2))
     sc = float(np.sqrt(se**2 + fit["tau"] ** 2))
+    mu_z = fit["mu"] / fit["mu_se"] if fit["mu_se"] > 0 else (0.0 if fit["mu"] == 0 else float("inf"))
+    if not shift and abs(mu_z) > z:
+        warnings.warn(
+            f"the negative controls are biased on average (mu {fit['mu']:.4g}, mu / se = {mu_z:.3g}): "
+            "the widened interval (shift=False) ignores that bias; the shifted one accounts for it",
+            stacklevel=3,
+        )
     return Calibration(
         model=model,
         treatment=treatment,
@@ -181,4 +202,5 @@ def calibrate(
         shifted=_row(float(coef) - fit["mu"], sc, z),
         widened=_row(float(coef), sc, z),
         headline="shifted" if shift else "widened",
+        mu_z=float(mu_z),
     )

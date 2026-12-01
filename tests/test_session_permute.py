@@ -15,7 +15,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 import dfeols
-from dfeols.calibrate import empirical_null
+from dfeols.calibrate import calibrate, empirical_null
 from dfeols.formula import pyfixest_tol_kwargs
 from dfeols.permute import _row_values, donors, p_value, row_split
 from dfeols.session import Session
@@ -462,6 +462,24 @@ def test_empirical_null_recovers_mu_tau():
     assert f0["tau"] < 0.02 and f0["lr_p"] > 0.01
 
 
+def test_calibrate_headline_and_bias_warning():
+    rng = np.random.default_rng(3)
+    se = np.full(30, 0.01)
+    biased = [(f"z{i}", 0.05 + 0.02 * rng.normal() + 0.01 * rng.normal(), 0.01) for i in range(30)]
+    c = calibrate(0.07, 0.01, biased)  # default: shifted headline, no warning
+    assert c.headline == "shifted" and c.calibrated is c.shifted and c.mu_biased
+    assert "biased on average" in c.summary()
+    np.testing.assert_allclose(c.mu_z, c.mu / c.mu_se)
+    with pytest.warns(UserWarning, match="biased on average"):
+        w = calibrate(0.07, 0.01, biased, shift=False)
+    assert w.headline == "widened" and w.calibrated is w.widened
+    centred = [(f"z{i}", 0.02 * rng.normal() + 0.01 * rng.normal(), s) for i, s in enumerate(se)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        u = calibrate(0.07, 0.01, centred, shift=False)
+    assert not u.mu_biased and "biased on average" not in u.summary()
+
+
 def test_calibrate_session(data, ds, tmp_path):
     with Session.start(
         "c2",
@@ -487,8 +505,8 @@ def test_calibrate_session(data, ds, tmp_path):
     f = empirical_null([x[1] for x in c.controls], [x[2] for x in c.controls])
     assert c.mu == f["mu"] and c.tau == f["tau"]
     assert c.widened["se"] >= c.se and c.shifted["coef"] == c.coef - c.mu
-    assert c.headline == "widened" and c.calibrated is c.widened
-    assert "calibrated, widened by tau" in c.summary() and "(alternative) shifted" in c.summary()
+    assert c.headline == "shifted" and c.calibrated is c.shifted
+    assert "calibrated, shifted by mu" in c.summary() and "(alternative) widened" in c.summary()
     assert "calibrated" in c.summary()
     c2 = type(c).load(c.save(tmp_path / "cal.json"))
     assert c2.tau == c.tau
