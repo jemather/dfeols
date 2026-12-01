@@ -447,6 +447,52 @@ def test_placebo_refuses_gaps(data, tmp_path_factory, tmp_path):
             s.placebo(m, "d", unit="unit", time="t", shifts=[-1])
 
 
+def _with_adopt(data):
+    """The fixture's adoption time per unit (never: far off, beyond any shift), the treatment's
+    formula's input."""
+    first = data.filter(pl.col("d") == 1).group_by("unit").agg(pl.col("t").min().alias("adopt"))
+    return data.join(first, on="unit", how="left").with_columns(pl.col("adopt").fill_null(10_000))
+
+
+def test_placebo_expression_matches_paths_and_gaps(data, tmp_path_factory, tmp_path):
+    da = _with_adopt(data)
+    # a hole inside unit 0's path (and unit 5's), which the path version refuses
+    gaps = da.filter(
+        ~(((pl.col("unit") == 0) & (pl.col("t") == 5)) | ((pl.col("unit") == 5) & (pl.col("t") == 8)))
+    )
+    shifts = [-2, -1, 3]
+    for name, df in (("bal", da), ("gap", gaps)):
+        ds2 = dfeols.prep(
+            df,
+            shard_dir=tmp_path_factory.mktemp(f"shards_{name}"),
+            partition="unit",
+            fixed_effects=["unit", "t"],
+            clusters=["unit"],
+            target_rows=400,
+        )
+        with _start(f"e{name}", ds2, tmp_path / name) as s:
+            m = s.fit("y ~ d + x", cluster="unit")
+            pe = s.placebo(m, "d", unit="unit", time="t", shifts=shifts, expression="t >= adopt")
+            with pytest.raises(Exception, match="reproduce"):
+                s.placebo(m, "d", unit="unit", time="t", shifts=[-1], expression="t >= adopt + 1")
+            with pytest.raises(Exception, match="time column"):
+                s.placebo(m, "d", unit="unit", time="t", shifts=[-1], expression="adopt < 99")
+            if name == "bal":  # the formula and the paths agree on a balanced panel
+                pp = s.placebo(m, "d", unit="unit", time="t", shifts=shifts)
+                np.testing.assert_allclose(pe.coef["y"], pp.coef["y"], rtol=1e-10)
+                np.testing.assert_allclose(pe.se["y"], pp.se["y"], rtol=1e-10)
+        assert pe.expression == "t >= adopt" and "t >= adopt at t - shift" in pe.summary()
+        assert pe.edge_cells == {}
+        t_, a_ = df["t"].to_numpy(), df["adopt"].to_numpy()
+        for i, sh in enumerate(shifts):
+            pdf = df.with_columns(dk=pl.Series((t_ - sh >= a_).astype(float))).to_pandas()
+            r = pf.feols(
+                "y ~ d + x + dk | unit + t", data=pdf, vcov={"CRV1": "unit"}, **pyfixest_tol_kwargs(1e-13)
+            )
+            np.testing.assert_allclose(pe.coef["y"][i], r.coef()["dk"], rtol=1e-6)
+            np.testing.assert_allclose(pe.se["y"][i], r.se()["dk"], rtol=1e-6)
+
+
 # ------------------------------------------------------------- calibration
 
 

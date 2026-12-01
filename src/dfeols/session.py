@@ -1469,8 +1469,7 @@ def _ccv_pass(d, design: dict, cluster: str, xs, N: int, executor, wd, label, lo
     plan = _sample_plan(spec, ds, d, ((TREAT_COL, expr),))
     by_id = {s_["id"]: s_ for s_ in ds.shards}
     tasks = [
-        (sid, max(by_id[sid]["rows"], 1), (plan, sid, ds.shard_paths(by_id[sid]), [key]))
-        for sid in d.shards
+        (sid, max(by_id[sid]["rows"], 1), (plan, sid, ds.shard_paths(by_id[sid]), [key])) for sid in d.shards
     ]
     parts = []
     prog = Progress(wd, label=label or "model", every=log_every)
@@ -3844,6 +3843,7 @@ class Session:
         unit: str,
         time: str,
         shifts=(-2, -3, -4),
+        expression: str | None = None,
         batch: int = 20,
         label: str | None = None,
         timeout: float | None = None,
@@ -3866,9 +3866,17 @@ class Session:
             The regressor to shift (declared or created), constant within (unit, time).
         unit, time : str
             Columns of the prepared data: the treatment's unit, and the time it moves along.
-            Each unit must be observed at every time from its first to its last.
+            Without `expression`, each unit must be observed at every time from its first to
+            its last.
         shifts : sequence of int
             Nonzero; default -2, -3, -4 (leads; -1 is often the reference period).
+        expression : str, optional
+            The treatment as a formula in `time` and the data's columns, as in
+            `add_variable` (staggered adoption: `"year >= entry_year"`). Shift s is then the
+            formula evaluated at `time - s` on each row: calendar arithmetic in `time`'s units,
+            exact for units with gaps in their times, no end values. The formula must
+            reproduce the treatment on the session's rows (checked) and give a value on every
+            row (code never-treated units with a far-off entry, not a null).
         batch : int
             Shifts demeaned together.
         label : str, optional
@@ -3894,6 +3902,7 @@ class Session:
             unit=unit,
             time=time,
             shifts=[int(k) for k in shifts],
+            expression=expression,
             batch=batch,
             label=label,
         )

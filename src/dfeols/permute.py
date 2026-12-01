@@ -44,7 +44,11 @@ path moved in time: shift -k puts the treatment k periods early (an event-study 
 shifted column is added to the model, next to the real treatment, so its coefficient is a
 negative control: zero absent anticipation and pre-trends. Shifts move along the sorted times
 observed in the sample (not calendar arithmetic); beyond the first or last time the path is
-held at its end value, and those cells are counted.
+held at its end value, and those cells are counted. A unit not observed at a shifted time has
+no path value there (refused). With `expression=`, the treatment as a formula in the time
+column (e.g. `year >= entry`), the shifted treatment is that formula evaluated at time - shift
+on each row (calendar arithmetic, in the time column's units): exact whatever the gaps, and no
+end values.
 """
 
 from __future__ import annotations
@@ -133,6 +137,16 @@ def placebo_columns(
     D = pz["donor"][np.where(bad, 0, u)]  # n x b
     if not n:
         V = np.zeros((0, len(names)))
+    elif pz.get("calendar"):  # placebo dates from the treatment's formula at time - shift
+        from .expr import compile as _expr
+
+        e, tc = _expr(pz["expression"]), pz["time"]
+        tv = df[tc].cast(pl.Float64)
+        cols = [
+            df.with_columns((tv - s).alias(tc)).select(e).to_series().cast(pl.Float64).to_numpy()
+            for s in pz["shift"]
+        ]
+        V = np.column_stack(cols)
     elif pz.get("attribute"):
         from .expr import compile as _expr
 
@@ -528,6 +542,7 @@ class Placebo:
     units: int
     timing: dict = field(default_factory=dict)
     path: str = ""
+    expression: str | None = None  # placebo dates from the treatment's formula at time - shift
 
     def controls(self, y: str | None = None) -> list[tuple[str, float, float]]:
         """(name, coef, se) per shift: negative controls for `calibrate`."""
@@ -539,9 +554,13 @@ class Placebo:
         ]
 
     def summary(self) -> str:
+        how = (
+            f"= {self.expression} at {self.time} - shift"
+            if self.expression
+            else f"shifted along {self.time} within {self.units:,} {self.unit} units"
+        )
         lines = [
-            f"placebo dates: {self.model}, {self.treatment} shifted along {self.time} within "
-            f"{self.units:,} {self.unit} units, added next to {self.treatment} ({self.vcov})"
+            f"placebo dates: {self.model}, {self.treatment} {how}, added next to {self.treatment} ({self.vcov})"
         ]
         for y in self.coef:
             o = self.observed[y]
@@ -714,6 +733,7 @@ def run(mgr, req: dict) -> dict:
         by, time_col, within = req.get("unit"), req.get("time"), None
         stat = "t"
         shifts = [int(s) for s in req.get("shifts") or []]
+        expression = req.get("expression")
         if not by or not time_col:
             raise ValueError("placebo dates need unit= and time=")
         if not shifts or 0 in shifts or len(set(shifts)) != len(shifts):
@@ -759,6 +779,11 @@ def run(mgr, req: dict) -> dict:
             )
     elif req.get("interactions"):
         raise ValueError("interactions= is for permute; placebo dates add a lead of the treatment alone")
+    if expression and time_col not in _expr_columns(expression):
+        raise ValueError(
+            f"expression {expression!r} does not use the time column {time_col!r}: placebo dates "
+            "evaluate it at time - shift"
+        )
     # on the shards: the expression with the session's other created variables spelled out
     # (the treatment's column is the draw's); the check: with the treatment's too, against
     # the regressor itself
@@ -834,6 +859,16 @@ def run(mgr, req: dict) -> dict:
         a["check"] = a["check"][1:]
     elif not by:
         a = row_assignment(spec, ds, d, mgr.executor, expr, within, prog, check=checks)
+    elif expression:  # placebo dates from a formula: check it reproduces the treatment
+        a = assignment(
+            spec, ds, d, mgr.executor, expr, by, time_col, within, prog, check=[(expression, expr)]
+        )
+        if a["check"][0] > 1e-9:
+            raise ValueError(
+                f"{expression!r} differs from {treat} by up to {a['check'][0]:.3g} on the session's "
+                "rows: the expression must reproduce the treatment"
+            )
+        a["check"] = []
     else:
         a = assignment(spec, ds, d, mgr.executor, expr, by, time_col, within, prog, check=checks)
         if kind == "placebo":
@@ -895,6 +930,8 @@ def run(mgr, req: dict) -> dict:
             pz["donor"] = np.repeat(np.arange(U)[:, None], len(rng_k), 1)
             pz["shift"] = [shifts[k] for k in rng_k]
             pz["missing_hint"] = "(the unit is not observed at the shifted time)"
+            if expression:
+                pz |= {"calendar": True, "expression": expression}
         return pz
 
     others = [x for x in kept if x not in block] if replace else list(kept)
@@ -1134,6 +1171,7 @@ def run(mgr, req: dict) -> dict:
             "shifts": shifts,
             "unit": by,
             "time": time_col,
+            "expression": expression,
             "vcov": vtype,
             "cluster": res.cluster,
             "observed": {y: {"coef": o["coef"], "se": o["se"]} for y, o in observed.items()},

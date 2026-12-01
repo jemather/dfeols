@@ -99,7 +99,10 @@ break the API).
   Each unit's treatment path is moved along the sorted times and added to the model next to
   the treatment (shift -k: an event-study lead), all shifts demeaned and their SEs taken in
   batches. Paths are held at their end value past the first or last time (counted per shift);
-  a gap inside a unit's times is refused. `dfeols.permute.Placebo`.
+  a gap inside a unit's times is refused. `dfeols.permute.Placebo`. With `expression=`, the
+  treatment as a formula in the time column (`"year >= entry"`), each shift is that formula at
+  time - shift on every row instead: calendar arithmetic, exact when units have gaps in their
+  times (D9's molecules), checked to reproduce the treatment.
 - Negative-control calibration (Schuemie et al. 2014), `Session.calibrate(model, treatment,
   outcomes=, placebos=, controls=)` and `dfeols.calibrate`: fits bias ~ N(mu, tau^2) to the
   controls by ML (each b_i ~ N(mu, tau^2 + se_i^2)) and reports the estimate as fitted,
