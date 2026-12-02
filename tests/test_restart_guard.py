@@ -81,7 +81,7 @@ def test_a_crash_looping_job_is_cancelled_and_its_node_excluded():
     clock = [0.0]
 
     async def go():
-        _restart_guard(cl, limit=3, window=1800, node_of=nodes.get, clock=lambda: clock[0])
+        _restart_guard(cl, limit=3, window=1800, node_of=nodes.get, clock=lambda: clock[0], settle=0)
         g = cl.plugins[0]
         old = cl.workers["w0"]
         _register(g, "w1", "tcp://b:1")  # a healthy worker: one start
@@ -114,7 +114,7 @@ def test_exclusions_are_capped_and_restarts_spread_out_are_left_alone():
     clock = [0.0]
 
     async def go():
-        _restart_guard(cl, limit=2, window=600, node_of=nodes.get, max_excluded=2, clock=lambda: clock[0])
+        _restart_guard(cl, limit=2, window=600, node_of=nodes.get, max_excluded=2, clock=lambda: clock[0], settle=0)
         g = cl.plugins[0]
         # w2 restarts every 20 min: never 2 within 10 min
         for i in range(5):
@@ -220,3 +220,75 @@ def test_a_job_its_own_nanny_restarts_for_memory_is_left_alone():
         assert asked == ["100"]
 
     asyncio.run(go())
+
+
+class _QueuedNanny:
+    """A worker 'job' like dask-jobqueue's: start() returns at once (submitted), and the worker
+    connects only `delay` s later (the queue wait). close() cancels it."""
+
+    def __new__(cls, *a, **kw):
+        from distributed.deploy.spec import ProcessInterface
+
+        class Q(ProcessInterface):
+            def __init__(self, scheduler, name=None, delay=4.0, **kw):
+                super().__init__()
+                self.scheduler, self.name, self.delay, self.kw = scheduler, name, delay, kw
+                self.nanny, self.cancelled = None, False
+
+            async def start(self):
+                from distributed import Nanny
+
+                async def later():
+                    await asyncio.sleep(self.delay)
+                    if not self.cancelled:
+                        self.nanny = await Nanny(self.scheduler, name=self.name, **self.kw)
+
+                self._t = asyncio.ensure_future(later())
+                await super().start()
+
+            async def close(self):
+                self.cancelled = True
+                self._t.cancel()
+                if self.nanny is not None:
+                    await self.nanny.close()
+                await super().close()
+
+        return Q(*a, **kw)
+
+
+def test_a_queued_replacement_survives_dasks_lost_worker_cleanup():
+    """OSCER probe 36586407: SpecCluster closes the job under a lost worker's name
+    lost-worker-timeout after the scheduler drops it, unless a worker of that name has connected:
+    the replacement, still queued, was cancelled 15 s after the guard submitted it."""
+    import dask
+    from distributed import Client, LocalCluster
+
+    with dask.config.set({"distributed.deploy.lost-worker-timeout": "1s"}), \
+            LocalCluster(n_workers=0, threads_per_worker=1, processes=True, dashboard_address=None) as cl, \
+            Client(cl) as c:
+        _restart_guard(cl, limit=2, window=600, node_of=None)  # settle: 1 s + 2
+        cl.scale(1)
+        c.wait_for_workers(1)
+        t0 = time.time()
+        while not cl.workers and time.time() - t0 < 30:
+            time.sleep(0.05)
+        name, old = next(iter(cl.workers.items()))
+        # the replacement waits 4 s "in the queue", longer than the 1 s clean-up
+        cl.worker_spec[name] = {"cls": _QueuedNanny, "options": {"delay": 4.0, "nthreads": 1}}
+        for _ in range(2):
+            addr = next(iter(cl.scheduler.workers))
+            c.run(_die, workers=[addr], wait=False)
+            t0 = time.time()
+            while time.time() - t0 < 30:
+                ws = dict(cl.scheduler.workers)
+                if ws and addr not in ws:
+                    break
+                time.sleep(0.1)
+        t0 = time.time()
+        while time.time() - t0 < 60 and not cl.dfeols_restart_guard.get("replaced"):
+            time.sleep(0.2)
+        new = cl.workers.get(name)
+        assert cl.dfeols_restart_guard["cancelled"] == 1
+        assert new is not None and new is not old and not new.cancelled
+        c.wait_for_workers(1, timeout=30)
+        assert [w.name for w in cl.scheduler.workers.values()] == [name]

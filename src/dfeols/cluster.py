@@ -564,7 +564,7 @@ def nanny_memory_kills(log_dir: str | None, job_id: str | None, tail: int = 4 <<
 
 def _restart_guard(cl, limit: int = 3, window: float = 1800.0, node_of=_slurm_node,
                    max_excluded: int | None = None, clock=time.time,
-                   memory_kills=nanny_memory_kills) -> None:
+                   memory_kills=nanny_memory_kills, settle: float | None = None) -> None:
     """Cancel a worker job whose Dask process keeps getting killed and restarted by its nanny, and,
     on Slurm, keep this fit's later worker jobs off its node.
 
@@ -580,8 +580,23 @@ def _restart_guard(cl, limit: int = 3, window: float = 1800.0, node_of=_slurm_no
     A worker its own nanny restarted past the memory limit (the "exceeded 95% memory budget"
     lines in its log, `memory_kills`) is the fit's problem, not the node's: it is logged as that
     and left alone, its node not excluded. ZTF base6 S3 (OSCER 36494466, 2026-11-28): every
-    restart was the nanny's, and the guard blamed other jobs and excluded 6 healthy nodes."""
+    restart was the nanny's, and the guard blamed other jobs and excluded 6 healthy nodes.
+
+    The replacement is submitted only after Dask's own clean-up of the cancelled worker
+    (`settle` s after the scheduler drops it; default distributed.deploy.lost-worker-timeout +
+    2 s): SpecCluster closes the job under a lost worker's name that long after, if no worker of
+    that name has connected, and a replacement still in the queue is exactly that. OSCER probe
+    36586407 (2026-12-01): the guard cancelled the job and excluded its node, and the replacement
+    it submitted at once was cancelled 15 s later, leaving the pool a worker short. If the name
+    still has no job a `settle` later (another caller's resubmission caught the same way), it
+    asks again, up to 3 times."""
     import asyncio
+
+    if settle is None:
+        import dask
+        from dask.utils import parse_timedelta
+
+        settle = float(parse_timedelta(dask.config.get("distributed.deploy.lost-worker-timeout", "15s"))) + 2.0
 
     from distributed.diagnostics.plugin import SchedulerPlugin
 
@@ -619,7 +634,23 @@ def _restart_guard(cl, limit: int = 3, window: float = 1800.0, node_of=_slurm_no
             if job is not None:
                 await job.close()
             st["cancelled"] += 1
-            await cl._correct_state()
+            if settle:  # the scheduler drops the worker, then Dask's clean-up of its name runs
+                t0 = loop.time()
+                while loop.time() - t0 < 120 and any(
+                        d.get("name") == name for d in (getattr(cl, "scheduler_info", None) or {}).get("workers", {}).values()):
+                    await asyncio.sleep(1)
+                await asyncio.sleep(settle)
+            for k in range(3):
+                await cl._correct_state()
+                if not settle:
+                    break
+                await asyncio.sleep(settle)
+                if cl.workers.get(name) is not None or getattr(cl, "status", None) is not None and \
+                        cl.status.name in ("closing", "closed"):
+                    break
+                log.warning("cluster: the replacement for worker %s was cancelled before it started; "
+                            "asking again", name)
+            st["replaced"] = st.get("replaced", 0) + (cl.workers.get(name) is not None)
         except Exception as e:  # noqa: BLE001 (a watcher must not take the cluster down)
             log.warning("cluster: cancelling crash-looping worker %s failed: %r", name, e)
 
