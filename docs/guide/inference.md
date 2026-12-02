@@ -345,6 +345,21 @@ p = s.permute(m, "D", by="generic", attribute="entry_or_never",
   test centres on zero only under its null of no effect.
 - **The strata barely matter.** Selection on first year or size does not show up here.
 
+**The full panel.** The same steps on every prescriber (267 million rows in the estimation
+sample, on OSCER) give the same picture:
+
+| | 2% sample | Full panel |
+|---|---|---|
+| D (SE) | −0.790 (0.168) | −0.791 (0.168) |
+| Leads −1 / −2 / −3 | 0.231 / 0.333 / 0.459 | 0.234 / 0.334 / 0.461 |
+| Set B: μ, τ | 0.0122, 0 | 0.0122, 0 |
+| Calibrated D (SE) | −0.802 (0.168) | −0.803 (0.168) |
+| Randomization p: all / first year / spending | 0.002 / 0.002 / 0.004 | 0.004 / 0.002 / 0.002 |
+| Placebo D, mean (sd): all molecules | −0.092 (0.19) | −0.077 (0.21) |
+
+Fifty times the rows changes no estimate or SE by more than 0.003. The molecules, not the
+prescribers, carry the information.
+
 **Reading it together.** A large `n` is not the issue in this design: with SEs clustered
 by molecule, precision is set by the 1,567 molecules, not the 5.7 million rows. Every check
 is consistent with a large drop in cost per claim at entry, but the leads show a bias the
