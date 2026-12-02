@@ -287,14 +287,15 @@ def submit_cmd(args):
 
 
 def _submit_and_report(p, script, path, output):
-    from .cluster import submit
+    from .cluster import job_output_path, submit
 
     mods = [l for l in p.prologue if l.strip().startswith(("module", "source", "conda"))]
     print(f"profile: {p.name} ({p.scheduler}, from {p.source})")
     for l in mods:
         print(f"  {l}")
-    print(submit(script, p, path=path))
-    shown = output.replace("%j", "<jobid>") if p.scheduler == "slurm" else str(Path(path).parent)
+    reply = submit(script, p, path=path)
+    print(reply)
+    shown = job_output_path(output, reply) if p.scheduler == "slurm" else str(Path(path).parent)
     print(f"job output: {shown}")
 
 

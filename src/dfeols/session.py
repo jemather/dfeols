@@ -4502,7 +4502,7 @@ def cmd_start(args) -> None:
             )
         print(f"manager pid {proc.pid}; log {logf}")
     else:
-        from .cluster import coordinator_script, submit
+        from .cluster import coordinator_script, job_output_path, submit
 
         hours = args.hours or 2.0
         demean_h = (est[1] if est else 3600.0) / 3600
@@ -4516,8 +4516,9 @@ def cmd_start(args) -> None:
         out = str(jobs / f"session-{args.name}-%j.out")
         script = coordinator_script(p, cmd, job_name=f"dfeols-session-{args.name}", output=out)
         print(f"requesting {_hms(wall)} ({hours:g} h + 1.5 x the demeaning estimate)")
-        print(submit(script, p, path=jobs / f"session-{args.name}-{time.strftime('%Y%m%d-%H%M%S')}.sh"))
-        print(f"job output: {out.replace('%j', '<jobid>')}")
+        reply = submit(script, p, path=jobs / f"session-{args.name}-{time.strftime('%Y%m%d-%H%M%S')}.sh")
+        print(reply)
+        print(f"job output: {job_output_path(out, reply)}")
     if args.wait:
         s = Session(args.name, root=root)
         t0 = time.time()

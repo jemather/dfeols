@@ -142,3 +142,12 @@ def test_coordinator_script_uses_its_own_queue():
     assert "--constraint=hdr" in coordinator_script(hdr, "python x.py")
     bare = hdr.with_overrides(coordinator={**hdr.coordinator, "queue": "longjobs", "extra_directives": []})
     assert "--constraint=hdr" not in coordinator_script(bare, "python x.py")
+
+
+def test_job_output_path_has_the_job_id():
+    from dfeols.cluster import job_output_path
+
+    out = "/s/jobs/dfeols-%j.out"
+    assert job_output_path(out, "Submitted batch job 36587807") == "/s/jobs/dfeols-36587807.out"
+    assert job_output_path(out, "sbatch: warning: x\nSubmitted batch job 12\n") == "/s/jobs/dfeols-12.out"
+    assert job_output_path(out, "") == "/s/jobs/dfeols-<jobid>.out"

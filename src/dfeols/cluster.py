@@ -1152,6 +1152,15 @@ def coordinator_script(p: Profile, command: str, job_name: str = "dfeols", outpu
     return "\n".join(lines)
 
 
+def job_output_path(output: str, submitted: str) -> str:
+    """`output` with Slurm's %j filled in from sbatch's reply ("Submitted batch job 36587807");
+    left as <jobid> if the reply has no id."""
+    import re
+
+    m = re.search(r"Submitted batch job (\d+)", submitted or "")
+    return output.replace("%j", m.group(1) if m else "<jobid>")
+
+
 def submit(script: str, p: Profile, path: str | os.PathLike | None = None) -> str:
     """Write a job script and submit it; returns the scheduler's output."""
     path = Path(path or f"dfeols-job-{os.getpid()}.sh")
