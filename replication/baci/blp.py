@@ -25,7 +25,7 @@ applied rate in t-2, t-1 and t:
   rta_both  the pair is in an agreement (Larch's RTA database, tariff_ppml.py's rta.parquet) in
          t-1 and t
   flags  any over t-2..t: filled, within, na_lines, unknown_group, blp_drop (BLP's missing-rate
-         rule, Appendix A), intra_eu (t-1 or t)
+         rule, Appendix A), spec_drop (tariff_wits.py; False without it), intra_eu (t-1 or t)
 Replication options (Ted 2026-12-01; docs/tariff_panel_plan.md 'The rest of the gap'):
   --rules blp  BLP's code (openICPSR 182781, d07/r01), which the default skips: mfn_b = applied
          equals MFN for every row, intra-EU rows included (d07 mfn_binding; AHS 0 there, so on MFN
@@ -33,6 +33,9 @@ Replication options (Ted 2026-12-01; docs/tariff_panel_plan.md 'The rest of the 
          major_bl = the same one year earlier (r01 instruments L.D0 ln tariff with L.iv, missing
          then); trade_t = trade in t (d07 drops cells without it, at every horizon). major is then
          major_b | major_bl | ~trade_t (blp.py's own flag kept as major_ours).
+         With tariff_wits.py's panel (--tariff build/baci/tariff_w), rows with spec_drop in t-2, t-1 or t
+         (non-ad-valorem duties: WITS rows with specific-duty imports, bulk-file na_lines cells)
+         are dropped too ("rebuild, BLP rules", Ted 2026-12-01).
   --floor F    drop flows under F (thousand USD) everywhere, majors included: BACI V202001, BLP's
          release, lists flows of USD 1,000 and up (F = 1); V202601 keeps flows from USD 1.
   --out-name   the output directory under --tariff (default blp).
@@ -65,7 +68,7 @@ TOP = 10  # "a partner is major when it is a top-10 exporter to market i" (BLP Â
 FIRST = EDITIONS[0][1] + 2  # t-2 must be in the data
 LAST_TARIFF = 2023  # TRAINS ends 2023
 KEY = ["i", "j", "chain"]
-FLAGS = ["filled", "within", "na_lines", "unknown_group", "blp_drop"]
+FLAGS = ["filled", "within", "na_lines", "unknown_group", "blp_drop", "spec_drop"]
 
 
 def _year(tariff: Path, s: int, floor: float = 0.0):
@@ -73,6 +76,8 @@ def _year(tariff: Path, s: int, floor: float = 0.0):
     import polars as pl
 
     p = pl.scan_parquet(tariff / "panel" / f"y{s}.parquet")
+    if "spec_drop" not in p.collect_schema().names():  # stage 4 without tariff_wits.py
+        p = p.with_columns(spec_drop=pl.lit(False))
     if floor:
         p = p.filter(pl.col("v") >= floor)
     lt = (1 + pl.col("applied") / 100).log()
@@ -130,8 +135,17 @@ def _rate_t(tariff: Path, t: int, keys, levels: bool = False):
         unknown_group=(pl.col("unk").fill_null(False) & ~pl.col("has_pref")),
         blp_drop=(~pl.col("intra_eu") & ~pl.col("has_pref") & (pl.col("mfn") > 0)).fill_null(False),
     )  # fmt: skip
+    x = x.with_columns(**flags)
+    wf = tariff / "wits" / f"y{t}.parquet"
+    if wf.exists():  # tariff_wits.py: WITS's AHS where WITS has the cell
+        from tariff_wits import overlay
+
+        x = overlay(x, pl.read_parquet(wf))
+    else:
+        x = x.with_columns(src_wits=pl.lit(False), spec_drop=pl.lit(False))
+    flags = {f: pl.col(f) for f in [*flags, "spec_drop"]}
     if levels:
-        return x.select("i", "j", "chain", "applied", "mfn", "intra_eu", "has_pref", hs4=pl.col("k") // 100, **flags)
+        return x.select("i", "j", "chain", "applied", "mfn", "intra_eu", "has_pref", "src_wits", hs4=pl.col("k") // 100, **flags)
     return x.select(
         "i", "j", "chain", hs4=pl.col("k") // 100,
         lt=(1 + pl.col("applied") / 100).log(), lm=(1 + pl.col("mfn") / 100).log(),
@@ -238,6 +252,9 @@ def year(t: int, tariff: str, out: str, threads: int, rules: str = "ours", floor
             major_ours=pl.col("major"),
         ).with_columns(major=pl.col("major_b") | pl.col("major_bl") | ~pl.col("trade_t"))
         rule_cols = ["major_ours", "major_b", "major_bl", "trade_t"]
+        # non-ad-valorem duties in t-2, t-1 or t (tariff_wits.py's spec_drop; Ted 2026-12-01)
+        s["spec_drop"] = int(b["spec_drop"].sum())
+        b = b.filter(~pl.col("spec_drop"))
     b = b.with_columns(
         t=pl.lit(t, pl.Int16), hs4=pl.col("hs4_0").cast(pl.Int32),
         ijc=(pl.col("i").cast(pl.Int64) * 1000 + pl.col("j")) * 100_000 + pl.col("chain"),
