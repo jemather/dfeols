@@ -14,7 +14,9 @@ them, here they stay because 711 has South Africa's tariff).
 
 Columns: t, i, j (Int16), chain (Int32), k (Int32, the chain's code in t's edition), hs4,
 pair (i * 1000 + j), v (0 for a zero), lv, pos, applied, mfn (percent), lt = ln(1 + applied/100),
-flags intra_eu, has_pref, within, na_lines, unknown_group, blp_drop, filled, pref_file (the
+flags intra_eu, has_pref, within, na_lines, unknown_group, blp_drop, src_wits and spec_drop
+(tariff_wits.py's panel, --tariff build/baci/tariff_w: the rate is WITS's AHS; non-ad-valorem
+duties; both False on stage 4's), filled, pref_file (the
 importer has a TRAINS preferential file in t; without one every partner, FTA partners too, gets
 MFN), and RTA_COLS.
 
@@ -46,7 +48,7 @@ YEARS = range(EDITIONS[0][1], LAST_YEAR + 1)
 LAST_TARIFF = 2023
 TARGET_PART_BYTES = 0.9e9
 KEY = ["i", "j", "chain"]
-FLAGS = ["intra_eu", "has_pref", "within", "na_lines", "unknown_group", "blp_drop"]
+FLAGS = ["intra_eu", "has_pref", "within", "na_lines", "unknown_group", "blp_drop", "src_wits", "spec_drop"]
 
 
 def r0_expr():
@@ -62,8 +64,10 @@ def year(t: int, tariff: str, rta_path: str, work: str, threads: int) -> dict:
     t0 = time.time()
     tariff, work = Path(tariff), Path(work)
     ijc = pl.read_parquet(work / "ijc.parquet")
-    fy = (pl.scan_parquet(tariff / "panel" / f"y{t}.parquet").filter(pl.col("chain").is_not_null())
-          .select(*KEY, "v", "q", "filled", "applied", "mfn", *FLAGS).collect())  # fmt: skip
+    fy = pl.scan_parquet(tariff / "panel" / f"y{t}.parquet").filter(pl.col("chain").is_not_null())
+    have = fy.collect_schema().names()
+    fy = fy.with_columns(**{f: pl.lit(False) for f in ("src_wits", "spec_drop") if f not in have})  # stage 4 without tariff_wits.py
+    fy = fy.select(*KEY, "v", "q", "filled", "applied", "mfn", *FLAGS).collect()
     cells = (ijc.join(fy.select("i", "chain").unique(), on=["i", "chain"], how="semi")
              .join(fy.select("j", "chain").unique(), on=["j", "chain"], how="semi"))  # fmt: skip
     d = cells.join(fy, on=KEY, how="left")
@@ -158,6 +162,8 @@ def main() -> None:
     work = a.tariff / "ppml"
     (work / "rect").mkdir(parents=True, exist_ok=True)
     t0 = time.time()
+    if (work / "rta.parquet").is_symlink():  # tariff_wits.py links stage 4's; write our own, not through it
+        (work / "rta.parquet").unlink()
     rta_table(a.rta, pl.read_parquet(a.stage / "countries.parquet")).write_parquet(work / "rta.parquet")
     allf = pl.scan_parquet(str(a.tariff / "panel" / "y*.parquet")).filter(pl.col("chain").is_not_null())
     allf.select(KEY).unique().collect(engine="streaming").write_parquet(work / "ijc.parquet")
