@@ -1,22 +1,30 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Ted Matherly
-"""Negative-control calibration: `Session.calibrate`.
+"""Negative-control calibration as a sensitivity analysis: `Session.calibrate`.
 
 Negative controls are estimates whose true effect is zero (outcomes the treatment cannot
-move, exposures that cannot move the outcome, event-study leads from `Session.placebo`).
-When N is huge their SEs are tiny, and how far they sit from zero beyond those SEs is the
-systematic error of the design. Following Schuemie et al. (2014, Stat. Med. 33(2)) the
-controls' bias is modelled as N(mu, tau^2): control i's estimate b_i ~ N(mu, tau^2 + se_i^2),
-fitted by maximum likelihood. The treatment's estimate b (se) is then reported against
-N(mu, tau^2 + se^2): calibrated p = 2 Phi(-|b - mu| / sqrt(tau^2 + se^2)), and the interval
-(b - mu) +/- z sqrt(tau^2 + se^2). That is the headline (Schuemie et al.'s calibration); it
-assumes the treatment carries the controls' average bias. `shift=False` makes the headline
-only widen, b +/- z sqrt(tau^2 + se^2), p = 2 Phi(-|b| / sqrt(tau^2 + se^2)), which is right
-only when the controls' biases centre on zero: when mu is clearly nonzero (|mu| / se(mu) above
-the level's z) the widened interval ignores that bias, which the summary notes and, with the
-widened headline, warns. Both are always reported. The uncertainty of mu-hat and tau-hat
-themselves is not propagated; with few controls it is large, so fewer than MIN_CONTROLS draws a
-warning.
+move, exposures that cannot move the outcome, event-study leads from `Session.placebo`,
+placebo dates). Following Schuemie et al. (2014, Stat. Med. 33(2)) their bias is modelled as
+N(mu, tau^2): control i's estimate b_i ~ N(mu, tau^2 + se_i^2), fitted by maximum likelihood.
+
+The result is a sensitivity analysis, not a corrected estimate. It reports the estimate as
+fitted, what the controls show (mu, tau), and two "what if" versions: the estimate if it
+carries the controls' average bias, (b - mu) +/- z sqrt(tau^2 + se^2), and the estimate if
+the bias only adds spread, b +/- z sqrt(tau^2 + se^2). Both rest on assumptions the data can't
+check:
+
+- the treatment's bias is the controls' bias (controls built without the treated units'
+  selection show none; controls built from the treated units' own past assume their trend
+  continues);
+- the controls are independent. Placebo dates, borrowed dates and leads are draws on the same
+  data, and draws on the same units can be near-copies. mu's SE, and tau, then overstate what
+  the controls know. When the controls vary less than their own SEs (sd below half their
+  median SE, 10 or more controls) the summary and a warning say so.
+
+The uncertainty of mu-hat and tau-hat is not propagated; fewer than MIN_CONTROLS draw a
+warning. On the Medicare Part D example (docs guide, "Inference at large N") two reasonable
+sets of controls give -0.80 and -1.09 for the same estimate of -0.79: the answer is the
+choice of controls.
 """
 
 from __future__ import annotations
@@ -30,6 +38,8 @@ import numpy as np
 from scipy import optimize, stats
 
 MIN_CONTROLS = 20  # below this, mu and tau are poorly determined (warned, not refused)
+COPIES_MIN_N = 10  # the near-copies check needs this many controls
+COPIES_RATIO = 0.5  # controls' sd below this share of their median SE: near-copies
 
 
 def _negll(tau: float, b: np.ndarray, s2: np.ndarray) -> tuple[float, float]:
@@ -76,7 +86,9 @@ def empirical_null(b, se) -> dict:
 
 @dataclass
 class Calibration:
-    """The treatment's estimate calibrated on negative controls (`Session.calibrate`)."""
+    """The treatment's estimate against negative controls (`Session.calibrate`): a sensitivity
+    analysis. `shifted` is the estimate if it carries the controls' average bias, `widened` if
+    the bias only adds spread; neither is a corrected estimate (see the module docstring)."""
 
     model: str
     treatment: str
@@ -103,32 +115,57 @@ class Calibration:
 
     @property
     def calibrated(self) -> dict:
-        """The headline calibrated estimate: coef, se, p, ci."""
+        """The version listed first (`shift=`, default the shifted one): coef, se, p, ci. A
+        sensitivity result under the controls' assumptions, not a corrected estimate."""
         return self.shifted if self.headline == "shifted" else self.widened
+
+    @property
+    def spread(self) -> tuple[float, float]:
+        """(sd of the controls' estimates, median of their SEs)."""
+        b = np.array([c[1] for c in self.controls], float)
+        se = np.array([c[2] for c in self.controls], float)
+        return (float(b.std(ddof=1)) if len(b) > 1 else float("nan")), float(np.median(se))
+
+    @property
+    def near_copies(self) -> bool:
+        """The controls vary less than their own SEs (sd < COPIES_RATIO x median SE, with
+        COPIES_MIN_N or more): likely draws on the same data, worth about one control."""
+        sd, mse = self.spread
+        return self.n >= COPIES_MIN_N and mse > 0 and sd < COPIES_RATIO * mse
 
     def summary(self) -> str:
         z = f"{self.level:.0%}"
         u, s, w = self.uncalibrated, self.shifted, self.widened
-        lines = [
-            f"negative-control calibration (Schuemie et al. 2014): {self.model}, {self.treatment}; "
-            f"{self.n} controls",
-            f"  systematic error: mu {self.mu:.4g} (se {self.mu_se:.3g}), tau {self.tau:.4g}; "
-            f"test of tau = 0: p = {self.lr_p:.3g}",
-            f"  as fitted:         {self.coef:.6g} (se {self.se:.4g}), p = {u['p']:.3g}, "
-            f"{z} CI [{u['ci'][0]:.4g}, {u['ci'][1]:.4g}]",
-        ]
+        t = self.treatment
         rows = {
-            "widened": f"widened by tau:      {w['coef']:.6g} (se {w['se']:.4g}), p = {w['p']:.3g}, "
-            f"{z} CI [{w['ci'][0]:.4g}, {w['ci'][1]:.4g}]",
-            "shifted": f"shifted by mu, widened: {s['coef']:.6g} (se {s['se']:.4g}), p = {s['p']:.3g}, "
-            f"{z} CI [{s['ci'][0]:.4g}, {s['ci'][1]:.4g}]",
+            "shifted": f"if {t} carries the controls' bias (minus mu, widened by tau): {s['coef']:.6g} "
+            f"(se {s['se']:.4g}), p = {s['p']:.3g}, {z} CI [{s['ci'][0]:.4g}, {s['ci'][1]:.4g}]",
+            "widened": f"if the bias only adds spread (widened by tau): {w['coef']:.6g} "
+            f"(se {w['se']:.4g}), p = {w['p']:.3g}, {z} CI [{w['ci'][0]:.4g}, {w['ci'][1]:.4g}]",
         }
         other = "shifted" if self.headline == "widened" else "widened"
-        lines += [f"  calibrated, {rows[self.headline]}", f"  (alternative) {rows[other]}"]
+        lines = [
+            f"negative controls, a sensitivity analysis (Schuemie et al. 2014): {self.model}, {t}; "
+            f"{self.n} controls",
+            f"  as fitted: {self.coef:.6g} (se {self.se:.4g}), p = {u['p']:.3g}, "
+            f"{z} CI [{u['ci'][0]:.4g}, {u['ci'][1]:.4g}]",
+            f"  the controls' bias: mu {self.mu:.4g} (se {self.mu_se:.3g}), tau {self.tau:.4g}; "
+            f"test of tau = 0: p = {self.lr_p:.3g}",
+            f"  {rows[self.headline]}",
+            f"  {rows[other]}",
+            "  caveat: these assume the controls share the estimate's bias, which the data can't test,"
+            " and are independent (mu's se and tau rely on it)",
+        ]
         if self.mu_biased:
             lines.append(
                 f"  note: the controls are biased on average (mu / se = {self.mu_z:.3g}); the widened "
-                "interval ignores that bias"
+                "version ignores that bias"
+            )
+        if self.near_copies:
+            sd, mse = self.spread
+            lines.append(
+                f"  note: the controls vary less than their SEs (sd {sd:.3g}, median se {mse:.3g}): "
+                "likely draws on the same data, worth about one control; mu's se and tau are too small"
             )
         if self.n < MIN_CONTROLS:
             lines.append(f"  note: {self.n} controls (< {MIN_CONTROLS}); mu and tau are poorly determined")
@@ -165,8 +202,9 @@ def calibrate(
     level: float = 0.95,
     shift: bool = True,
 ) -> Calibration:
-    """Calibrate `coef` (`se`) on `controls`, a list of (name, coef, se). The headline
-    subtracts mu and widens the SE by tau; `shift=False` only widens."""
+    """`coef` (`se`) against `controls`, a list of (name, coef, se): a sensitivity analysis.
+    The shifted version (minus mu, widened by tau) is listed first; `shift=False` lists the
+    widened-only version first."""
     controls = [(str(n), float(b), float(s)) for n, b, s in controls]
     if not controls:
         raise ValueError("no negative controls: pass outcomes=, placebos= or controls=")
@@ -177,13 +215,22 @@ def calibrate(
             "poorly determined",
             stacklevel=3,
         )
+    bs = np.array([c[1] for c in controls])
+    ses = np.array([c[2] for c in controls])
+    if fit["n"] >= COPIES_MIN_N and np.median(ses) > 0 and bs.std(ddof=1) < COPIES_RATIO * np.median(ses):
+        warnings.warn(
+            f"the {fit['n']} negative controls vary less than their own SEs (sd {bs.std(ddof=1):.3g}, "
+            f"median se {np.median(ses):.3g}): they look like draws on the same data, worth about one "
+            "control; mu's se and tau are too small",
+            stacklevel=3,
+        )
     z = float(stats.norm.ppf(0.5 + level / 2))
     sc = float(np.sqrt(se**2 + fit["tau"] ** 2))
     mu_z = fit["mu"] / fit["mu_se"] if fit["mu_se"] > 0 else (0.0 if fit["mu"] == 0 else float("inf"))
     if not shift and abs(mu_z) > z:
         warnings.warn(
             f"the negative controls are biased on average (mu {fit['mu']:.4g}, mu / se = {mu_z:.3g}): "
-            "the widened interval (shift=False) ignores that bias; the shifted one accounts for it",
+            "the widened version (shift=False) ignores that bias",
             stacklevel=3,
         )
     return Calibration(

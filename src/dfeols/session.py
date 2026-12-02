@@ -3964,23 +3964,25 @@ class Session:
         label: str | None = None,
         timeout: float | None = None,
     ):
-        """Negative-control calibration of the treatment's estimate (Schuemie et al. 2014).
+        """Negative controls as a sensitivity analysis of the treatment's estimate (Schuemie et
+        al. 2014).
 
-        Negative controls are estimates whose true effect is zero; their spread beyond their
-        own SEs measures systematic error. Bias ~ N(mu, tau^2) is fitted to them by maximum
-        likelihood, each control b_i ~ N(mu, tau^2 + se_i^2), and the treatment's estimate is
-        reported with that error. The headline (`Calibration.calibrated`) subtracts mu and
-        widens the SE to sqrt(se^2 + tau^2), assuming the treatment carries the controls'
-        average bias; the version that only widens is reported beside it. Widening alone is
-        right only when the controls' biases centre on zero: when mu is clearly nonzero the
-        summary says so, and with `shift=False` a warning does too.
+        Negative controls are estimates whose true effect is zero. Bias ~ N(mu, tau^2) is fitted
+        to them by maximum likelihood, each control b_i ~ N(mu, tau^2 + se_i^2). The result
+        reports the estimate as fitted, the controls' mu and tau, and two "what if" versions:
+        the estimate if it carries the controls' average bias (minus mu, SE widened to
+        sqrt(se^2 + tau^2)) and if the bias only adds spread (widened only). Neither is a
+        corrected estimate. Both assume the controls share the estimate's bias, which the data
+        can't test, and are independent; placebo and borrowed dates are draws on the same data
+        and can be near-copies, which the summary and a warning flag. Prefer placebo leads and a
+        design that addresses them (`dfeols.did2s`) to shifting by mu.
 
         Parameters
         ----------
         model : Result
             The model with the treatment.
         treatment : str
-            The regressor whose estimate is calibrated.
+            The regressor whose estimate is checked.
         outcomes : list of str, optional
             Negative-control outcomes, declared or created in this session: each is fitted on
             the model's right-hand side and vcov in one model (one pass for the SEs), and its
@@ -3990,8 +3992,8 @@ class Session:
         controls : list of (name, coef, se), optional
             Controls estimated elsewhere.
         shift : bool
-            Subtract mu in the headline (default); False makes the widened-only version the
-            headline.
+            List the shifted version first (default, `Calibration.calibrated`); False lists the
+            widened-only version first.
         label : str, optional
             Name of the negative-control outcomes' model.
         timeout : float, optional

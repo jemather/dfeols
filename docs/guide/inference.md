@@ -34,9 +34,9 @@ biased upward by 0.0238:
 | 2,000,000 | 0.044 | 0.0032 | 7.4 | no, [0.038, 0.051] |
 | 8,000,000 | 0.046 | 0.0023 | 10.6 | no, [0.041, 0.050] |
 
-More data makes the same wrong answer more certain. A large sample needs the SE to carry
-the design's error too, and that error has to be measured from estimates you know should be
-zero (negative controls).
+More data makes the same wrong answer more certain. The design's error has to be probed
+with estimates you know should be zero (placebo dates, negative controls). They can show
+that a bias exists. How much to correct for it depends on assumptions they can't test.
 
 **The sampling question may be empty.** Robust and cluster SEs ask what would happen with
 another sample from the same population. Large datasets are often the whole population: every
@@ -203,13 +203,19 @@ beyond their own SEs is systematic error (Schuemie et al. 2014). There are two k
 - **negative-control outcomes:** outcomes exposed to the same confounding as `y`, but which
   the treatment cannot affect.
 
-`calibrate` fits the systematic error to them and carries it into the treatment's estimate:
+`calibrate` fits the systematic error to them and reports what it would mean for the
+treatment's estimate. It is a **sensitivity analysis, not a correction**: it says what the
+estimate would be *if* it carried the controls' bias, and it cannot say whether it does. The
+answer depends on which controls you choose. In the Part D example below, two reasonable
+sets give −0.80 and −1.09 for the same estimate of −0.79.
+
 
 ```python
 m  = s.fit("y ~ d", vcov="CRV1", cluster="state")
 pl = s.placebo(m, "d", unit="unit", time="t", shifts=[-1, -2, -3])   # leads
 c  = s.calibrate(m, "d", outcomes=[f"z{k}" for k in range(1, 31)])
-c.calibrated      # coef, se, p, ci
+c.shifted         # if d carries the controls' average bias: coef, se, p, ci
+c.widened         # if the bias only adds spread
 ```
 
 **Placebo dates.** `placebo` shifts each unit's treatment path along `time` and adds the
@@ -223,8 +229,9 @@ whatever the gaps:
 ```python
 pl = s.placebo(m, "D", unit="generic", time="year", shifts=[-1, -2, -3],
                expression="year >= entry")
-``` In the
-synthetic panel at 8 million rows (200 × 2,000 × 20), all three leads pick up the pre-trend:
+```
+
+In the synthetic panel at 8 million rows (200 × 2,000 × 20), all three leads pick up the pre-trend:
 
 ```
 placebo dates: m1, d shifted along t within 400,000 unit units, added next to d (CRV1)
@@ -236,7 +243,8 @@ placebo dates: m1, d shifted along t within 400,000 unit units, added next to d 
 
 At 2 million rows only one of the three is significant. Leads are a test that something is
 wrong, but they measure the pre-trend, not the bias in the estimate, and three are too few
-to calibrate on.
+to calibrate on. The leads are draws on the same rows, so they also aren't independent
+controls.
 
 **Calibration.** `calibrate` collects controls from:
 - `outcomes=`: outcomes the treatment can't affect, fitted in one model;
@@ -247,37 +255,45 @@ It fits the bias as N(μ, τ²), with each control b_i ~ N(μ, τ² + se_i²). O
 negative-control outcomes at 2 million rows:
 
 ```
-negative-control calibration (Schuemie et al. 2014): m1, d; 30 controls
-  systematic error: mu 0.02354 (se 0.00174), tau 0.008979; test of tau = 0: p = 9.23e-35
-  as fitted:         0.0444689 (se 0.003195), p = 4.76e-44, 95% CI [0.03821, 0.05073]
-  calibrated, shifted by mu, widened: 0.0209309 (se 0.009531), p = 0.0281, 95% CI [0.002251, 0.03961]
-  (alternative) widened by tau:      0.0444689 (se 0.009531), p = 3.07e-06, 95% CI [0.02579, 0.06315]
-  note: the controls are biased on average (mu / se = 13.5); the widened interval ignores that bias
+negative controls, a sensitivity analysis (Schuemie et al. 2014): m1, d; 30 controls
+  as fitted: 0.0444689 (se 0.003195), p = 4.76e-44, 95% CI [0.03821, 0.05073]
+  the controls' bias: mu 0.02354 (se 0.00174), tau 0.008979; test of tau = 0: p = 9.23e-35
+  if d carries the controls' bias (minus mu, widened by tau): 0.0209309 (se 0.009531), p = 0.0281, 95% CI [0.002251, 0.03961]
+  if the bias only adds spread (widened by tau): 0.0444689 (se 0.009531), p = 3.07e-06, 95% CI [0.02579, 0.06315]
+  caveat: these assume the controls share the estimate's bias, which the data can't test, and are independent (mu's se and tau rely on it)
+  note: the controls are biased on average (mu / se = 13.5); the widened version ignores that bias
 ```
 
-**Reading it.** The true bias is 0.0238; the controls estimate it as μ = 0.0235. The headline
-subtracts μ and widens the SE to sqrt(se² + τ²), giving 0.021 against a true effect of 0.02,
-with an interval that covers it. The alternative only widens: it keeps 0.044 and still
-excludes 0.02, because adding spread cannot absorb a bias that has a consistent sign. The
-note flags this.
+**Reading it.** This panel was built so that every assumption holds: the 30 outcomes are
+distinct, and each shares the confounding trend. The true bias is 0.0238, and the controls
+estimate it as μ = 0.0235. The shifted version subtracts μ and widens the SE to
+sqrt(se² + τ²), giving 0.021 against a true effect of 0.02, with an interval that covers it.
+The widened-only version keeps 0.044 and still excludes 0.02, because adding spread cannot
+absorb a bias that has a consistent sign.
 
 The same calibration across sizes:
 
-| Rows | As fitted, 95% CI | Shifted (headline) | Widened only |
+| Rows | As fitted, 95% CI | Shifted by μ | Widened only |
 |---|---|---|---|
 | 200,000 | [0.016, 0.048] | [−0.020, 0.033] ✓ | [0.005, 0.059] ✓ |
 | 2,000,000 | [0.038, 0.051] ✗ | [0.002, 0.040] ✓ | [0.026, 0.063] ✗ |
 | 8,000,000 | [0.041, 0.050] ✗ | [0.004, 0.040] ✓ | [0.028, 0.063] ✗ |
 
-The calibrated SE stays near 0.009 from 2 to 8 million rows: once N is large, τ, not
-sampling, sets the precision.
+The shifted SE stays near 0.009 from 2 to 8 million rows: once N is large, τ, not sampling,
+sets the precision. Real data rarely give controls this good, and the next example shows
+what happens when they aren't.
 
 **Choices and limits.**
-- **Shifting** assumes the treatment carries the controls' average bias. Here it does by
-  construction (its loading is the controls' mean). If the treatment is more exposed to the
-  confounder than the typical control, shifting under-corrects, but widening alone is worse.
-  `shift=False` makes the widened-only version the headline. That is right only when the
-  controls' biases centre on zero, and dfeols warns when μ is clearly nonzero.
+- **Shifting** assumes the treatment carries the controls' average bias. The data can't test
+  this. Here it holds by construction (the treatment's loading is the controls' mean). In
+  real data, controls built without the treated units' selection show no bias, and controls
+  built from the treated units' own past assume their trend would have continued. Widening
+  alone is right only when the controls' biases centre on zero; the summary flags a clearly
+  nonzero μ. `shift=False` lists the widened version first.
+- **The controls must be independent.** μ's SE and τ treat each control as a separate
+  study. Placebo dates, borrowed dates and leads are draws on the same data, and draws on
+  the same units can be near-copies: 40 of them may know as much as one. When the controls
+  vary less than their own SEs, the summary and a warning say so.
 - **Controls must share the outcome's scale and its confounding.** In Parsons, the only
   candidates are the pitch situation before the call (`top`, `score_adv`, `inning`). They are
   balance checks on different scales, not negative controls for strike calls: calibrating on
@@ -285,13 +301,13 @@ sampling, sets the precision.
   Real data need outcomes of the same kind as `y`: other rates, other years' outcomes, or
   outcomes measured before the treatment could act.
 - **With fewer than 20 controls**, μ and τ are poorly determined. dfeols warns but does
-  not refuse. Their own uncertainty is not carried into the calibrated SE.
+  not refuse. Their own uncertainty is not carried into the shifted or widened SE.
 
 ### On real data: generic entry
 
-On the Part D panel the true effect is unknown, so this example cannot show that calibration
-gets the right answer. It shows what the tools report, and how to read them when they
-disagree. TWFE gives D = −0.790 (SE 0.168): costs per claim fall by more than half once a
+On the Part D panel the true effect is unknown, so this example cannot show which answer is
+right. It shows what the tools report, how to read them when they disagree, and why
+calibration can't settle it. TWFE gives D = −0.790 (SE 0.168): costs per claim fall by more than half once a
 generic is available.
 
 **Placebo dates.** Many molecules are missing some years in a 2% sample of prescribers, so
@@ -310,11 +326,12 @@ placebo dates: S1, D = year >= entry_or_never at year - shift, added next to D (
   there point to a pre-trend.
 ```
 
-All three leads are large, and they grow with distance from entry. Molecules that get a
-generic were already on a different path in the years before it arrived, so the TWFE
-estimate is biased by that difference.
+All three leads are large. Each lead is a step at entry − k, so a positive lead means costs
+in the years just before entry are higher than earlier, compared with molecules that don't
+get a generic then. Molecules that get a generic were already on a rising path before it
+arrived, so the TWFE estimate is biased by that difference.
 
-**Borrowed dates as controls.** The panel has no outcome that generic entry cannot affect.
+**Set B: borrowed dates as controls.** The panel has no outcome that generic entry cannot affect.
 Days' supply and fills per claim can both shift when a generic arrives (for example, through
 switches to 90-day fills). The controls are placebo entries instead, on molecules that never
 get a generic:
@@ -327,17 +344,52 @@ get a generic:
 The 40 estimates go to `calibrate(controls=...)`:
 
 ```
-negative-control calibration (Schuemie et al. 2014): S1, D; 40 controls
-  systematic error: mu 0.01221 (se 0.00614), tau 4.689e-09; test of tau = 0: p = 0.5
-  as fitted:         -0.7895 (se 0.1685), p = 2.78e-06, 95% CI [-1.12, -0.4593]
-  calibrated, shifted by mu, widened: -0.801713 (se 0.1685), p = 1.95e-06, 95% CI [-1.132, -0.4715]
-  (alternative) widened by tau:      -0.7895 (se 0.1685), p = 2.78e-06, 95% CI [-1.12, -0.4593]
-  note: the controls are biased on average (mu / se = 1.99); the widened interval ignores that bias
+negative controls, a sensitivity analysis (Schuemie et al. 2014): S1, D; 40 controls
+  as fitted: -0.7895 (se 0.1685), p = 2.78e-06, 95% CI [-1.12, -0.4593]
+  the controls' bias: mu 0.01221 (se 0.00614), tau 4.689e-09; test of tau = 0: p = 0.5
+  if D carries the controls' bias (minus mu, widened by tau): -0.801713 (se 0.1685), p = 1.95e-06, 95% CI [-1.132, -0.4715]
+  if the bias only adds spread (widened by tau): -0.7895 (se 0.1685), p = 2.78e-06, 95% CI [-1.12, -0.4593]
+  caveat: these assume the controls share the estimate's bias, which the data can't test, and are independent (mu's se and tau rely on it)
+  note: the controls are biased on average (mu / se = 1.99); the widened version ignores that bias
 ```
 
 The borrowed dates find a small bias (μ = 0.012, under a tenth of the SE) and no spread
-beyond their SEs (τ ≈ 0), so calibration barely moves the estimate. The leads say the bias
-is large.
+beyond their SEs (τ ≈ 0). The leads say the bias is large. Set B misses it because its
+molecules lack the selection: they never get a generic.
+
+**Set C: fake entries before the real one.** These controls use the molecules that do get a
+generic, but only their years before it arrives, so no generic is present and the true effect
+is still zero:
+
+- Each molecule's rows are cut at its real entry year; the never-generic molecules stay in as
+  comparisons, as in the real fit.
+- Each of 40 draws gives every such molecule a fake entry year, drawn uniformly from its
+  second year to the year before real entry (172 of the 203 have the two years this needs).
+
+```
+negative controls, a sensitivity analysis (Schuemie et al. 2014): S1, D; 40 controls
+  as fitted: -0.7895 (se 0.1685), p = 2.78e-06, 95% CI [-1.12, -0.4593]
+  the controls' bias: mu 0.2981 (se 0.00737), tau 0; test of tau = 0: p = 1
+  if D carries the controls' bias (minus mu, widened by tau): -1.08762 (se 0.1685), p = 1.07e-10, 95% CI [-1.418, -0.7574]
+  if the bias only adds spread (widened by tau): -0.7895 (se 0.1685), p = 2.78e-06, 95% CI [-1.12, -0.4593]
+  caveat: these assume the controls share the estimate's bias, which the data can't test, and are independent (mu's se and tau rely on it)
+  note: the controls are biased on average (mu / se = 40.5); the widened version ignores that bias
+  note: the controls vary less than their SEs (sd 0.014, median se 0.0467): likely draws on the same data, worth about one control; mu's se and tau are too small
+```
+
+- **Set C finds the pre-trend.** A fake entry before the real one gives +0.30 every time.
+  Set C has no rows after a real entry, so TWFE's comparisons with already-treated molecules
+  can't produce this: the rise before entry is real.
+- **Shifting by it makes the drop larger**, −1.09 instead of −0.79. That holds only if costs
+  would have kept rising after entry without the generic. If the rise is pricing ahead of
+  patent expiry that would have stopped anyway, the shift over-corrects.
+- **The 40 draws are near-copies.** Their estimates vary by 0.014 while each has an SE of
+  0.047, so μ's SE of 0.007 is far too small, and τ = 0 means nothing. The second note says so.
+
+**The controls decide the answer.** The same estimate, −0.79, becomes −0.80 with set B and
+−1.09 with set C. Each set embodies an assumption about what would have happened without
+entry, and the data can't choose between them. Read calibration as a range of what the
+assumptions imply, not as a corrected estimate.
 
 **Randomization by molecule.** `permute` shuffles entry years among the molecules that get a
 generic and those that never do, and recomputes `D`. It shuffles across the whole pool, then
@@ -371,7 +423,7 @@ sample, on OSCER) give the same picture:
 | D (SE) | −0.790 (0.168) | −0.791 (0.168) |
 | Leads −1 / −2 / −3 | 0.231 / 0.333 / 0.459 | 0.234 / 0.334 / 0.461 |
 | Set B: μ, τ | 0.0122, 0 | 0.0122, 0 |
-| Calibrated D (SE) | −0.802 (0.168) | −0.803 (0.168) |
+| D shifted by set B's μ (SE) | −0.802 (0.168) | −0.803 (0.168) |
 | Randomization p: all / first year / spending | 0.002 / 0.002 / 0.004 | 0.004 / 0.002 / 0.002 |
 | Placebo D, mean (sd): all molecules | −0.092 (0.19) | −0.077 (0.21) |
 
@@ -398,19 +450,18 @@ lead's |t| is 1.96 or more.
 
 **Reading it together.** A large `n` is not the issue in this design: with SEs clustered
 by molecule, precision is set by the 1,567 molecules, not the 5.7 million rows. Every check
-is consistent with a large drop in cost per claim at entry, but the leads show a bias the
-controls do not capture.
+is consistent with a large drop in cost per claim at entry, but the leads and set C show a
+pre-entry rise that biases it.
 
-- Borrowed dates reproduce the timing of entry, not the selection of which molecules get
-  generics (those whose patents expire, often the most prescribed).
+- Borrowed dates (set B) reproduce the timing of entry, not the selection of which molecules
+  get generics (those whose patents expire, often the most prescribed).
 - Shuffling entry dates removes selection by construction.
-- Only the leads look at the molecules that actually get generics, and they show a
+- The leads and set C look at the molecules that actually get generics, and both show the
   pre-trend.
 
-Calibration corrects only the bias its controls share. When a placebo test says otherwise,
-trust the placebo test, report the calibrated interval as a lower bound on the uncertainty,
-and change the design: for example, use an estimator robust to staggered timing, or
-comparisons among molecules that all get generics.
+When a placebo test fails, trust it. Calibration can show what different assumptions imply
+(here −0.80 to −1.09), but not which one holds. The response is a better design: check the
+leads with `did2s`, and compare molecules that all get generics, or model the pre-entry path.
 
 ## Design-based standard errors
 

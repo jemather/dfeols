@@ -119,6 +119,14 @@ break the API).
   known confounding trend: the widened interval missed the true effect at 2M and 8M rows, the
   shifted one covered it). Negative-control outcomes are fitted in one multi-outcome model.
   Warns below 20 controls.
+  Presented as a sensitivity analysis, not a correction: the summary leads with the estimate
+  as fitted and the controls' mu and tau, labels the two versions "if the estimate carries the
+  controls' bias" and "if the bias only adds spread", and states that both assume the controls
+  share the estimate's bias and are independent. When 10 or more controls vary less than half
+  their median SE (draws on the same data, such as placebo or borrowed dates: worth about one
+  control, so mu's SE and tau are too small), the summary notes it and a warning says so
+  (`Calibration.near_copies`, `.spread`). On the Medicare Part D example two control sets give
+  -0.80 and -1.09 for the same estimate of -0.79.
 
 ### Fixed
 

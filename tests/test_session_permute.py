@@ -526,6 +526,23 @@ def test_calibrate_headline_and_bias_warning():
     assert not u.mu_biased and "biased on average" not in u.summary()
 
 
+def test_calibrate_flags_near_copies():
+    rng = np.random.default_rng(5)
+    # 40 placebo-date draws on the same units: their estimates barely move, their SEs are ~0.05
+    copies = [(f"F{i}", 0.3 + 0.01 * rng.normal(), 0.047) for i in range(40)]
+    with pytest.warns(UserWarning, match="look like draws on the same data"):
+        c = calibrate(-0.79, 0.17, copies)
+    assert c.near_copies and "worth about one control" in c.summary()
+    indep = [(f"z{i}", 0.3 + 0.047 * rng.normal(), 0.047) for i in range(40)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        u = calibrate(-0.79, 0.17, indep)
+    assert not u.near_copies and "worth about one control" not in u.summary()
+    few = copies[:5]  # too few to judge
+    with pytest.warns(UserWarning, match="poorly determined"):
+        assert not calibrate(-0.79, 0.17, few).near_copies
+
+
 def test_calibrate_session(data, ds, tmp_path):
     with Session.start(
         "c2",
@@ -552,8 +569,8 @@ def test_calibrate_session(data, ds, tmp_path):
     assert c.mu == f["mu"] and c.tau == f["tau"]
     assert c.widened["se"] >= c.se and c.shifted["coef"] == c.coef - c.mu
     assert c.headline == "shifted" and c.calibrated is c.shifted
-    assert "calibrated, shifted by mu" in c.summary() and "(alternative) widened" in c.summary()
-    assert "calibrated" in c.summary()
+    assert "a sensitivity analysis" in c.summary() and "carries the controls' bias" in c.summary()
+    assert "only adds spread" in c.summary() and "caveat:" in c.summary()
     c2 = type(c).load(c.save(tmp_path / "cal.json"))
     assert c2.tau == c.tau
 
