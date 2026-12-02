@@ -1247,6 +1247,14 @@ def step_fold(acc, part, j: int, P: int, bounds=None):
     return acc
 
 
+def step_fold_bytes(P: int, c: int) -> int:
+    """Most memory a worker's durable running sums (step_fold) hold during a CG step: a block
+    over every tree's level range it has a shard part for, at most all P levels (8c bytes a
+    level, 1 for `seen`), and step_seal's copy of the seen rows when it writes (8c + 8). D11 H
+    L3 (P 36.5M a tree, c 4): up to ~2.4 GB a tree, outside every task's MEMORY until this."""
+    return int(P) * (16 * int(c) + 9)
+
+
 def step_seal(acc):
     """A worker's running sum (step_fold) as a part, (levels, sums), for its file."""
     if acc is None:

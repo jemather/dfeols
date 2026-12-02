@@ -1075,3 +1075,25 @@ def test_fit_with_durable_cg_sums_equals_in_process(tmp_path, monkeypatch, caplo
     assert b.options["crossing_cg"]["mode"] == "pass"
     assert any("files written by the workers" in r.getMessage() for r in caplog.records)
     np.testing.assert_allclose(a.coef(), b.coef(), rtol=1e-10)
+
+
+def test_durable_running_sums_count_against_step_task_memory(monkeypatch, caplog):
+    """The running sums a worker holds through a CG step (step_fold) are left out of no task's
+    MEMORY: CG step tasks share the rest, so their requests grow by 1 / (1 - held share)."""
+    import logging
+    from types import SimpleNamespace
+
+    from dfeols import crossing as cx
+    from dfeols.estimate import durable_held_fraction
+
+    assert cx.step_fold_bytes(36_500_000, 4) == 36_500_000 * 73  # ~2.7 GB: block, seen, sealed copy
+    plan = SimpleNamespace(cg_checkpoint="/x/cg.npz")
+    ex = SimpleNamespace(worker_memory=60e9)
+    monkeypatch.delenv("DFEOLS_DURABLE_CG", raising=False)
+    assert durable_held_fraction(plan, 36_500_000, 4, ex) == 0.0  # off by default
+    monkeypatch.setenv("DFEOLS_DURABLE_CG", "1")
+    assert durable_held_fraction(SimpleNamespace(cg_checkpoint=None), 36_500_000, 4, ex) == 0.0
+    assert durable_held_fraction(plan, 36_500_000, 4, ex) == pytest.approx(36_500_000 * 73 / 60e9)
+    with caplog.at_level(logging.WARNING, logger="dfeols"):
+        assert durable_held_fraction(plan, 36_500_000, 4, SimpleNamespace(worker_memory=4e9)) == 0.5
+    assert any("Use bigger workers" in r.getMessage() for r in caplog.records)
