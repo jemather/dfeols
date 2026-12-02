@@ -40,6 +40,12 @@ of `n_not_identified`. One extra pass over the shards finds the components (`fe_
 in `run["did2s"]`). With two FEs the test is exact; with three or more it is necessary but not
 sufficient.
 
+**When to reach for it.** If `Session.placebo` finds leads in a TWFE fit (it prints a note
+when a lead's |t| is 1.96 or more), fit did2s with event-time terms on the same data. Under
+staggered adoption, TWFE uses already-treated units as controls, which can produce leads on its
+own; did2s's first stage never does. Leads that shrink here came from TWFE; leads that stay are
+a pre-trend. See [the Part D example](inference.md#negative-controls-and-calibration).
+
 ## How it runs
 
 Stage 1 is a normal fit: its singleton passes, then two rounds. The second round also writes

@@ -1,11 +1,24 @@
 # Inference at large N
 
-With tens of millions of rows, robust and cluster SEs get very small, and sampling noise
-is seldom what limits a result. The doubts that remain are about the design: how the
-treatment was assigned, whether it was assigned in clusters, how much bias the
-specification carries, and what population the estimate describes. A session has tools for
-each of these. They run on the session's demeaned data like any model, so they scale the
-same way.
+With tens of millions of rows, a tiny SE is easy to read as a precise answer. Two facts decide
+whether it is one.
+
+- **Precision comes from the units of assignment, not the rows.** With SEs clustered where the
+  treatment varies, adding rows within those units barely changes the SE. In the Medicare
+  Part D example (in [Negative controls](#negative-controls-and-calibration)), the effect of generic entry is
+  −0.790 (SE 0.168) on a 2% sample of prescribers (5.7 million rows) and −0.791 (SE 0.168) on
+  all of them (267 million rows). The information is in about 2,000 molecules.
+  More rows shrink a clustered SE only down to the floor that the number of units sets.
+  Part D is at that floor already at 2%. The synthetic panel below is not, so its SE still falls.
+- **Bias from the design does not shrink at all.** On that same panel the placebo leads are
+  0.23, 0.33 and 0.46 (t 4.2 to 5.7) at both sizes: a pre-entry gap more than half the size
+  of the effect.
+
+**A huge N does not make a well-clustered result over-precise. The risk is in the design, not
+the SE.** The doubts that remain are about how the treatment was assigned, whether it was
+assigned in clusters, how much bias the specification carries, and what population the
+estimate describes. A session has tools for each of these. They run on the session's demeaned
+data like any model, so they scale the same way.
 
 ## Why the usual SEs are not enough
 
@@ -290,6 +303,11 @@ placebo dates: S1, D = year >= entry_or_never at year - shift, added next to D (
     shift -1: 0.231435 (se 0.05487, t 4.22)
     shift -2: 0.33299 (se 0.06307, t 5.28)
     shift -3: 0.458801 (se 0.08174, t 5.61)
+  note: placebo dates differ from zero (largest |t| 5.61): the estimate
+  likely carries bias that more rows will not remove. With staggered adoption, TWFE's
+  leads can also come from comparisons with already-treated units: fit dfeols.did2s
+  with event-time terms (its first stage uses untreated rows only). Leads that remain
+  there point to a pre-trend.
 ```
 
 All three leads are large, and they grow with distance from entry. Molecules that get a
@@ -357,8 +375,26 @@ sample, on OSCER) give the same picture:
 | Randomization p: all / first year / spending | 0.002 / 0.002 / 0.004 | 0.004 / 0.002 / 0.002 |
 | Placebo D, mean (sd): all molecules | −0.092 (0.19) | −0.077 (0.21) |
 
-Fifty times the rows changes no estimate or SE by more than 0.003. The molecules, not the
-prescribers, carry the information.
+Fifty times the rows changes no estimate or SE by more than 0.003 (OSCER job 36576724). With
+SEs clustered by molecule, the information is in the molecules, not the prescribers: the large
+N did not make the result over-precise. It did not make it less biased either. The leads are
+the same size on both samples, so the risk is in the design, not the SE.
+
+**What to do when the leads fail.** Nonzero leads in TWFE have two possible sources, and the
+tools on this page cannot tell them apart:
+
+- **A pre-trend:** the molecules that get generics differ from the others (older drugs,
+  heavily prescribed ones), and their costs were already moving.
+- **TWFE's comparisons under staggered timing:** molecules that got generics earlier serve as
+  controls for later ones. If costs keep falling for years after entry, those comparisons
+  produce leads even without a pre-trend.
+
+[`dfeols.did2s`](did2s.md) separates them. Its first stage estimates the unit and year effects
+on untreated rows only, so already-treated molecules never act as controls. Fit it with
+event-time terms (`second_stage="~ i(rel_year, ref=-1)"`) and read its leads: if they shrink,
+the TWFE leads came from the comparisons; if they stay, the bias is a pre-trend, and the
+estimate needs a design that addresses selection. `placebo` prints this advice whenever a
+lead's |t| is 1.96 or more.
 
 **Reading it together.** A large `n` is not the issue in this design: with SEs clustered
 by molecule, precision is set by the 1,567 molecules, not the 5.7 million rows. Every check

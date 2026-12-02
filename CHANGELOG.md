@@ -105,6 +105,9 @@ break the API).
   treatment as a formula in the time column (`"year >= entry"`), each shift is that formula at
   time - shift on every row instead: calendar arithmetic, exact when units have gaps in their
   times (D9's molecules), checked to reproduce the treatment.
+  When a lead's |t| is 1.96 or more, the summary notes that more rows won't remove the bias
+  and points to `dfeols.did2s` with event-time terms, to tell a pre-trend from TWFE's
+  comparisons with already-treated units.
 - Negative-control calibration (Schuemie et al. 2014), `Session.calibrate(model, treatment,
   outcomes=, placebos=, controls=)` and `dfeols.calibrate`: fits bias ~ N(mu, tau^2) to the
   controls by ML (each b_i ~ N(mu, tau^2 + se_i^2)) and reports the estimate as fitted,

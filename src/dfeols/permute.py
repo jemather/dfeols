@@ -560,7 +560,8 @@ class Placebo:
             else f"shifted along {self.time} within {self.units:,} {self.unit} units"
         )
         lines = [
-            f"placebo dates: {self.model}, {self.treatment} {how}, added next to {self.treatment} ({self.vcov})"
+            f"placebo dates: {self.model}, {self.treatment} {how}, "
+            f"added next to {self.treatment} ({self.vcov})"
         ]
         for y in self.coef:
             o = self.observed[y]
@@ -571,6 +572,20 @@ class Placebo:
                     f"    shift {s:+d}: {b:.6g} (se {e:.4g}, t {b / e:.3g})"
                     + (f"; {edge:,} unit-times held at the end value" if edge else "")
                 )
+        t = [
+            abs(b / e)
+            for y in self.coef
+            for b, e in zip(self.coef[y], self.se[y])
+            if np.isfinite(b) and e > 0
+        ]
+        if t and max(t) >= 1.96:
+            lines += [
+                f"  note: placebo dates differ from zero (largest |t| {max(t):.3g}): the estimate",
+                "  likely carries bias that more rows will not remove. With staggered adoption, TWFE's",
+                "  leads can also come from comparisons with already-treated units: fit dfeols.did2s",
+                "  with event-time terms (its first stage uses untreated rows only). Leads that remain",
+                "  there point to a pre-trend.",
+            ]
         return "\n".join(lines)
 
     def __repr__(self) -> str:

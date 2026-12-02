@@ -556,3 +556,27 @@ def test_calibrate_session(data, ds, tmp_path):
     assert "calibrated" in c.summary()
     c2 = type(c).load(c.save(tmp_path / "cal.json"))
     assert c2.tau == c.tau
+
+
+def test_placebo_note_points_to_did2s():
+    from dfeols.permute import Placebo
+
+    def pb(coefs):
+        return Placebo(
+            model="m",
+            treatment="D",
+            shifts=[-1, -2],
+            unit="u",
+            time="t",
+            vcov="CRV1",
+            observed={"y": {"coef": -0.8, "se": 0.17}},
+            coef={"y": coefs},
+            se={"y": [0.05, 0.06]},
+            edge_cells={},
+            rows=100,
+            units=10,
+        )
+
+    s = pb([0.23, 0.33]).summary()
+    assert "largest |t| 5.5" in s and "dfeols.did2s" in s
+    assert "note:" not in pb([0.05, -0.06]).summary()
