@@ -56,6 +56,7 @@ nav:
   - User guide:
       - How it works: guide/how-it-works.md
       - Formulas: guide/formulas.md
+      - Fixed-effect values: guide/fixef.md
       - Planning a run: guide/planning.md
       - Site profiles: guide/site-profiles.md
       - Progress and ETA: guide/progress.md

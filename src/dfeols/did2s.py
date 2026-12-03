@@ -7,8 +7,8 @@
 
 Stage 1 fits the outcome on the untreated rows (`treatment == 0`) with the first stage's FEs
 (and covariates, if any): an ordinary `fit(subset=...)`, whose round 2 writes each stage-1
-row's FE sum and residual (`predict`), and which keeps the crossing FEs' values
-(`fixef=True`). Every row's outcome is then residualised, y~ = y - x b1 - alpha_i - lambda_t:
+row's FE sum and residual (`predict`), and which keeps the crossing FEs' values as the
+solver leaves them (`_fixef_crossing=True`). Every row's outcome is then residualised, y~ = y - x b1 - alpha_i - lambda_t:
 the crossing FEs' values come from the coordinator, and a local FE (the unit, nested in the
 partition) from its own stage-1 rows in the same shard. Stage 2 regresses y~ on the second
 stage's terms, with no FEs and no intercept.
@@ -227,7 +227,7 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
     r1 = fit(ds, f1_text, subset=subset, vcov="iid", executor=executor, workdir=str(wd / "stage1"),
              label=f"{label}:stage1", collin_tol=collin_tol, iter_tol=iter_tol, iter_maxiter=iter_maxiter,
              level_space_gb=level_space_gb, crossing_precond=crossing_precond, log_every=log_every,
-             record=False, predict=pred_dir, predict_keep=(ROW,), fixef=True, _internals=internals,
+             record=False, predict=pred_dir, predict_keep=(ROW,), _fixef_crossing=True, _internals=internals,
              _cg_rhs=cg_rhs if p1.crossing_iterate else None, **fit_kw)  # fmt: skip
     plan1, lin = internals["plan"], internals["lin"]
     iterate = plan1.crossing_iterate

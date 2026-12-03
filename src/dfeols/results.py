@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+import polars as pl
 
 
 def _t_p(t, df):
@@ -56,7 +57,11 @@ class Result:
         The resolved `fit` arguments; timings by stage; sample counts and provenance; and,
         for IV fits, the estimator, instruments and first-stage statistics.
     fixef : dict
-        With `fit(fixef=True)`: each crossing FE's values, `{fe: {y: array by level code}}`.
+        With `fit(fixef=...)`: each crossing FE's values, `{fe: {y: array by level code}}`
+        (slopes as `fe[[x]]`, NaN for a level with no rows).
+    fixef_dir : str
+        With `fit(fixef=...)`: the folder of every FE's values, one `<fe>.parquet` each
+        (`fixef_table`).
     """
 
     formula: str
@@ -79,6 +84,19 @@ class Result:
     run: dict = field(default_factory=dict)  # sample counts, provenance, dfeols facts (record.run_info)
     iv: dict = field(default_factory=dict)  # IV: estimator, endogenous, instruments, first_stage
     fixef: dict = field(default_factory=dict)  # fit(fixef=True): {crossing fe: {y: values by level code}}
+    fixef_dir: str = ""  # fit(fixef=...): <fe>.parquet per FE, every level (dfeols.fixef)
+
+    def fixef_table(self, fe: str) -> pl.DataFrame:
+        """One FE's estimated values from `fit(fixef=...)`: a row per level in the sample, with
+        its code (`__fe__<fe>`), raw columns, connected `component`, `value` and `slope_<x>`
+        (`value_<y>`, `slope_<x>_<y>` with several outcomes). See `dfeols.fixef`."""
+        if not self.fixef_dir:
+            raise ValueError("this fit kept no FE values: fit(..., fixef=True)")
+        p = Path(self.fixef_dir) / f"{fe}.parquet"
+        if not p.exists():
+            have = sorted(q.stem for q in Path(self.fixef_dir).glob("*.parquet"))
+            raise KeyError(f"no FE {fe!r} in {self.fixef_dir}; have {have}")
+        return pl.read_parquet(p)
 
     def coef(self, y: str | None = None) -> np.ndarray:
         """Coefficients for outcome `y` (default the first), in `coefnames` order."""

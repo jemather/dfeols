@@ -9,6 +9,19 @@ break the API).
 
 ### Added
 
+- `fit(fixef=True)` (or a folder) estimates every FE's value per level, as fixest's `fixef()`:
+  FEs nested in the partition (one more pass over the shards: the nested FEs' least-squares
+  fit to y - x'b - the crossing FEs, split by FE), crossing FEs from the solve, varying slopes
+  (`fe[x]`, `fe[[x]]`, nested or crossing), several outcomes, IV (the FEs of y - x'b with the
+  endogenous regressors' own values, as fixest) and `cells=True` (both by fitting that residual
+  on the FEs alone). One Parquet file per FE in `<workdir>/fixef/`, with the level's code, raw
+  columns, connected component and values (`Result.fixef_table(fe)`). Normalised as fixest:
+  per connected component of the FE graph, the first FE with an intercept absorbs the level
+  and the others are 0 at their lowest-coded level (Ted 2026-12-03). Equal to an exact dense
+  solution to 1e-9 on the dense, sparse and conjugate-gradient paths, and to fixest 0.14.2's
+  `fixef()` after the same shift per component. `Result.fixef` keeps the crossing FEs in memory as
+  before, now normalised; did2s keeps the solver's values (`fit(_fixef_crossing=True)`). See
+  the guide's "Fixed-effect values".
 - `Session.calibrate` takes the controls' covariance from the fits: one-way clustered session
   fits and `placebo` keep each coefficient's per-cluster influence (`influence.npz`,
   `Result.influence()`, `Placebo.influences()`; `dfeols.influence`), whose cross products are

@@ -50,7 +50,7 @@ a pre-trend. See [the Part D example](inference.md#negative-controls-and-calibra
 
 Stage 1 is a normal fit: its singleton passes, then two rounds. The second round also writes
 each stage-1 row's FE sum and residual (`fit(predict=...)`). Stage 1's crossing FEs are kept
-on the coordinator (`fit(fixef=True)`). The unit FE is nested in the partition, so it is
+on the coordinator (as `fit(fixef=True)` reads them, without its normalisation). The unit FE is nested in the partition, so it is
 recovered within each shard. Then come two more passes over the shards:
 
 1. Stage 2's cross-products, and the right-hand side `c` of stage 1's correction to the score

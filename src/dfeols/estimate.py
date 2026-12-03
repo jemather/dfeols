@@ -838,35 +838,100 @@ def _iv_solve_iterate(plan: Plan, acc: dict, N: int, estimator, fuller, collin_t
 
 
 def _crossing_values(plan: Plan, sol: _iv.Solution, acc: dict, m: int) -> dict:
-    """fit(fixef=True): each crossing FE's value per level code, {fe: {y: array}}, NaN for
-    levels with no rows. The sparse path and plan C carry them in lin["G"] (level space, the
-    dummies' coefficients); the dense path has them among the kept columns' coefficients,
-    -A[m:] (a dropped first level is 0). A hidden constant (no local FE intercept) goes into
-    the first crossing FE, so the values sum to round 2's d with the local FEs."""
+    """fit(fixef=...): each crossing FE's values per level code, {fe: {"value": (L, m) or None
+    (fe[[x]]), "slopes": {x: (L, m)}}}, NaN for levels with no rows. The sparse path and plan
+    C carry them in lin["G"] (level space, the dummies' coefficients; no slopes there); the
+    dense path has them among the kept columns' coefficients, -A[m:]: per FE its dummies
+    (a dropped first level is 0), then each slope variable's L columns (_n_dummy's layout).
+    A hidden constant (no local FE intercept) goes into the first crossing FE with an
+    intercept, so the values sum to round 2's d with the local FEs."""
     from .worker import _global_layout
 
     if not plan.global_fes:
         return {}
     lin = sol.lin
-    offs, zpos, P = _global_layout(plan)
+    offs, _, P = _global_layout(plan)
+    out: dict = {}
     if lin.get("G") is not None:
         lev = np.array(lin["G"], np.float64)
-    else:
-        k_tot = acc["ZtZ"].shape[0]
-        beta = np.zeros((k_tot, m))
-        beta[lin["cols"]] = -np.asarray(lin["A"])[m:]
-        lev = np.zeros((P, m))
-        has = zpos >= 0
-        lev[has] = beta[zpos[has]]
-        if plan.const_hidden:
-            L0 = plan.global_fes[0][2]
-            lev[offs[0] : offs[0] + L0] += beta[k_tot - 1]
-    out = {}
-    for i, ((name, _, L), o) in enumerate(zip(plan.global_fes, offs)):
-        v = lev[o : o + L].copy()
-        v[~np.asarray(acc["gpresent"][i], bool)] = np.nan
-        out[name] = {y: v[:, j] for j, y in enumerate(plan.formula.depvars)}
+        for i, ((name, _, L), o) in enumerate(zip(plan.global_fes, offs)):
+            v = lev[o : o + L].copy()
+            v[~np.asarray(acc["gpresent"][i], bool)] = np.nan
+            out[name] = {"value": v, "slopes": {}}
+        return out
+    k_tot = acc["ZtZ"].shape[0]
+    beta = np.zeros((k_tot, m))
+    beta[lin["cols"]] = -np.asarray(lin["A"])[m:]
+    zo = plan.k_x
+    const_done = not plan.const_hidden
+    for i, (name, _, L) in enumerate(plan.global_fes):
+        absent = ~np.asarray(acc["gpresent"][i], bool)
+        cv: dict = {"value": None, "slopes": {}}
+        if plan.fe_intercept(name):
+            v = np.zeros((L, m))
+            v[1:] = beta[zo : zo + L - 1]
+            zo += L - 1
+            if not const_done:
+                v += beta[k_tot - 1]
+                const_done = True
+            v[absent] = np.nan
+            cv["value"] = v
+        for x in plan.fe_slopes(name):
+            v = beta[zo : zo + L].copy()
+            zo += L
+            v[absent] = np.nan
+            cv["slopes"][x] = v
+        out[name] = cv
     return out
+
+
+def _xb_coefs(plan: Plan, sol, m: int) -> tuple[np.ndarray, np.ndarray]:
+    """The reported exogenous regressors' columns among plan.colnames and their coefficients
+    (k, m); IV's endogenous ones are left out (_endog_coefs)."""
+    names = list(sol.coefnames)
+    coef = np.asarray(sol.coef).reshape(len(names), m)
+    ex = [i for i, n in enumerate(names) if n in plan.colnames]
+    idx = np.array([plan.colnames.index(names[i]) for i in ex], dtype=np.int64)
+    return idx, coef[ex]
+
+
+def _fixef_refit(ds, plan: Plan, sol, executor, prog, rows, wd: Path, fixef_dir: Path, label: str, *, N: int,
+                 **kw) -> tuple[dict, dict]:  # fmt: skip
+    """fit(fixef=...) with IV or cells=True: r = y - x'b (IV: the endogenous regressors' own
+    values) as a sidecar per shard, then `y ~ 0 | fes` on it, on the row path, whose FE
+    values are the model's (dfeols.fixef)."""
+    from . import fixef as _fx
+
+    m = len(plan.formula.depvars)
+    idx, beta = _xb_coefs(plan, sol, m)
+    names = list(sol.coefnames)
+    coef = np.asarray(sol.coef).reshape(len(names), m)
+    endog_beta = None
+    if plan.endog_names:
+        endog_beta = np.zeros((len(plan.endog_names), m))
+        for i, n in enumerate(names):
+            if n in plan.endog_names and n not in plan.colnames:
+                endog_beta[plan.endog_names.index(n)] = coef[i]
+    side = wd / "fixef_resid"
+    shutil.rmtree(side, ignore_errors=True)
+    side.mkdir(parents=True)
+    # every row listwise deletion keeps: the refit drops the same singletons as the model
+    rplan = dataclasses.replace(plan, keep_dir=None, drop_singletons=False, cache_dir=None, predict_keep=("__row",))
+    st = {"xb_idx": idx, "xb_beta": beta, "endog_beta": endog_beta, "dir": str(side)}
+    tasks = [(s["id"], rows[s["id"]], (rplan, s["id"], ds.shard_paths(s), st)) for s in ds.shards]
+    prog.add_stage("fixef_resid", rows, title="fixef residuals")
+    prog.start("fixef_resid")
+    executor.run(_fx.shard_resid, tasks, lambda tid, r: None, prog, "fixef_resid")
+    prog.finish("fixef_resid")
+    ys = list(plan.formula.depvars)
+    fes = " + ".join(t.label for t in plan.formula.fe_terms)
+    r = fit(ds, f"{' + '.join(ys)} ~ 0 | {fes}", vcov="iid", executor=executor, workdir=str(wd / "fixef_fit"),
+            label=f"{label}:fixef", record=False, fixef=fixef_dir, _sidecar={"read": str(side), "cols": ys},
+            **kw)  # fmt: skip
+    shutil.rmtree(side, ignore_errors=True)
+    if r.N != N:
+        raise RuntimeError(f"fixef: the residual's fit has {r.N:,} rows, the model {N:,}")
+    return r.fixef, dict(r.run.get("fixef", {}), refit=True)
 
 
 def _tss(plan: Plan, acc: dict, m: int, collin_tol: float, cols=None) -> np.ndarray:
@@ -1587,8 +1652,10 @@ def fit(
     fuller: float | None = None,
     predict: str | os.PathLike | None = None,
     predict_keep: list[str] | tuple[str, ...] = (),
-    fixef: bool = False,
+    fixef: bool | str | os.PathLike = False,
     _glm: dict | None = None,
+    _fixef_crossing: bool = False,
+    _sidecar: dict | None = None,
     _internals: dict | None = None,
     _cg_rhs=None,
 ) -> Result:
@@ -1709,13 +1776,21 @@ def fit(
         Raw columns carried into the `predict` files unchanged, e.g. a row id. `"__row"` is
         the row's position in its shard's files (UInt32, before any row is dropped): with the
         part file's shard number it identifies the row when the data have no id.
-    fixef : bool, default False
-        Keep the crossing FEs' estimated values in `Result.fixef` (`{fe: {y: array}}`, one
-        entry per level code, NaN for a level with no rows), as fixest's `fixef()` does for
-        them. The FEs nested in the partition stay in the shards: `predict`'s `d` minus the
-        crossing values gives them. Normalisation is the solver's (a dropped first level, or
-        CG's), so only sums along the data's FE graph are identified. OLS, crossing FEs
-        without varying slopes; not with `cells=True`.
+    fixef : bool or path, default False
+        Estimate every FE's value per level, as fixest's `fixef()`: `True` writes them to
+        `<workdir>/fixef/`, a path to that folder (replaced). One Parquet file per FE,
+        `<fe>.parquet`, a row per level in the sample: its code (`__fe__<fe>`), raw columns,
+        `component` (connected component of the FE graph), `value` and `slope_<x>` per slope
+        variable (`value_<y>`, `slope_<x>_<y>` with several outcomes); `Result.fixef_table(fe)`
+        reads one. The crossing FEs are also in `Result.fixef` (`{fe: {y: array by level
+        code}}`, slopes as `fe[[x]]`, NaN for a level with no rows). Normalised as fixest
+        does: in each connected component the first FE with an intercept absorbs the level,
+        and every other FE with an intercept is 0 at its lowest-coded level (fixest picks other
+        reference levels, so its values differ by a constant per component and FE); slopes are
+        identified. The FEs nested in the partition take one more pass over the shards. With
+        IV (the residual with the endogenous regressors' own values, as fixest) and
+        `cells=True`, the residual is fitted on the FEs alone, a second fit on the row path.
+        See `dfeols.fixef`.
 
     Returns
     -------
@@ -1768,9 +1843,11 @@ def fit(
         fe_method=fe_method,
         crossing_fe=crossing_fe,
         executor=executor,
-        extra_columns=tuple(_glm["cols"]) if _glm else (),
+        extra_columns=tuple(_glm["cols"]) if _glm else tuple(_sidecar["cols"]) if _sidecar else (),
         subset=subset,
     )
+    if _sidecar:  # fixef with IV or cells: the residual, fitted on the FEs alone (dfeols.fixef)
+        plan = dataclasses.replace(plan, sidecar_dir=str(_sidecar["read"]), sidecar_cols=tuple(_sidecar["cols"]))
     if _glm:  # one IRLS step of dfeols.glm: z and w come from sidecar files per shard
         plan = dataclasses.replace(
             plan,
@@ -1792,8 +1869,15 @@ def fit(
         pdir.mkdir(parents=True, exist_ok=True)
         for old in list(pdir.glob("part-*.parquet")) + list(pdir.glob("part-*.parquet.tmp")):
             old.unlink()
-    if fixef and (cells or probe.iv or any(t.slopes or not t.intercept for t in probe.fe_terms)):
-        raise NotImplementedError("fixef=True: OLS, without cells=True or varying slopes (fe[x])")
+    if fixef is not False and fixef is not None and not probe.fe_terms:
+        raise ValueError("fixef= needs fixed effects in the formula")
+    if _fixef_crossing and (cells or probe.iv):
+        raise NotImplementedError("_fixef_crossing: OLS on the row path")
+    fixef_dir = None
+    if fixef is not False and fixef is not None:
+        if _glm:
+            raise NotImplementedError("fixef= is not available inside a GLM's IRLS steps")
+        fixef_dir = (wd / "fixef") if fixef is True else Path(fixef)
     if cells:
         from . import cells as _cells
 
@@ -1908,7 +1992,7 @@ def fit(
         dropped = sol.dropped
         if dropped:
             log.info("fit %s: dropped collinear regressors: %s", label, dropped)
-        fixef_values = {}  # fixef=True is refused with cells=True
+        cross_values = {}  # fixef with cells=True: a second fit (_fixef_refit)
         peak = {"rss": cres["peak_rss"]}
         timing = cres["timing"]
     else:
@@ -2171,7 +2255,7 @@ def fit(
         dropped = sol.dropped
         if dropped:
             log.info("fit %s: dropped collinear regressors: %s", label, dropped)
-        fixef_values = _crossing_values(plan, sol, acc, m) if fixef else {}
+        cross_values = _crossing_values(plan, sol, acc, m) if (fixef_dir or _fixef_crossing) and not f.iv else {}
         if _internals is not None:  # did2s: stage 1's Gram and layout, for its GMM variance
             _internals.update(plan=plan, ZtZ=acc.get("ZtZ"), lin=sol.lin, coefnames=list(sol.coefnames),
                               coef=np.asarray(sol.coef), Gamma=acc.get("Gamma"), DR=acc.get("DR"),
@@ -2353,6 +2437,30 @@ def fit(
         }
     coefnames = sol.coefnames
 
+    fixef_values, fixef_info = {}, {}
+    if _fixef_crossing:
+        from . import fixef as _fx
+
+        fixef_values = _fx.in_memory(plan, cross_values)
+    elif fixef_dir is not None:  # before the singleton masks go: the pass reads them
+        t_fx = time.time()
+        if f.iv or cells:
+            fixef_values, fixef_info = _fixef_refit(
+                ds, plan, sol, executor, prog, rows, wd, fixef_dir, label, weights=weights,
+                drop_singletons=drop_singletons, crossing_fe=crossing_fe, max_dummy_levels=max_dummy_levels,
+                fe_tol=fe_tol, fe_method=fe_method, iter_tol=iter_tol, iter_maxiter=iter_maxiter,
+                level_space_gb=level_space_gb, crossing_precond=crossing_precond, log_every=log_every, N=N,
+            )  # fmt: skip
+        else:
+            from . import fixef as _fx
+
+            idx, beta = _xb_coefs(plan, sol, m)
+            fixef_info = _fx.recover(plan, ds, executor, prog, rows, cross_values, idx, beta, fixef_dir, label)
+            fixef_values = _fx.in_memory(plan, cross_values)
+        fixef_info["seconds"] = time.time() - t_fx
+        log.info("fit %s: fixed effects in %s (%s), %s", label, fixef_dir,
+                 plural(fixef_info["components"], "connected component"), fmt_td(fixef_info["seconds"]))  # fmt: skip
+
     if cache and not keep_cache:
         shutil.rmtree(wd / "cache", ignore_errors=True)
     if plan.keep_dir:
@@ -2450,6 +2558,8 @@ def fit(
         },
     }
     run["factor_terms"] = _record.factor_terms(f, plan.cat_levels)
+    if fixef_info:
+        run["fixef"] = fixef_info
     if weights:
         run["sum_weights"] = float(acc["sumw"])
     res = Result(
@@ -2477,7 +2587,8 @@ def fit(
         terms=_record.term_rows(f, plan.cat_levels, has_fe=any(t.intercept for t in f.fe_terms)),
         run=run,
         iv=iv_info,
-        fixef=fixef_values if not cells else {},
+        fixef=fixef_values,
+        fixef_dir=str(fixef_dir) if fixef_dir is not None else "",
     )
     res.save(wd / "result.json")
     if acc.get("cg_checkpoint") is not None:  # kept through round 2 (_crossing_cg)
