@@ -915,3 +915,28 @@ def test_plan_c_round2_spreads_over_the_workers(tmp_path, monkeypatch):
                          log_every=1e9, level_space_gb=0, iter_tol=1e-10)
     assert res.options["crossing_cg"]["steps"] > 0
     assert len(_R2_SEEN) >= 2
+
+
+def test_a_pass_waiting_on_its_sums_says_what_for(caplog):
+    """fpp cbin (2026-12-03): demean + X'X sat at 36/36 for 90 min with nothing in the log.
+    The note names the parts not arrived and the state of each part or combine still running."""
+    import logging
+    from types import SimpleNamespace
+
+    from dfeols.executors import DaskExecutor, Reduce, _Pools
+
+    r = Reduce(get=lambda res: res, strip=lambda res: res, combine=lambda *a: sum(a), done=lambda s: None)
+    class Fut:  # hashable, like a Dask future
+        def __init__(self, key):
+            self.key = key
+
+    pools = _Pools(r, lambda fn, *items: Fut(f"c{len(items)}"))
+    pools.expect(3)
+    for k in ("p0", "p1"):
+        pools.add(Fut(k))
+    me = SimpleNamespace(_key_state=lambda key: {"p0": "no-worker"}.get(key))
+    with caplog.at_level(logging.INFO, logger="dfeols"):
+        DaskExecutor._note_sums(me, "demean + X'X", pools, 5400.0)
+    msg = caplog.records[-1].getMessage()
+    assert "after 90 min" in msg and "3 part(s) not arrived" in msg
+    assert "2 part(s) or combine(s) running (1 no-worker, 1 unknown)" in msg

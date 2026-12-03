@@ -800,7 +800,9 @@ def _replace_ahead(cl, max_workers: int, prior_wait: float, clock=time.time,
                            work_left, early_by=early_by)
             brake = braked(st["waits"], quick_wait, pending=pending)
             if brake != st["braked"]:
-                log.info("cluster: the last 2 queue waits were %s %.0f min: %s", "within" if brake else "not all within",
+                # it flips every few minutes while queue waits hover near quick_wait (fpp cbin
+                # 2026-12-03: 40 lines in 90 min): debug
+                log.debug("cluster: the last 2 queue waits were %s %.0f min: %s", "within" if brake else "not all within",
                          quick_wait / 60, "replacements only after workers leave" if brake
                          else f"asking for replacements ahead again (at most {cap} at once)")
                 st["braked"] = brake

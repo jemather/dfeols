@@ -59,8 +59,11 @@ workers come. Per-pass details (late tasks copied to another worker, the combine
 the parts) are debug lines; the fit's `done in` line gives the late-task total. The cluster's
 "a worker has waited N min in the queue" line prints the first time and then at most every
 30 minutes. The pool's routine upkeep (retiring workers before a pass, asking for their
-replacements ahead, keeping idle workers between passes) is debug too; the rows' `workers`
-column shows its result.
+replacements ahead, keeping idle workers between passes, switching between asking for
+replacements ahead and only after workers leave) is debug too; the rows' `workers` column
+shows its result. A pass whose shards are all done but whose sums (the parts combined on the
+workers) are still out 10 minutes later logs a line every 10 minutes: parts not arrived, sums
+ready to combine, and the scheduler state of each part or combine still running.
 
 | Stage | What it does |
 |---|---|

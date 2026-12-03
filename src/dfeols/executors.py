@@ -548,6 +548,7 @@ class DaskExecutor:
     # result it spilled (job 35937527: ENOSPC on 3 workers' local disk) leaves Dask's gather
     # retrying forever ("Couldn't gather keys"), and the coordinator sat 53 min until cancelled
     GATHER_TIMEOUT_S = float(os.environ.get("DFEOLS_GATHER_TIMEOUT_S", "900"))
+    SUMS_NOTE_S = 600.0  # a pass still summing its parts this long after its last task says so
 
     def __init__(
         self,
@@ -641,6 +642,21 @@ class DaskExecutor:
                 "worker may have run out of local disk for spilled data, or died; see its log "
                 "and the scheduler log); DFEOLS_GATHER_TIMEOUT_S sets the limit"
             ) from None
+
+    def _note_sums(self, stage: str, pool, waited: float) -> None:
+        """Say what a pass whose shards are all in still waits for (fpp cbin 2026-12-03: demean
+        + X'X sat at 36/36 for 90 min with nothing in the log): its parts not arrived, and the
+        scheduler state of each part or combine still running."""
+        states: dict = {}
+        for f in list(pool.running):
+            st = self._key_state(f.key) or "unknown"
+            states[st] = states.get(st, 0) + 1
+        log.info(
+            "%s: every shard is done, but its sums are still waited for after %.0f min: %d part(s) "
+            "not arrived, %d sum(s) ready to combine, %d part(s) or combine(s) running (%s)",
+            stage, waited / 60, sum(p.parts_left for p in pool.pools), sum(len(p.ready) for p in pool.pools),
+            len(pool.running), ", ".join(f"{n} {k}" for k, n in sorted(states.items())) or "none",
+        )
 
     def _retire_due(self, stage: str) -> list[str]:
         """Retire, before a pass of `stage` starts, the workers whose lifetime would end during
@@ -980,6 +996,7 @@ class DaskExecutor:
 
         moved = False  # a task's state now on another worker than before: prune after
         last_task = None
+        sums_note = self.SUMS_NOTE_S  # the pass's sums still not in this long after its last task
         t_status = float("-inf")
         try:
             while pending or (feeder is not None and len(feeder)) or (pool and not pool.finished()):
@@ -1102,6 +1119,11 @@ class DaskExecutor:
                         s, mx = self.slots()
                     progress.set_slots(s, mx)
                     progress.running[stage] = {key_to_tid[k] for k in self._running_keys() if k in key_to_tid}
+                if pool and not pending and last_task is not None:
+                    waited = time.perf_counter() - last_task
+                    if waited >= sums_note:
+                        sums_note += self.SUMS_NOTE_S
+                        self._note_sums(stage, pool, waited)
                 progress.tick()
                 diag.tick(backlog)
         finally:
