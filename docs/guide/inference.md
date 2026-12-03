@@ -243,16 +243,24 @@ placebo dates: m1, d shifted along t within 400,000 unit units, added next to d 
 
 At 2 million rows only one of the three is significant. Leads are a test that something is
 wrong, but they measure the pre-trend, not the bias in the estimate, and three are too few
-to calibrate on. The leads are draws on the same rows, so they also aren't independent
-controls.
+to calibrate on. The leads are draws on the same rows, so they aren't independent controls
+either; `calibrate` takes their covariance into account (below), but three are still too few.
 
 **Calibration.** `calibrate` collects controls from:
 - `outcomes=`: outcomes the treatment can't affect, fitted in one model;
 - `placebos=`: each shift of a `placebo` result;
-- `controls=`: `(name, coef, se)` estimates made elsewhere.
+- `controls=`: fits from other sessions as `(name, result, coefficient)`, for example
+  placebo dates fitted on a subset prepared on its own; or plain `(name, coef, se)` numbers.
 
-It fits the bias as N(μ, τ²), with each control b_i ~ N(μ, τ² + se_i²). On the 30
-negative-control outcomes at 2 million rows:
+It fits the bias as N(μ, τ²), with each control b_i ~ N(μ, τ² + se_i²). Controls are often
+draws on the same data, and their errors move together. A one-way clustered session fit
+keeps each coefficient's per-cluster scores (`Result.influence()`), and `calibrate` uses them
+for the controls' covariance, and for each control's covariance with the treatment's
+estimate. This works across sessions and prepared datasets, matched by the cluster's values.
+μ's SE then counts near-copies about once, τ is the spread beyond what the shared noise
+explains, and the shifted version's SE carries μ's SE and its covariance with the estimate.
+Controls given as plain numbers are taken as independent. On the 30 negative-control
+outcomes at 2 million rows:
 
 ```
 negative controls, a sensitivity analysis (Schuemie et al. 2014): m1, d; 30 controls
@@ -290,10 +298,12 @@ what happens when they aren't.
   built from the treated units' own past assume their trend would have continued. Widening
   alone is right only when the controls' biases centre on zero; the summary flags a clearly
   nonzero μ. `shift=False` lists the widened version first.
-- **The controls must be independent.** μ's SE and τ treat each control as a separate
-  study. Placebo dates, borrowed dates and leads are draws on the same data, and draws on
-  the same units can be near-copies: 40 of them may know as much as one. When the controls
-  vary less than their own SEs, the summary and a warning say so.
+- **Pass controls as fits, not numbers, when you can.** Placebo dates, borrowed dates and
+  leads are draws on the same data, and draws on the same units can be near-copies: 40 of
+  them may know as much as one. From their per-cluster scores `calibrate` sees this; from
+  `(name, coef, se)` numbers it can't, and takes them as independent. It then says so, and
+  warns when they vary less than their own SEs. Scores are kept for one-way clustered
+  session fits; two-way clustered, IV and hetero fits give numbers only.
 - **Controls must share the outcome's scale and its confounding.** In Parsons, the only
   candidates are the pitch situation before the call (`top`, `score_adv`, `inning`). They are
   balance checks on different scales, not negative controls for strike calls: calibrating on
@@ -301,7 +311,7 @@ what happens when they aren't.
   Real data need outcomes of the same kind as `y`: other rates, other years' outcomes, or
   outcomes measured before the treatment could act.
 - **With fewer than 20 controls**, μ and τ are poorly determined. dfeols warns but does
-  not refuse. Their own uncertainty is not carried into the shifted or widened SE.
+  not refuse. μ's SE is carried into the shifted SE; τ's own uncertainty is not.
 
 ### On real data: generic entry
 
@@ -385,6 +395,8 @@ negative controls, a sensitivity analysis (Schuemie et al. 2014): S1, D; 40 cont
   patent expiry that would have stopped anyway, the shift over-corrects.
 - **The 40 draws are near-copies.** Their estimates vary by 0.014 while each has an SE of
   0.047, so μ's SE of 0.007 is far too small, and τ = 0 means nothing. The second note says so.
+  Passed as fits, `controls=[(f"F{j}", fit_j, f"F{j}") for j, fit_j in enumerate(fits)]`,
+  their covariance comes from the molecules' scores and μ's SE counts them about once.
 
 **The controls decide the answer.** The same estimate, −0.79, becomes −0.80 with set B and
 −1.09 with set C. Each set embodies an assumption about what would have happened without

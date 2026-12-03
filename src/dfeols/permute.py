@@ -543,6 +543,17 @@ class Placebo:
     timing: dict = field(default_factory=dict)
     path: str = ""
     expression: str | None = None  # placebo dates from the treatment's formula at time - shift
+    cluster: str | None = None
+    influence: str | None = None  # file beside path: each shift's per-cluster influence
+
+    def influences(self):
+        """Each shift's per-cluster influence (`dfeols.influence.Influence`, coefficients
+        named as in `controls`), kept for one-way clustered placebos; None otherwise."""
+        from . import influence as _influence
+
+        if not (self.influence and self.path):
+            return None
+        return _influence.load(Path(self.path).parent / self.influence)
 
     def controls(self, y: str | None = None) -> list[tuple[str, float, float]]:
         """(name, coef, se) per shift: negative controls for `calibrate`."""
@@ -701,6 +712,7 @@ def _interaction_terms(given: dict, treat: str, kept: list, collinear: list, d) 
 
 def run(mgr, req: dict) -> dict:
     """Manager side of Session.permute and Session.placebo."""
+    from . import influence as _influence
     from .expr import columns as _expr_columns
     from .expr import expand as _expand
     from .linalg import collinear_keep, solve_spd
@@ -822,6 +834,13 @@ def run(mgr, req: dict) -> dict:
     m = d.manifest
     N = int(m["rows"])
     fe_levels, cls, nested, G, cl = _cluster_setup(m, names_cl)
+    # placebo dates keep each shift's per-cluster influence for calibrate (dfeols.influence)
+    keep_psi = bool(kind == "placebo" and vtype == "CRV1" and len(cls) == 1 and G and G > 1)
+    if keep_psi:
+        cls = [dict(cls[0], keep_scores=True)]
+        cl = cls[0]
+    psi_keep: dict = {}  # shift index k -> {y: psi over psi_codes}
+    psi_codes = None
 
     ta = time.time()
     tag = req.get("id") or int(t0)
@@ -1034,7 +1053,7 @@ def run(mgr, req: dict) -> dict:
                         A[ny + no + j * m_b + i] = -coef[no + i]
                         H[ny + no + j * m_b + i, no + i] = 1.0
                     maps.append((f"k{j}_", A, H))
-                accs = {gp: _MeatAcc(len(ys), k_reg, (vtype,), cls) for gp, *_ in maps}
+                accs = {gp: _MeatAcc(len(ys), k_reg, (vtype,), cls, keep_scores=keep_psi) for gp, *_ in maps}
 
                 def on(tid, rr, accs=accs):
                     for gp, a_ in accs.items():
@@ -1087,6 +1106,14 @@ def run(mgr, req: dict) -> dict:
                             V = vcov_hetero(bread, meats[f"k{j}_"]["hetero"][jy], N, dfk)
                         else:
                             V = vcov_crv1(bread, meats[f"k{j}_"]["crv"][jy], N, dfk, G)
+                            kept_ = accs[f"k{j}_"].kept if keep_psi else None
+                            if kept_ is not None:
+                                codes_, S_ = kept_
+                                if psi_codes is None:
+                                    psi_codes = codes_
+                                if np.array_equal(codes_, psi_codes):
+                                    c_ = np.sqrt(_influence.crv1_factor(N, dfk, G))
+                                    psi_keep.setdefault(k, {})[y] = c_ * (S_[jy] @ bread)[:, no]
                     for i, o in enumerate(tested):
                         b = float(coef[no + i, jy])
                         C[o][y][k] = b
@@ -1200,6 +1227,14 @@ def run(mgr, req: dict) -> dict:
         }
         keys = ("model", "label", "treatment", "shifts", "unit", "time", "vcov", "coef", "se")
     path = folder / f"{n:03d}-{label}.json"
+    if kind == "placebo" and psi_keep and psi_codes is not None:
+        names = [f"{treat} {s_:+d}" for s_ in shifts]  # Placebo.controls' names
+        nan = np.full(len(psi_codes), np.nan)
+        psi = {y: np.column_stack([psi_keep.get(k, {}).get(y, nan) for k in range(K)]) for y in ys}
+        ip = folder / f"{n:03d}-{label}.{_influence.FILE}"
+        _influence.save(ip, psi_codes, psi, names, names_cl[0], m["dataset"]["meta_sha256"],
+                        m["dataset"]["root"])  # fmt: skip
+        doc["influence"] = ip.name
     _write_json(path, doc)
     mgr.event(
         "permutation" if kind == "permute" else "placebo",

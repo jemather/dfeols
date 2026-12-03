@@ -15,7 +15,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 import dfeols
-from dfeols.calibrate import calibrate, empirical_null
+from dfeols.calibrate import calibrate, empirical_null, joint_null
 from dfeols.formula import pyfixest_tol_kwargs
 from dfeols.permute import _row_values, donors, p_value, row_split
 from dfeols.session import Session
@@ -558,15 +558,17 @@ def test_calibrate_session(data, ds, tmp_path):
         m = s.fit("y ~ d + x", cluster="unit")
         pb = s.placebo(m, "d", unit="unit", time="t", shifts=[-2, -3])
         with pytest.warns(UserWarning, match="negative controls"):
-            c = s.calibrate(m, "d", outcomes=["z1", "z2", "z3"], placebos=pb, controls=[("ext", 0.01, 0.05)])
+            with pytest.warns(UserWarning, match="taken as independent"):
+                c = s.calibrate(
+                    m, "d", outcomes=["z1", "z2", "z3"], placebos=pb, controls=[("ext", 0.01, 0.05)]
+                )
     assert c.n == 6 and [x[0] for x in c.controls][:3] == ["z1", "z2", "z3"]
     pdf = data.to_pandas()
     for i, z in enumerate(["z1", "z2", "z3"]):
         r = pf.feols(f"{z} ~ d + x | unit + t", data=pdf, vcov={"CRV1": "unit"}, **pyfixest_tol_kwargs(1e-13))
         np.testing.assert_allclose(c.controls[i][1], r.coef()["d"], rtol=1e-6)
         np.testing.assert_allclose(c.controls[i][2], r.se()["d"], rtol=1e-6)
-    f = empirical_null([x[1] for x in c.controls], [x[2] for x in c.controls])
-    assert c.mu == f["mu"] and c.tau == f["tau"]
+    assert c.joint == 5  # the outcomes and the placebo dates; "ext" is a number
     assert c.widened["se"] >= c.se and c.shifted["coef"] == c.coef - c.mu
     assert c.headline == "shifted" and c.calibrated is c.shifted
     assert "a sensitivity analysis" in c.summary() and "carries the controls' bias" in c.summary()
@@ -597,3 +599,92 @@ def test_placebo_note_points_to_did2s():
     s = pb([0.23, 0.33]).summary()
     assert "largest |t| 5.5" in s and "dfeols.did2s" in s
     assert "note:" not in pb([0.05, -0.06]).summary()
+
+
+def test_influence_gives_crv1_and_cross_covariances(data, ds, tmp_path, tmp_path_factory):
+    """A session fit's per-cluster influence: its cross product is the fit's CRV1 vcov, and
+    across outcomes the CRV1 covariance of their estimates (var(b1 - b2) is the CRV1 variance
+    of the regression of z1 - z2). The same estimate on the data prepared again (other cluster
+    codes) is matched by the cluster's values."""
+    d2 = data.with_columns(zd=pl.col("z1") - pl.col("z2"))
+    ds2 = dfeols.prep(
+        d2.sort("unit", descending=True),
+        shard_dir=tmp_path_factory.mktemp("shards_rev"),
+        partition="unit",
+        fixed_effects=["unit", "t"],
+        clusters=["unit"],
+        target_rows=700,
+    )
+    kw = dict(cluster="unit", poll=0.05, progress=False, root=tmp_path / "s")
+    with Session.start(
+        "i1", ds.root, "unit + t", ["y", "d", "x", "z1", "z2"], demeaned=tmp_path / "a", **kw
+    ) as s:
+        m = s.fit("y ~ d + x", cluster="unit")
+        z = s.fit("z1 + z2 ~ d + x", cluster="unit")
+        pb = s.placebo(m, "d", unit="unit", time="t", shifts=[-2, -3])
+    with Session.start(
+        "i2", ds2.root, "unit + t", ["y", "d", "x", "zd"], demeaned=tmp_path / "b", **kw
+    ) as s2:
+        m2 = s2.fit("y ~ d + x", cluster="unit")
+        zd = s2.fit("zd ~ d + x", cluster="unit")
+    I = m.influence()
+    np.testing.assert_allclose(I.psi["y"].T @ I.psi["y"], m.vcov(), rtol=1e-10)
+    Iz = z.influence()
+    a, b = Iz.column("d", "z1"), Iz.column("d", "z2")
+    v_diff = float((a - b) @ (a - b))
+    np.testing.assert_allclose(v_diff, zd.vcov()[0, 0], rtol=1e-8)
+    Ip = pb.influences()
+    np.testing.assert_allclose(np.sqrt((Ip.psi["y"] ** 2).sum(0)), pb.se["y"], rtol=1e-10)
+    # m2 is m on the data prepared again: across datasets, matched by the unit's values
+    from dfeols import influence as inf
+
+    P, have = inf.align([I, m2.influence()], [I.column("d"), m2.influence().column("d")])
+    assert all(have) and P.shape[0] == U
+    np.testing.assert_allclose(P[:, 0], P[:, 1], rtol=1e-8, atol=1e-14)
+
+
+def test_joint_null_counts_near_copies_once():
+    """Controls with equicorrelated noise (rho 0.9, as placebo dates on the same units): mu's
+    SE from their covariance matches mu's spread over draws, where the independent fit's is
+    far too small; with independent noise the two agree."""
+    rng = np.random.default_rng(11)
+    n, se, reps = 40, 0.05, 2000
+    for rho in (0.9, 0.0):
+        C = se**2 * (rho * np.ones((n, n)) + (1 - rho) * np.eye(n))
+        L = np.linalg.cholesky(C)
+        mus, ses, ind = [], [], []
+        for _ in range(reps):
+            b = 0.02 + L @ rng.normal(size=n)
+            f = joint_null(b, C)
+            mus.append(f["mu"])
+            ses.append(f["mu_se"])
+            ind.append(empirical_null(b, np.full(n, se))["mu_se"])
+        sd = np.std(mus)
+        assert abs(np.mean(mus) - 0.02) < 4 * sd / np.sqrt(reps)
+        assert 0.85 < np.median(ses) / sd < 1.2, (rho, np.median(ses), sd)
+        if rho:
+            assert np.median(ind) / sd < 0.25  # the independent fit: about 1/sqrt(n rho)
+        cover = np.mean(np.abs(np.array(mus) - 0.02) <= 1.96 * np.array(ses))
+        assert cover > 0.9
+
+
+def test_calibrate_cov_shifts_variance():
+    """The shifted version's variance: se^2 + tau^2 + se(mu)^2 - 2 cov(b, mu)."""
+    n, se = 30, 0.05
+    C = se**2 * (0.8 * np.ones((n, n)) + 0.2 * np.eye(n))
+    rng = np.random.default_rng(2)
+    b = 0.01 + np.linalg.cholesky(C) @ rng.normal(size=n)
+    ctl = [(f"F{i}", float(x), se) for i, x in enumerate(b)]
+    ct = np.full(n, 0.5 * se * 0.04)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        c = calibrate(0.1, 0.04, ctl, cov=C, cov_treatment=ct)
+    f = joint_null(b, C)
+    assert c.mu == f["mu"] and c.mu_se == f["mu_se"] and c.joint == n and not c.near_copies
+    want = np.sqrt(0.04**2 + f["tau"] ** 2 + f["mu_se"] ** 2 - 2 * float(f["w"] @ ct))
+    np.testing.assert_allclose(c.shifted["se"], want)
+    assert "from their clusters' scores" in c.summary() and "worth about one control" not in c.summary()
+    # without cov: independent, the shifted se still adds mu's se
+    with pytest.warns(UserWarning, match="look like draws on the same data"):
+        u = calibrate(0.1, 0.04, ctl)
+    np.testing.assert_allclose(u.shifted["se"], np.sqrt(0.04**2 + u.tau**2 + u.mu_se**2))

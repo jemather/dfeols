@@ -54,6 +54,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
+from . import influence as _influence
 from .crossing import sorted_unique
 from .executors import SerialExecutor
 from .formula import Formula, fe_components, parse
@@ -595,6 +596,14 @@ def model_meat(parts, T: list[str], maps, vcov_types: tuple, cluster) -> dict:
                 cluster_local=bool(c["local"]),
             )
             _meat(ns, X, E, w, codes[i], out, prefix=gp if i == 0 else f"{gp}c{i}_")
+            if i == 0 and c.get("keep_scores") and bool(c["local"]) and "CRV1" in ns.vcov_types:
+                # the per-cluster score sums too (a cluster crossing the partition returns
+                # them anyway): calibrate's joint covariance of estimates (dfeols.influence)
+                kept: dict = {}
+                _meat(SimpleNamespace(vcov_types=("CRV1",), cluster=ns.cluster, cluster_local=False),
+                      X, E, w, codes[i], kept)  # fmt: skip
+                out[gp + "kept_codes"] = kept["cluster_codes"]
+                out[gp + "kept_scores"] = kept["cluster_scores"]
     out["timing"] = {"total": time.perf_counter() - t0, "maxrss_gb": _maxrss_gb()}
     return out
 
@@ -604,8 +613,11 @@ class _MeatAcc:
     and a&b; a cluster crossing the partition by its scores per level, the intersection's
     sparsely), combined at the end as V_a + V_b - V_ab is linear in the meat."""
 
-    def __init__(self, ne: int, kk: int, vcov: tuple, cls: list[dict]):
+    def __init__(self, ne: int, kk: int, vcov: tuple, cls: list[dict], keep_scores: bool = False):
         self.ne, self.kk = ne, kk
+        # one-way CRV1 with keep_scores: the score sums per cluster, (codes, ne x G x kk)
+        self.keep = [] if keep_scores and "CRV1" in vcov and len(cls) == 1 else None
+        self.kept = None
         self.rss = np.zeros(ne)
         self.hetero = np.zeros((ne, kk, kk)) if "hetero" in vcov else None
         self.crvs = []
@@ -623,6 +635,11 @@ class _MeatAcc:
         self.rss += r[gp + "rss"]
         if self.hetero is not None:
             self.hetero += r[gp + "meat_hetero"]
+        if self.keep is not None:
+            if gp + "kept_codes" in r:
+                self.keep.append((r[gp + "kept_codes"], r[gp + "kept_scores"]))
+            elif gp + "cluster_codes" in r:
+                self.keep.append((r[gp + "cluster_codes"], r[gp + "cluster_scores"]))
         for i, e in enumerate(self.crvs):
             px = gp if i == 0 else f"{gp}c{i}_"
             if px + "meat_crv" in r:
@@ -634,6 +651,14 @@ class _MeatAcc:
                 e["parts"].append((r[px + "cluster_codes"], r[px + "cluster_scores"]))
 
     def finish(self) -> dict:
+        if self.keep is not None:
+            cc = [c_ for c_, _ in self.keep]
+            uniq, inv = np.unique(np.concatenate(cc) if cc else np.zeros(0, np.int64), return_inverse=True)
+            S = np.zeros((self.ne, len(uniq), self.kk))
+            for j in range(self.ne):
+                if cc:
+                    np.add.at(S[j], inv, np.concatenate([s_[j] for _, s_ in self.keep]))
+            self.kept = (uniq, S)
         for e in self.crvs:
             if e["scores"] is not None:
                 for j in range(self.ne):
@@ -1675,9 +1700,24 @@ def fit_model(
     meat_seconds = None
     rss_gb = 0.0
     meats = {gp: {"rss": rss_gram[gp], "hetero": None, "crv": None} for gp, *_ in groups}
+    accs: dict = {}
     if any(v in ("hetero", "CRV1") for v in vm) and groups[0][2].shape[1]:
         passes = 1
-        accs = {gp: _MeatAcc(A_.shape[1], H_.shape[1], vm, cls) for gp, A_, H_ in groups}
+        # one-way CRV1 keeps each cluster's scores for calibrate's covariance across fits
+        # (dfeols.influence), when they are small
+        keep = (
+            "CRV1" in vm
+            and len(cls) == 1
+            and not is_iv
+            and int(cls[0]["G"]) * groups[0][2].shape[1] * len(ys) <= _influence.MAX_ENTRIES
+        )
+        if keep:
+            cls = [dict(cls[0], keep_scores=True)]
+            cl = cls[0]
+        accs = {
+            gp: _MeatAcc(A_.shape[1], H_.shape[1], vm, cls, keep_scores=keep and gp == "")
+            for gp, A_, H_ in groups
+        }
         peak = {"rss": 0.0}
 
         def on(tid, r):
@@ -1914,8 +1954,63 @@ def fit_model(
         run=run,
         iv=iv_info,
     )
+    kept = accs[""].kept if "" in accs else None
+    if kept is not None and G and G > 1:
+        c_ = np.sqrt(_influence.crv1_factor(N, dfk_cl, G))
+        codes_, S_ = kept
+        psi = {y: c_ * (S_[j] @ breads[j])[:, meat_idx] for j, y in enumerate(ys)}
+        _influence.save(wd / _influence.FILE, codes_, psi, coefnames, names_cl[0],
+                        m["dataset"]["meta_sha256"], m["dataset"]["root"])  # fmt: skip
     res.save(wd / "result.json")
     return res
+
+
+def _joint_cov(inf0, treatment: str, y0: str, se0: float, found: list, infl: list):
+    """The controls' covariance and each one's covariance with the treatment's estimate, from
+    the fits' per-cluster influence (dfeols.influence): (cov, cov_treatment, how many controls
+    it covers), or (None, None, 0) when none has it. A control without it is taken as
+    independent of the others and of the estimate (its variance its SE squared)."""
+    import warnings
+
+    items = [inf0] + [i for i, _, _ in infl]
+    vecs = [inf0.column(treatment, y0) if inf0 is not None and treatment in inf0.coefnames else None]
+    for inf, cn, y in infl:
+        ok = inf is not None and cn in inf.coefnames and y in inf.psi
+        v = inf.column(cn, y) if ok else None
+        vecs.append(v if v is not None and np.isfinite(v).all() else None)
+    if not any(v is not None for v in vecs[1:]):
+        return None, None, 0
+    try:
+        P, have = _influence.align(items, vecs)
+    except (ValueError, KeyError) as e:
+        warnings.warn(
+            f"calibrate: the controls' covariance is not used ({e}); taken as independent", stacklevel=3
+        )
+        return None, None, 0
+    n = len(found)
+    C = P.T @ P
+    se = np.array([c[2] for c in found])
+    cov = np.diag(se**2)
+    hc = np.array(have[1:])
+    idx = np.flatnonzero(hc)
+    cov[np.ix_(idx, idx)] = C[1:, 1:][np.ix_(idx, idx)]
+    cov[idx, idx] = se[idx] ** 2  # each fit's own CRV1 variance
+    cov_t = np.zeros(n)
+    if have[0]:
+        cov_t[idx] = C[0, 1:][idx]
+    joint = int(hc.sum())
+    if joint < n:
+        warnings.warn(
+            f"calibrate: {n - joint} of {n} controls have no per-cluster scores (not one-way clustered "
+            "session fits, or given as numbers); they are taken as independent",
+            stacklevel=3,
+        )
+    if not have[0]:
+        warnings.warn(
+            "calibrate: the model has no per-cluster scores; its covariance with the controls is taken as 0",
+            stacklevel=3,
+        )
+    return cov, cov_t, joint
 
 
 def session_record(res: Result, y: str | None = None, **kwargs) -> dict:
@@ -3973,9 +4068,12 @@ class Session:
         the estimate if it carries the controls' average bias (minus mu, SE widened to
         sqrt(se^2 + tau^2)) and if the bias only adds spread (widened only). Neither is a
         corrected estimate. Both assume the controls share the estimate's bias, which the data
-        can't test, and are independent; placebo and borrowed dates are draws on the same data
-        and can be near-copies, which the summary and a warning flag. Prefer placebo leads and a
-        design that addresses them (`dfeols.did2s`) to shifting by mu.
+        can't test. Controls that are draws on the same data (placebo and borrowed dates, control
+        outcomes on the same rows) share noise: their covariance, and each one's covariance with
+        the estimate, come from the fits' per-cluster influence (`Result.influence`, kept by
+        one-way clustered session fits), so near-copies count about once. Controls given as
+        numbers are taken as independent. Prefer placebo leads and a design that addresses them
+        (`dfeols.did2s`) to shifting by mu.
 
         Parameters
         ----------
@@ -3989,8 +4087,10 @@ class Session:
             `treatment` coefficient is a control.
         placebos : Placebo or list of Placebo, optional
             `placebo` results: each shift is a control.
-        controls : list of (name, coef, se), optional
-            Controls estimated elsewhere.
+        controls : list, optional
+            Controls estimated elsewhere: `(name, result, coefficient[, outcome])` for a fit
+            (a `Result` from any session, on the same cluster variable; its per-cluster
+            influence gives the covariance), or `(name, coef, se)` numbers (independent).
         shift : bool
             List the shifted version first (default, `Calibration.calibrated`); False lists the
             widened-only version first.
@@ -4013,6 +4113,8 @@ class Session:
         j = list(res.coefnames).index(treatment)
         y0 = next(iter(res.outcomes))
         found: list[tuple[str, float, float]] = []
+        # each control's per-cluster influence, for their covariance: (Influence, coef name, y)
+        infl: list = []
         if outcomes:
             outcomes = [outcomes] if isinstance(outcomes, str) else list(outcomes)
             rhs = res.formula.split("~", 1)[1].strip()
@@ -4025,16 +4127,36 @@ class Session:
                 timeout=timeout,
             )
             jn = list(nc.coefnames).index(treatment)
+            inf_nc = nc.influence()
             for y in outcomes:
                 found.append((y, float(nc.coef(y)[jn]), float(np.sqrt(nc.vcov(y)[jn, jn]))))
+                infl.append((inf_nc, treatment, y))
         if placebos is not None:
             for p in [placebos] if not isinstance(placebos, (list, tuple)) else placebos:
-                found.extend(p.controls(y0 if y0 in p.coef else None))
+                yp = y0 if y0 in p.coef else None
+                cs = p.controls(yp)
+                inf_p = p.influences()
+                found.extend(cs)
+                infl.extend((inf_p, c[0], yp or next(iter(p.coef))) for c in cs)
         for c in controls or []:
-            found.append((str(c[0]), float(c[1]), float(c[2])))
+            if len(c) >= 3 and isinstance(c[1], Result):  # (name, Result, coefficient[, outcome])
+                r_, cn = c[1], str(c[2])
+                yc = str(c[3]) if len(c) > 3 else next(iter(r_.outcomes))
+                if cn not in r_.coefnames:
+                    raise ValueError(f"controls: {cn!r} is not a regressor of {r_.label}")
+                jc = list(r_.coefnames).index(cn)
+                found.append((str(c[0]), float(r_.coef(yc)[jc]), float(np.sqrt(r_.vcov(yc)[jc, jc]))))
+                infl.append((r_.influence(), cn, yc))
+            else:
+                found.append((str(c[0]), float(c[1]), float(c[2])))
+                infl.append((None, None, None))
         b = float(res.coef(y0)[j])
         se = float(np.sqrt(res.vcov(y0)[j, j]))
-        return _calibrate(b, se, found, model=res.label, treatment=treatment, shift=shift)
+        cov, cov_t, joint = _joint_cov(res.influence(), treatment, y0, se, found, infl)
+        return _calibrate(
+            b, se, found, model=res.label, treatment=treatment, shift=shift, cov=cov, cov_treatment=cov_t,
+            joint=joint,
+        )  # fmt: skip
 
     def add_variable(self, name: str, expression: str, *, timeout: float | None = None) -> Session:
         """Create a variable from raw columns of the dataset, demeaned on the session's FEs.

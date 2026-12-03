@@ -31,4 +31,6 @@
 
 ::: dfeols.calibrate.Calibration
 
+::: dfeols.influence.Influence
+
 ::: dfeols.clustering.ClusterDiagnostic

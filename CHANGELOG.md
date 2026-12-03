@@ -9,6 +9,19 @@ break the API).
 
 ### Added
 
+- `Session.calibrate` takes the controls' covariance from the fits: one-way clustered session
+  fits and `placebo` keep each coefficient's per-cluster influence (`influence.npz`,
+  `Result.influence()`, `Placebo.influences()`; `dfeols.influence`), whose cross products are
+  the CRV1 covariance of any two estimates on the same clusters, across sessions and prepared
+  datasets too (matched by the cluster's values). μ is the inverse-variance weighted mean,
+  its SE the sandwich w'(τ²I + Σ)w, τ the moment estimate allowing for Σ
+  (`calibrate.joint_null`), so near-copies (placebo or borrowed dates on the same units)
+  count about once. `controls=` takes `(name, result, coefficient)` fits as well as numbers.
+  The shifted version's SE now adds μ's SE and subtracts twice the estimate's covariance with
+  μ (plain-number controls: μ's SE only); before, it was sqrt(se² + τ²). On synthetic panels,
+  40 fake dates gave μ an SE of 0.0005 against a spread over draws of 0.002; with the
+  covariance it is 0.002.
+
 - did2s records carry `structures.did` (did/0.1): units and rows by first treated period, never
   treated included, counted in the stage-2 sums pass. Written when the unit FE is nested in the
   partition and the period FE is a data column (not for an interaction such as
