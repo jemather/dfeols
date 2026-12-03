@@ -160,6 +160,8 @@ break the API).
 
 ### Fixed
 
+- Log: the pool's routine upkeep lines (retiring N workers before the pass, N workers retire within M min and replacements asked, keeping N idle workers between passes) are debug; a long fit_glm (OSCER 36606965) printed one every few minutes between its iteration lines.
+
 - Progress files: a finished stage's `elapsed_seconds` kept counting to the end of the run, so
   the first of did2s's three passes showed 150 s of a 200 s fit (cms_partd_did2s, OSCER
   36593636; it took 75 s). It now stops when the stage finishes.

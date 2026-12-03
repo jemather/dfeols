@@ -658,7 +658,7 @@ class DaskExecutor:
         due = due_to_retire(lives, expect, max_fraction=self.retire_max_fraction)
         if not due:
             return []
-        log.info(
+        log.debug(  # routine: before most passes of a long fit (36606965)
             "%s: retiring %d of %d workers before the pass, not during it (their lifetime ends "
             "within %.0f min%s)",
             stage, len(due), len(lives), max(max(lives[w][0] for w in due), 0) / 60,

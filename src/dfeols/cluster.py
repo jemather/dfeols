@@ -822,7 +822,9 @@ def _replace_ahead(cl, max_workers: int, prior_wait: float, clock=time.time,
                 ceil.observe(now, len(seen))
                 target, extra = ceil.clip(n, extra, len(plan), len(due))
             if extra > st["extra"]:
-                log.info("cluster: %d worker(s) retire within %.0f min; asking for %d replacement(s) now, "
+                # routine on a long fit (36606965: every few minutes): debug, like the others
+                # that manage the pool; the rows' workers column shows the result
+                log.debug("cluster: %d worker(s) retire within %.0f min; asking for %d replacement(s) now, "
                          "%d ahead in all (at most %d; queue waits so far up to %.0f min, oldest waiting %.0f min)",
                          len(due), lead / 60, extra - st["extra"], extra, cap,
                          max(st["waits"], default=prior_wait) / 60, pending / 60)
@@ -888,7 +890,7 @@ class PoolHold:
         self.peak = max(self.peak, int(n))
         held = self.peak - n
         if held > 0 and not self.held:
-            log.info("cluster: keeping %d idle worker(s) between passes (adapt alone wants %d of %d); "
+            log.debug("cluster: keeping %d idle worker(s) between passes (adapt alone wants %d of %d); "
                      "the fit has more passes to run", held, n, self.peak)
         self.held = max(held, 0)
         return max(n, self.peak)

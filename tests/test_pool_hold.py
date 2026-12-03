@@ -220,3 +220,20 @@ def test_executor_installs_the_hold_under_replace_ahead(monkeypatch, tmp_path):
         assert not hold.active
     finally:
         cl.close()
+
+
+def test_keeping_idle_workers_is_a_debug_line(caplog):
+    """Holding idle workers between passes is routine on a long fit (OSCER 36606965: a line
+    every few minutes among fit_glm's iteration lines): debug, not info."""
+    import logging
+
+    hold = cmod.PoolHold()
+    hold.enter()
+    with caplog.at_level(logging.INFO, logger="dfeols"):
+        assert hold.target(10) == 10
+        assert hold.target(4) == 10  # holds 6
+    assert not [r for r in caplog.records if "idle worker" in r.getMessage()]
+    with caplog.at_level(logging.DEBUG, logger="dfeols"):
+        hold.held = 0
+        hold.target(4)
+    assert any("idle worker" in r.getMessage() for r in caplog.records)
