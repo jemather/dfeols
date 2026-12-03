@@ -303,7 +303,7 @@ def first_stage(
             "endogenous": name,
             "instruments": fs["inst_names"],
             "coef": pi.tolist(),
-            "r2": float(1 - rss / tss),
+            "r2": float(1 - rss / tss) if tss > 0 else float("nan"),
             "partial_r2": float(1 - rss / rss_x1),
             "rss": float(rss),
             "f_stat": [] if exact else [_test("f_iid", ((rss_x1 - rss) / q) / (rss / (N - dfk)), q, N - dfk)],

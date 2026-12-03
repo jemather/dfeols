@@ -203,6 +203,15 @@ def test_record(unbalanced, tmp_path):
     rec2 = __import__("json").loads((tmp_path / "s" / "result.estrec.json").read_text())
     assert rec2["parameters"][0]["did"] == {"type": "simple"}
     assert rec2["metrics"]["n_units"] == simple.run["n_units"] > 0
+    # structures.did: units and rows by first treated period, from the data
+    first = df.filter(pl.col("D") == 1).group_by("unit").agg(pl.col("time").min().alias("c"))
+    by = df.join(first, on="unit", how="left").group_by("c").agg(pl.col("unit").n_unique(), pl.len())
+    never = {None: {"never_treated": True}}
+    rows = by.iter_rows()
+    want = sorted(({"cohort": c, "n_units": n, "n_rows": m, **never.get(c, {})} for c, n, m in rows),
+                  key=lambda c: (c["cohort"] is not None, c["cohort"]))  # fmt: skip
+    assert rec["structures"]["did"] == {"kind": "object", "cohorts": want}
+    assert want[0]["cohort"] is None and len(want) > 2
 
 
 @pytest.mark.parametrize("first,second,cluster,weights", CASES[:3])
@@ -325,3 +334,17 @@ def test_errors(balanced, tmp_path):
         dfeols.did2s(ds, "y", "~ 0 | unit + time", "~ D | time", "D", "unit", workdir=str(tmp_path))
     with pytest.raises(ValueError, match="needs fixed effects"):
         dfeols.did2s(ds, "y", "~ x", "~ D", "D", "unit", workdir=str(tmp_path))
+
+
+def test_constant_untreated_outcome_no_warning(unbalanced, tmp_path):
+    # cms_partd_did2s S1b (OSCER 36593636): brand_share is 1 on every untreated row, so stage 1's
+    # within TSS is 0; its R2 is nan, without numpy's 0/0 RuntimeWarning
+    df, _ = unbalanced
+    d = df.with_columns(yc=pl.when(pl.col("D") == 0).then(1.0).otherwise(pl.col("y")))
+    ds = _prep(d, tmp_path / "shards")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        r = dfeols.did2s(ds, "yc", "~ 0 | unit + time", "~ D", "D", "unit", workdir=str(tmp_path / "fit"),
+                         log_every=1e9)  # fmt: skip
+    s1 = __import__("json").loads((tmp_path / "fit" / "stage1" / "result.json").read_text())
+    assert np.isnan(next(iter(s1["outcomes"].values()))["r2_within"]) and np.isfinite(r.coef()).all()

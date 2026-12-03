@@ -466,7 +466,8 @@ class Progress:
                     "eta_seconds": eta,
                     "eta_band_seconds": band,
                     "eta_seconds_at_max_workers": eta_max,
-                    "elapsed_seconds": (now - st.started) if st.started else 0,
+                    # a finished stage's own time, not the time since it started
+                    "elapsed_seconds": ((st.finished or now) - st.started) if st.started else 0,
                     "finished": bool(st.finished),
                     "started": st.started is not None,
                     "title": st.title,

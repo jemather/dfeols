@@ -9,6 +9,10 @@ break the API).
 
 ### Added
 
+- did2s records carry `structures.did` (did/0.1): units and rows by first treated period, never
+  treated included, counted in the stage-2 sums pass. Written when the unit FE is nested in the
+  partition and the period FE is a data column (not for an interaction such as
+  `spec^state^year`).
 - `dfeols submit --build REF`: run a job and its workers on dfeols at a branch, tag or full
   sha pushed to GitHub, in a venv of its own (`<envs>/dfeols-<sha12>`, next to the running
   venv). Built on the login node the first time (every package of this venv at its version,
@@ -129,6 +133,12 @@ break the API).
   -0.80 and -1.09 for the same estimate of -0.79.
 
 ### Fixed
+
+- Progress files: a finished stage's `elapsed_seconds` kept counting to the end of the run, so
+  the first of did2s's three passes showed 150 s of a 200 s fit (cms_partd_did2s, OSCER
+  36593636; it took 75 s). It now stops when the stage finishes.
+- R2 of a response with no variation left (did2s stage 1 on an outcome constant across the
+  untreated rows) is nan without numpy's 0/0 RuntimeWarning; also the IV first stage's R2.
 
 - Progress: a CG step of a minute or more gets its own row (a new step prints a row once a minute has passed since the last), not only when the residual reaches a new power of ten; a 30-step solve of 65 s steps showed a row every 2 to 6 minutes.
 

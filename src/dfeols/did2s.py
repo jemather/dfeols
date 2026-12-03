@@ -198,6 +198,10 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
         "treatment": treatment,
         "pred_dir": str(pred_dir),
         "count": [c for c in (unit, time_) if c],
+        # the record's cohorts (structures.did): each unit's first treated period, when the
+        # unit is nested in the partition and the period is a data column (not an interaction)
+        "cohort_time": time_ if (unit and time_ and p1.local_fes and p1.local_fes[0][0] == unit
+                                 and time_ in ds.columns) else None,
     }
 
     # ---------------- plan C: Gamma's right-hand side, inside stage 1, before its CG ----------------
@@ -316,6 +320,10 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
             "covariates": list(plan1.colnames),
             "first_stage_fe": list(r1.fe),
             "fe_components": int(spec["comp"].max(initial=-1)) + 1 if spec["comp"] is not None else 1,
+            # units and rows (with the treatment not null) by first treated period; None: never
+            "cohorts": [{"cohort": c, "n_units": int(nu_), "n_rows": int(nr_)} for c, (nu_, nr_) in
+                        sorted(acc.get("cohorts", {}).items(), key=lambda kv: (kv[0] is not None, kv[0]))]
+            if "cohorts" in acc else None,
             "stage1": {
                 "N": r1.N,
                 "N_dropped": r1.N_dropped,
@@ -445,6 +453,9 @@ def _run_pass(executor, prog, ds, rows, spec, mode, state, stage, title, cluster
             if k in r:
                 v = r.pop(k)
                 acc[k] = np.concatenate([acc[k], v]) if k in acc else v
+        for c, (nu_, nr_) in r.pop("cohorts", {}).items():
+            cs = acc.setdefault("cohorts", {})
+            cs[c] = tuple(a + b for a, b in zip(cs.get(c, (0, 0)), (nu_, nr_)))
         for c, x in r.pop("counts", {}).items():
             cs = acc["counts"]
             if isinstance(x, (int, np.integer)):
@@ -507,7 +518,8 @@ def shard_did2s(spec: dict, shard_id: int, files: list[str], mode: str, state) -
     offs = _global_layout(plan)[0]
     k2 = spec["k2"]
     D_col = spec["treatment"]
-    df = _load(plan, files, extra=(*spec["x2_vars"], D_col, ROW), shard_id=shard_id)
+    tc = spec.get("cohort_time")
+    df = _load(plan, files, extra=(*spec["x2_vars"], D_col, ROW, *([tc] if tc else [])), shard_id=shard_id)
     df = df.filter(pl.col(D_col).is_not_null())
     n = df.height
     Dv = df[D_col].cast(pl.Float64).to_numpy()
@@ -628,6 +640,12 @@ def shard_did2s(spec: dict, shard_id: int, files: list[str], mode: str, state) -
             "sum_y2": float((w2 * yt2 * yt2).sum()),
             "counts": counts,
         }
+        if tc and u is not None:  # units are local: each one's cohort is decided in this shard
+            first = pl.DataFrame({"u": u, "t": df[tc], "d": Dv}).group_by("u").agg(
+                cohort=pl.col("t").filter(pl.col("d") == 1).min(), n=pl.len()
+            )
+            by = first.group_by("cohort").agg(n_units=pl.len(), n_rows=pl.col("n").sum())
+            out["cohorts"] = {c["cohort"]: (c["n_units"], c["n_rows"]) for c in by.to_dicts()}
         if spec.get("want_c"):
             out.update(c_parts())
         return out

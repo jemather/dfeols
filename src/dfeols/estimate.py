@@ -2335,7 +2335,9 @@ def fit(
             "vcov": V,
             "rss": float(acc2["rss"][j]),
             "tss": float(tss),
-            "r2_within" if has_fe else "r2": float(1 - acc2["rss"][j] / tss),
+            # a response with no variation left (did2s stage 1 on brand_share: 1 on every untreated
+            # row) has no R2; nan, without numpy's 0/0 warning
+            "r2_within" if has_fe else "r2": float(1 - acc2["rss"][j] / tss) if tss > 0 else float("nan"),
         }
         if f.iv:
             out[y]["kappa"] = float(sol.kappa[j])

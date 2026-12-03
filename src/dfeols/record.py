@@ -1165,8 +1165,11 @@ def _did2s_estimation(r, y, *, publication=None, title=None, tags=None, notes=No
                              "iter_tol", "iter_maxiter")},  # fmt: skip
         },
     }
-    record = ef.new_record(params, meta=meta, specification=spec, metrics=metrics,
-                           structures={"vcov": [vcov], "numerics": numerics})  # fmt: skip
+    structures: dict[str, Any] = {"vcov": [vcov], "numerics": numerics}
+    if d2.get("cohorts"):  # units and rows by first treated period (did/0.1 structures.did)
+        structures["did"] = {"kind": "object", "cohorts": [
+            {**c, "never_treated": True} if c["cohort"] is None else c for c in d2["cohorts"]]}  # fmt: skip
+    record = ef.new_record(params, meta=meta, specification=spec, metrics=metrics, structures=structures)
     if provenance and run.get("provenance"):
         record["provenance"] = run["provenance"]
     if publication:

@@ -602,3 +602,22 @@ def test_header_at_each_new_stage(tmp_path, caplog):
             prog.finish(name, log=False)
     heads = [r.getMessage() for r in caplog.records if r.getMessage().startswith("run ")]
     assert len(heads) == 4, heads  # singletons, round1, cg, round2
+
+
+def test_a_finished_stage_keeps_its_own_elapsed(monkeypatch):
+    # cms_partd_did2s (OSCER 36593636): a finished pass's elapsed_seconds kept counting to the
+    # end of the fit, so the first of three passes showed 150 s of a 200 s run (it took 75 s)
+    from dfeols import progress as pm
+
+    clock = [1000.0]
+    monkeypatch.setattr(pm.time, "time", lambda: clock[0])
+    p = Progress(None, label="t", every=1e9)
+    for name in ("a", "b"):
+        p.add_stage(name, {0: 10})
+    p.start("a")
+    clock[0] += 75
+    p.finish("a", log=False)
+    p.start("b")
+    clock[0] += 50
+    st = {s["stage"]: s for s in p.snapshot()["stages"]}
+    assert st["a"]["elapsed_seconds"] == 75 and st["b"]["elapsed_seconds"] == 50
