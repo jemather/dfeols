@@ -265,17 +265,17 @@ outcomes at 2 million rows:
 ```
 negative controls, a sensitivity analysis (Schuemie et al. 2014): m1, d; 30 controls
   as fitted: 0.0444689 (se 0.003195), p = 4.76e-44, 95% CI [0.03821, 0.05073]
-  the controls' bias: mu 0.02354 (se 0.00174), tau 0.008979; test of tau = 0: p = 9.23e-35
-  if d carries the controls' bias (minus mu, widened by tau): 0.0209309 (se 0.009531), p = 0.0281, 95% CI [0.002251, 0.03961]
-  if the bias only adds spread (widened by tau): 0.0444689 (se 0.009531), p = 3.07e-06, 95% CI [0.02579, 0.06315]
-  caveat: these assume the controls share the estimate's bias, which the data can't test, and are independent (mu's se and tau rely on it)
-  note: the controls are biased on average (mu / se = 13.5); the widened version ignores that bias
+  the controls' bias: mu 0.02357 (se 0.00261), tau 0.009591; covariance of 30 of the 30 controls from their clusters' scores
+  if d carries the controls' bias (minus mu; se adds tau and mu's se): 0.0209014 (se 0.0101), p = 0.0385, 95% CI [0.001102, 0.0407]
+  if the bias only adds spread (widened by tau): 0.0444689 (se 0.01011), p = 1.09e-05, 95% CI [0.02466, 0.06428]
+  caveat: these assume the controls share the estimate's bias, which the data can't test
+  note: the controls are biased on average (mu / se = 9.02); the widened version ignores that bias
 ```
 
 **Reading it.** This panel was built so that every assumption holds: the 30 outcomes are
 distinct, and each shares the confounding trend. The true bias is 0.0238, and the controls
-estimate it as μ = 0.0235. The shifted version subtracts μ and widens the SE to
-sqrt(se² + τ²), giving 0.021 against a true effect of 0.02, with an interval that covers it.
+estimate it as μ = 0.0236. The shifted version subtracts μ and widens the SE by τ and by
+μ's own SE, giving 0.021 against a true effect of 0.02, with an interval that covers it.
 The widened-only version keeps 0.044 and still excludes 0.02, because adding spread cannot
 absorb a bias that has a consistent sign.
 
@@ -283,11 +283,11 @@ The same calibration across sizes:
 
 | Rows | As fitted, 95% CI | Shifted by μ | Widened only |
 |---|---|---|---|
-| 200,000 | [0.016, 0.048] | [−0.020, 0.033] ✓ | [0.005, 0.059] ✓ |
-| 2,000,000 | [0.038, 0.051] ✗ | [0.002, 0.040] ✓ | [0.026, 0.063] ✗ |
-| 8,000,000 | [0.041, 0.050] ✗ | [0.004, 0.040] ✓ | [0.028, 0.063] ✗ |
+| 200,000 | [0.016, 0.048] | [−0.021, 0.034] ✓ | [0.005, 0.059] ✓ |
+| 2,000,000 | [0.038, 0.051] ✗ | [0.001, 0.041] ✓ | [0.025, 0.064] ✗ |
+| 8,000,000 | [0.041, 0.050] ✗ | [0.003, 0.041] ✓ | [0.027, 0.065] ✗ |
 
-The shifted SE stays near 0.009 from 2 to 8 million rows: once N is large, τ, not sampling,
+The shifted SE stays near 0.01 from 2 to 8 million rows: once N is large, τ, not sampling,
 sets the precision. Real data rarely give controls this good, and the next example shows
 what happens when they aren't.
 
@@ -351,20 +351,25 @@ get a generic:
   first year), so the fake dates follow the same molecule lifecycle.
 - Each draw is fitted on the never-generic molecules alone, where the true effect is zero.
 
-The 40 estimates go to `calibrate(controls=...)`:
+Each draw is a fit in a session on the never-generic molecules, and the 40 fits go to
+`calibrate(controls=...)`:
+
+```python
+fits = [(f"B{j}", sb.fit(f"y ~ F{j}", vcov="CRV1", cluster="generic"), f"F{j}") for j in range(1, 41)]
+c = s.calibrate(m, "D", controls=fits)
+```
 
 ```
 negative controls, a sensitivity analysis (Schuemie et al. 2014): S1, D; 40 controls
   as fitted: -0.7895 (se 0.1685), p = 2.78e-06, 95% CI [-1.12, -0.4593]
-  the controls' bias: mu 0.01221 (se 0.00614), tau 4.689e-09; test of tau = 0: p = 0.5
-  if D carries the controls' bias (minus mu, widened by tau): -0.801713 (se 0.1685), p = 1.95e-06, 95% CI [-1.132, -0.4715]
-  if the bias only adds spread (widened by tau): -0.7895 (se 0.1685), p = 2.78e-06, 95% CI [-1.12, -0.4593]
-  caveat: these assume the controls share the estimate's bias, which the data can't test, and are independent (mu's se and tau rely on it)
-  note: the controls are biased on average (mu / se = 1.99); the widened version ignores that bias
+  the controls' bias: mu 0.01236 (se 0.0103), tau 0.01571; covariance of 40 of the 40 controls from their clusters' scores
+  if D carries the controls' bias (minus mu; se adds tau and mu's se): -0.80186 (se 0.1694), p = 2.22e-06, 95% CI [-1.134, -0.4698]
+  if the bias only adds spread (widened by tau): -0.7895 (se 0.1692), p = 3.07e-06, 95% CI [-1.121, -0.4579]
+  caveat: these assume the controls share the estimate's bias, which the data can't test
 ```
 
-The borrowed dates find a small bias (μ = 0.012, under a tenth of the SE) and no spread
-beyond their SEs (τ ≈ 0). The leads say the bias is large. Set B misses it because its
+The borrowed dates find a small bias (μ = 0.012, under a tenth of the SE) and little spread
+beyond their SEs (τ = 0.016). The leads say the bias is large. Set B misses it because its
 molecules lack the selection: they never get a generic.
 
 **Set C: fake entries before the real one.** These controls use the molecules that do get a
@@ -379,12 +384,11 @@ is still zero:
 ```
 negative controls, a sensitivity analysis (Schuemie et al. 2014): S1, D; 40 controls
   as fitted: -0.7895 (se 0.1685), p = 2.78e-06, 95% CI [-1.12, -0.4593]
-  the controls' bias: mu 0.2981 (se 0.00737), tau 0; test of tau = 0: p = 1
-  if D carries the controls' bias (minus mu, widened by tau): -1.08762 (se 0.1685), p = 1.07e-10, 95% CI [-1.418, -0.7574]
-  if the bias only adds spread (widened by tau): -0.7895 (se 0.1685), p = 2.78e-06, 95% CI [-1.12, -0.4593]
-  caveat: these assume the controls share the estimate's bias, which the data can't test, and are independent (mu's se and tau rely on it)
-  note: the controls are biased on average (mu / se = 40.5); the widened version ignores that bias
-  note: the controls vary less than their SEs (sd 0.014, median se 0.0467): likely draws on the same data, worth about one control; mu's se and tau are too small
+  the controls' bias: mu 0.2981 (se 0.0448), tau 0.005248; covariance of 40 of the 40 controls from their clusters' scores
+  if D carries the controls' bias (minus mu; se adds tau and mu's se): -1.08763 (se 0.1745), p = 4.58e-10, 95% CI [-1.43, -0.7456]
+  if the bias only adds spread (widened by tau): -0.7895 (se 0.1685), p = 2.81e-06, 95% CI [-1.12, -0.4592]
+  caveat: these assume the controls share the estimate's bias, which the data can't test
+  note: the controls are biased on average (mu / se = 6.65); the widened version ignores that bias
 ```
 
 - **Set C finds the pre-trend.** A fake entry before the real one gives +0.30 every time.
@@ -393,10 +397,11 @@ negative controls, a sensitivity analysis (Schuemie et al. 2014): S1, D; 40 cont
 - **Shifting by it makes the drop larger**, −1.09 instead of −0.79. That holds only if costs
   would have kept rising after entry without the generic. If the rise is pricing ahead of
   patent expiry that would have stopped anyway, the shift over-corrects.
-- **The 40 draws are near-copies.** Their estimates vary by 0.014 while each has an SE of
-  0.047, so μ's SE of 0.007 is far too small, and τ = 0 means nothing. The second note says so.
-  Passed as fits, `controls=[(f"F{j}", fit_j, f"F{j}") for j, fit_j in enumerate(fits)]`,
-  their covariance comes from the molecules' scores and μ's SE counts them about once.
+- **The 40 draws are near-copies.** They come from the same molecules' years, so their
+  estimates vary by 0.014 while each has an SE of 0.047. From the fits' scores `calibrate`
+  sees this: μ's SE is 0.045, about one draw's SE, so 40 draws here know about as much as one.
+  Passed as `(name, coef, se)` numbers instead, they would be taken as independent, giving
+  μ's SE 0.007 and a warning that they vary less than their SEs.
 
 **The controls decide the answer.** The same estimate, −0.79, becomes −0.80 with set B and
 −1.09 with set C. Each set embodies an assumption about what would have happened without
