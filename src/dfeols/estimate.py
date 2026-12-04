@@ -1618,6 +1618,24 @@ def _record_timing(res, plan, ds, executor, acc, sing, cells, f) -> None:
 
 
 @holds_pool(open_ended=False)
+def _save_influence(wd: Path, ds: Dataset, plan, sol, S, ys: list, N: int, G, dfk: int, label) -> None:
+    """fit(scores=True): each cluster's influence psi_g = c^(1/2) S_g B on the reported
+    coefficients (dfeols.influence), from round 2's per-cluster score sums `S` (outcomes x
+    cluster levels x meat columns); a level with no rows is left out."""
+    from . import influence as _influence
+
+    (wd / _influence.FILE).unlink(missing_ok=True)
+    if S is None or not G or G < 2:
+        log.warning("fit %s: scores=True but no per-cluster scores to keep (G=%s)", label, G)
+        return
+    rows = np.flatnonzero(np.any(S != 0, axis=(0, 2)))
+    c = _influence.crv1_factor(N, dfk, G)
+    psi = {y: np.sqrt(c) * (S[j][rows] @ sol.bread[j])[:, sol.meat_idx] for j, y in enumerate(ys)}
+    meta_sha = hashlib.sha256((Path(ds.root) / "dfeols_meta.json").read_bytes()).hexdigest()
+    _influence.save(wd / _influence.FILE, rows, psi, list(sol.coefnames), plan.cluster[0], meta_sha,
+                    str(ds.root), factor=c, N=N, G=G)  # fmt: skip
+
+
 def fit(
     ds: Dataset | str,
     formula: str,
@@ -1653,6 +1671,7 @@ def fit(
     predict: str | os.PathLike | None = None,
     predict_keep: list[str] | tuple[str, ...] = (),
     fixef: bool | str | os.PathLike = False,
+    scores: bool = False,
     _glm: dict | None = None,
     _fixef_crossing: bool = False,
     _sidecar: dict | None = None,
@@ -1791,6 +1810,13 @@ def fit(
         IV (the residual with the endogenous regressors' own values, as fixest) and
         `cells=True`, the residual is fitted on the FEs alone, a second fit on the row path.
         See `dfeols.fixef`.
+    scores : bool, default False
+        Keep each cluster's influence on the coefficients, psi_g = c^(1/2) S_g B (S_g the
+        cluster's score sum, B the bread, c the CRV1 small-sample factor), in
+        `<workdir>/influence.npz` (`Result.influence()`): G x k numbers per outcome, from
+        the pass that computes the variance. `dfeols.suest` combines several fits' influence
+        into their joint covariance. Needs a one-way `cluster` and CRV1; OLS and IV, not
+        `cells=True`.
 
     Returns
     -------
@@ -1857,6 +1883,8 @@ def fit(
         )
     if subset is not None:
         plan = dataclasses.replace(plan, subset=subset)
+    if scores:
+        plan = dataclasses.replace(plan, keep_scores=True)
     if predict is not None:
         if cells:
             raise ValueError("predict= needs each row's residual; not with cells=True")
@@ -1871,6 +1899,13 @@ def fit(
             old.unlink()
     if fixef is not False and fixef is not None and not probe.fe_terms:
         raise ValueError("fixef= needs fixed effects in the formula")
+    if scores:
+        if cells:
+            raise NotImplementedError("scores=True: the row path only, not cells=True")
+        if not cluster or len(cluster_names(cluster)) != 1:
+            raise ValueError("scores=True needs a one-way cluster= (the influence is per cluster)")
+        if vcov is not None and "CRV1" not in ([vcov] if isinstance(vcov, str) else list(vcov)):
+            raise ValueError("scores=True needs the CRV1 vcov (its influence is what is kept)")
     if _fixef_crossing and (cells or probe.iv):
         raise NotImplementedError("_fixef_crossing: OLS on the row path")
     fixef_dir = None
@@ -2284,6 +2319,8 @@ def fit(
         scores: dict = {}
         parts2: dict = {}
         if "CRV1" in plan.vcov_types:
+            if plan.keep_scores:  # scores=True: the workers return a local cluster's sums too
+                cps[0] = ("", False, cps[0][2])
             dense_levels = sum(L for _, loc, L in cps if not loc and L)
             need = dense_levels * sum(ne * k_ for ne, k_ in shapes.values()) * 8
             if need > 8e9:
@@ -2590,6 +2627,9 @@ def fit(
         fixef=fixef_values,
         fixef_dir=str(fixef_dir) if fixef_dir is not None else "",
     )
+    if plan.keep_scores:
+        _save_influence(wd, ds, plan, sol, scores.get(""), list(f.depvars), N, G,
+                        _df_k(k, fe_levels, nested, *fe_shape), label)  # fmt: skip
     res.save(wd / "result.json")
     if acc.get("cg_checkpoint") is not None:  # kept through round 2 (_crossing_cg)
         acc.pop("cg_checkpoint").remove()

@@ -13,3 +13,7 @@
 ::: dfeols.did2s.did2s
 
 ::: dfeols.results.Result
+
+::: dfeols.suest.suest
+
+::: dfeols.suest.Suest

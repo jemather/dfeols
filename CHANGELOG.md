@@ -9,6 +9,18 @@ break the API).
 
 ### Added
 
+- `dfeols.suest`: the joint CRV1 covariance of separately fitted models (Stata's `suest`,
+  clustered), for products, differences and joint tests of coefficients from fits that
+  cannot share a `stack` (OLS with an `lpm_dthazard` IV, say). `fit(scores=True)` (and
+  `lpm_dthazard(..., scores=True)`) keeps each cluster's influence ψ_g = c^½ B S_g in
+  `<workdir>/influence.npz` from the residuals + SEs pass, with no extra pass. A cluster
+  nested in the partition now returns its score sums too when asked. `suest([...])` stacks
+  the fits' ψ on the union of their clusters (by value across prepared datasets; zero where
+  a fit lacks a cluster) into a `Suest` with `tidy`, `lincom`, `nlcom` (delta method) and
+  `wald`. Diagonal blocks equal each fit's own CRV1 V; two OLS fits equal the same equations
+  in one stack to 1e-8 net of small-sample factors; the delta-method SE of an OLS × IV product
+  matches a cluster bootstrap. One-way CRV1, the row path (Ted 2026-12-03: opt-in, a separate
+  `Suest` object).
 - `fit(fixef=True)` (or a folder) estimates every FE's value per level, as fixest's `fixef()`:
   FEs nested in the partition (one more pass over the shards: the nested FEs' least-squares
   fit to y - x'b - the crossing FEs, split by FE), crossing FEs from the solve, varying slopes

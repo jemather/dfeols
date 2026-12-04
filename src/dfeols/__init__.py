@@ -19,6 +19,7 @@ from .results import Result
 from .session import Session
 from .site import profile
 from .stack import Equation, Stacked, sample_groups, stack
+from .suest import Suest, suest
 
 __all__ = [
     "prep",
@@ -41,6 +42,8 @@ __all__ = [
     "Equation",
     "Stacked",
     "sample_groups",
+    "suest",
+    "Suest",
     "fit_glm",
     "set_verbosity",
 ]

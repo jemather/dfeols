@@ -601,6 +601,58 @@ setup agrees with eq. 20:
 The simulation has 200 clusters of 200 rows and runs 800 repetitions. The q = 0.25 row
 has assignment rates that vary across clusters.
 
+## Joint covariance across fits (suest)
+
+Some quantities combine coefficients from fits that cannot share one `stack`: an OLS fit
+and the IV fit `lpm_dthazard` runs, say, on overlapping rows. A product a·b, a difference
+across fits or a joint test needs the fits' covariance, which neither fit's own V has.
+`dfeols.suest` gives it from each fit's per-cluster influence, as Stata's `suest` does for
+clustered fits:
+
+```python
+kw = dict(cluster="firm", scores=True)
+a = dfeols.fit(ds, "y1 ~ d | firm + year", **kw)
+b = dfeols.fit(ds, "y2 ~ x | firm + year | d ~ z", **kw)
+h = dfeols.lpm_dthazard(ds, "exit ~ d | year", unit="firm", time="year", cluster="firm",
+                        scores=True)  # stands for its IV fit; h.ols, h.fd for the others
+s = dfeols.suest([a, b, h], labels=["a", "b", "h"], cluster="firm")
+s.tidy()
+s.nlcom(lambda c: c["a:d"] * c["b:d"])  # delta method
+s.lincom({"a:d": 1, "h:d": -1})
+s.wald(["a:d", "b:d"])
+```
+
+`scores=True` keeps each cluster's influence ψ_g = c^½ B S_g on the coefficients, with
+S_g the cluster's score sum, B the bread and c the fit's CRV1 small-sample factor.
+It is computed in the residuals + SEs pass, with no extra pass over the data, and
+written to `<workdir>/influence.npz`, which `Result.influence()` reads. It holds
+G × k numbers per outcome. For OLS, S_g = X̃_g'ê_g and B = (X̃'X̃)⁻¹. For IV, the same
+in the fitted regressors' basis, which is the 2SLS sandwich. The FE coefficients are not
+needed.
+
+The joint covariance is V[m, n] = Σ_g ψ_m,g ψ_n,g' over the union of the fits'
+clusters. A cluster missing from one fit's sample contributes zero there. Fits on
+different prepared data are matched by the cluster's values, for example a derived
+`lpm_dthazard` sample and the data it came from.
+
+Each diagonal block is that fit's own CRV1 V exactly. An off-diagonal block carries
+(c_m c_n)^½. Stata applies one G/(G−1) to every block instead, so its diagonal blocks
+differ from the fits' own by the factor (N−1)/(N−K). Tests use t with min over fits of
+G_m − 1 degrees of freedom.
+
+The tests (`tests/test_suest.py`) check four things:
+
+- Two OLS fits through `suest` equal the same two equations in one `stack`, to 1e-8 once
+  each fit's small-sample factor is taken out.
+- An OLS + IV pair equals a numpy sandwich of the influence functions, with the IV on
+  fewer clusters and prepared separately.
+- The delta-method SE of a product is within Monte Carlo error of a cluster bootstrap:
+  0.0415 against 0.0408 at 2,000 draws.
+- Treating the two fits as independent gives 0.0588 on the same data.
+
+`suest` needs a one-way cluster and the CRV1 vcov, and the row path, not `cells=True`.
+All fits must be clustered on the same variable.
+
 ## Records
 
 Each variance is stored in the model's estrec record under its own type:

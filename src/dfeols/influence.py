@@ -8,7 +8,8 @@ bread S_g, S_g the cluster's score sum X_g' e_g and c the small-sample factor
 G/(G-1) (N-1)/(N-K): sum_g psi_g psi_g' is the fit's CRV1 vcov. For two fits on the same
 clusters, sum_g psi_g(a) psi_g(b)' is the CRV1 covariance of their estimates (Stata's suest,
 clustered). Session fits keep psi in `influence.npz` beside result.json when the fit is
-one-way clustered and psi is small (MAX_ENTRIES); `Result.influence` reads it.
+one-way clustered and psi is small (MAX_ENTRIES), `dfeols.fit(scores=True)` always;
+`Result.influence` reads it and `dfeols.suest` stacks several fits' into a joint covariance.
 
 Fits on the same prepared data share its cluster codes. Fits on other prepared data (a subset
 for borrowed dates, say) are matched by the cluster's values: `cluster_labels` reads them from
@@ -37,6 +38,9 @@ class Influence:
     cluster: str
     dataset: str  # the prepared data's dfeols_meta.json sha256
     root: str  # the prepared data's folder
+    factor: float | None = None  # c, the CRV1 small-sample factor psi carries (None: not kept)
+    N: int | None = None
+    G: int | None = None
 
     def column(self, coef: str, y: str | None = None) -> np.ndarray:
         """psi of one coefficient, a vector over `codes`."""
@@ -48,9 +52,11 @@ def crv1_factor(N: int, dfk: int, G: int) -> float:
     return (G / (G - 1)) * ((N - 1) / (N - dfk))
 
 
-def save(path, codes, psi: dict, coefnames, cluster: str, dataset: str, root: str) -> Path:
+def save(path, codes, psi: dict, coefnames, cluster: str, dataset: str, root: str,
+         factor: float | None = None, N: int | None = None, G: int | None = None) -> Path:  # fmt: skip
     path = Path(path)
     ys = list(psi)
+    extra = {} if factor is None else {"factor": np.array([factor, N or 0, G or 0], np.float64)}
     np.savez(
         path,
         codes=np.asarray(codes, np.int64),
@@ -58,6 +64,7 @@ def save(path, codes, psi: dict, coefnames, cluster: str, dataset: str, root: st
         outcomes=np.array(ys, dtype=str),
         coefnames=np.array(list(coefnames), dtype=str),
         meta=np.array([cluster, dataset, str(root)], dtype=str),
+        **extra,
     )
     return path
 
@@ -69,6 +76,7 @@ def load(path) -> Influence | None:
     with np.load(path) as z:
         ys = [str(y) for y in z["outcomes"]]
         cl, ds, root = (str(x) for x in z["meta"])
+        fac = z["factor"] if "factor" in z.files else None
         return Influence(
             codes=z["codes"],
             psi={y: z["psi"][i] for i, y in enumerate(ys)},
@@ -76,6 +84,9 @@ def load(path) -> Influence | None:
             cluster=cl,
             dataset=ds,
             root=root,
+            factor=float(fac[0]) if fac is not None else None,
+            N=int(fac[1]) if fac is not None else None,
+            G=int(fac[2]) if fac is not None else None,
         )
 
 
@@ -95,18 +106,15 @@ def cluster_labels(root, cluster: str) -> dict:
     return {int(c): tuple(r) for c, *r in df.iter_rows()}
 
 
-def align(items: list[Influence | None], vecs: list[np.ndarray | None]) -> tuple[np.ndarray, list[bool]]:
-    """Stack the psi vectors `vecs` (each over its item's codes) on common clusters: a
-    clusters x len(vecs) matrix, and which columns have one. Items on the same prepared data
-    are matched by code, others by the cluster's values; all must share the cluster name."""
-    have = [it is not None and v is not None for it, v in zip(items, vecs)]
-    if not any(have):
-        return np.zeros((0, len(vecs))), have
-    first = next(it for it, h in zip(items, have) if h)
-    names = {it.cluster for it, h in zip(items, have) if h}
+def align_blocks(items: list[Influence], mats: list[np.ndarray]) -> np.ndarray:
+    """Stack each item's psi columns `mats[i]` (rows over its `codes`) on the union of their
+    clusters: clusters x (sum of columns), zero where an item lacks a cluster. Items on the
+    same prepared data are matched by code, others by the cluster's values; all must share
+    the cluster name."""
+    names = {it.cluster for it in items}
     if len(names) > 1:
         raise ValueError(f"the estimates are clustered on different variables: {sorted(names)}")
-    same = all(it.dataset == first.dataset for it, h in zip(items, have) if h)
+    same = len({it.dataset for it in items}) <= 1
     lab_cache: dict = {}
 
     def keys(it: Influence):
@@ -118,15 +126,24 @@ def align(items: list[Influence | None], vecs: list[np.ndarray | None]) -> tuple
         return [lab[int(c)] for c in it.codes]
 
     index: dict = {}
-    rows = []
-    for it, h in zip(items, have):
-        if not h:
-            rows.append(None)
-            continue
-        ks = keys(it)
-        rows.append(np.array([index.setdefault(k, len(index)) for k in ks], np.int64))
-    P = np.zeros((len(index), len(vecs)))
-    for j, (r, v) in enumerate(zip(rows, vecs)):
-        if r is not None:
-            np.add.at(P[:, j], r, np.asarray(v, np.float64))
+    rows = [np.array([index.setdefault(k, len(index)) for k in keys(it)], np.int64) for it in items]
+    widths = [np.asarray(M).reshape(len(r), -1).shape[1] for r, M in zip(rows, mats)]
+    P = np.zeros((len(index), sum(widths)))
+    o = 0
+    for r, M, w in zip(rows, mats, widths):
+        np.add.at(P[:, o : o + w], r, np.asarray(M, np.float64).reshape(len(r), w))
+        o += w
+    return P
+
+
+def align(items: list[Influence | None], vecs: list[np.ndarray | None]) -> tuple[np.ndarray, list[bool]]:
+    """Stack the psi vectors `vecs` (each over its item's codes) on common clusters: a
+    clusters x len(vecs) matrix, and which columns have one (`align_blocks`, a column each)."""
+    have = [it is not None and v is not None for it, v in zip(items, vecs)]
+    if not any(have):
+        return np.zeros((0, len(vecs))), have
+    idx = [j for j, h in enumerate(have) if h]
+    Pb = align_blocks([items[j] for j in idx], [np.asarray(vecs[j], np.float64)[:, None] for j in idx])
+    P = np.zeros((Pb.shape[0], len(vecs)))
+    P[:, idx] = Pb
     return P, have

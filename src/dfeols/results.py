@@ -111,9 +111,10 @@ class Result:
         return self.outcomes[y or next(iter(self.outcomes))]["vcov"][type or self.vcov_default][0]
 
     def influence(self):
-        """The fit's per-cluster influence (`dfeols.influence.Influence`), kept by session
-        fits that are one-way clustered; None otherwise. Its cross product is the CRV1 vcov;
-        `Session.calibrate` uses it for the covariance of estimates from different fits."""
+        """The fit's per-cluster influence (`dfeols.influence.Influence`), kept by
+        `fit(scores=True)` and by session fits that are one-way clustered; None otherwise. Its
+        cross product is the CRV1 vcov; `dfeols.suest` and `Session.calibrate` use it for the
+        covariance of estimates from different fits."""
         from . import influence as _influence
 
         return _influence.load(Path(self.workdir) / _influence.FILE) if self.workdir else None

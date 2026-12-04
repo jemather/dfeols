@@ -175,6 +175,9 @@ class Plan:
     # fit(subset=...): a row condition on raw columns (expr.condition), applied before
     # listwise deletion; its columns are read only for it
     subset: str | None = None
+    # fit(scores=True): round 2 returns the per-cluster score sums even when the cluster is
+    # nested in the partition, for the coefficients' influence (dfeols.influence)
+    keep_scores: bool = False
 
     @property
     def k_x(self) -> int:
@@ -1291,7 +1294,10 @@ def _meat(plan: Plan, X: np.ndarray, E: np.ndarray, w: np.ndarray, cl, out: dict
         # a shard the subset or singletons emptied has no clusters (not one at cls[0])
         starts = np.flatnonzero(np.r_[True, cls[1:] != cls[:-1]]) if len(cls) else np.zeros(0, np.intp)
         codes = cls[starts]
-        if plan.cluster_local:
+        # fit(scores=True): a local cluster's score sums come back too (the coordinator sums
+        # them densely, every equation group alike, and keeps the main equations')
+        local = plan.cluster_local and not getattr(plan, "keep_scores", False)
+        if local:
             meat_c = np.empty((m, k, k))
         else:
             Sg = np.empty((m, len(codes), k))
@@ -1301,7 +1307,7 @@ def _meat(plan: Plan, X: np.ndarray, E: np.ndarray, w: np.ndarray, cl, out: dict
             meat_h[j] = s.T @ s
         if crv:
             sg = np.add.reduceat(s[order], starts, axis=0) if len(cls) else np.zeros((0, k))
-            if plan.cluster_local:
+            if local:
                 meat_c[j] = sg.T @ sg
             else:
                 Sg[j] = sg
@@ -1309,7 +1315,7 @@ def _meat(plan: Plan, X: np.ndarray, E: np.ndarray, w: np.ndarray, cl, out: dict
     if hetero:
         out[prefix + "meat_hetero"] = meat_h
     if crv:
-        if plan.cluster_local:
+        if local:
             out[prefix + "meat_crv"] = meat_c
         else:
             out[prefix + "cluster_codes"] = codes
