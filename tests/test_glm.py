@@ -378,3 +378,106 @@ def test_block_halving_needs_nested_fes(data, tmp_path):
     with pytest.raises(ValueError, match="nested in the partition"):
         dfeols.fit_glm(ds2, "cnt ~ feat | spell + week", "poisson", workdir=tmp_path / "w", halving="block")
 
+
+
+
+def _glm_rows(ds, r, fml):
+    """Each row's linear predictor from fit_glm(fixef=True)'s values, x'b + sum of FE values,
+    and which rows have a value for every level (the GLM's sample: separated levels have
+    none), over the shards' rows in order."""
+    from dfeols.formula import fe_column
+
+    xs = [v.strip() for v in fml.split("~")[1].split("|")[0].split("+")]
+    fes = [t.strip() for t in fml.split("|")[1].split("+")]
+    rows = pl.read_parquet([p for s in ds.shards for p in ds.shard_paths(s)])
+    eta = rows.select(xs).to_numpy() @ r.coef()
+    ok = np.ones(len(eta), bool)
+    for fe in fes:
+        t = r.fixef_table(fe).select(fe_column(fe), "value")
+        v = rows.select(fe_column(fe)).join(t, on=fe_column(fe), how="left", maintain_order="left")["value"]
+        ok &= v.is_not_null().to_numpy()
+        eta = eta + v.fill_null(0.0).to_numpy()
+    return rows, eta, ok, xs, fes
+
+
+@pytest.mark.parametrize(
+    "fml,family,kw",
+    [
+        ("cnt ~ feat + posts | spell + week", "poisson", {}),
+        ("cnt ~ feat + posts | spell + id_f", "poisson", {"crossing_fe": "sparse"}),
+        ("cnt ~ feat + posts | spell + id_f", "poisson", {"crossing_fe": "iterate", "iter_tol": 1e-12}),
+        ("exit ~ feat + posts | spell + week", "cloglog", {}),
+    ],
+)
+def test_fixef_eta_and_scores(ds, tmp_path, fml, family, kw):
+    """fit_glm(fixef=True): x'b plus the FE values is the converged fit's own eta, row by row,
+    on exactly the GLM's rows; so the GLM score in every FE level is as small as the
+    regressors' (both are IRLS's convergence: Poisson sum of y - mu, cloglog (y - mu) mu'/V)."""
+    from dfeols.formula import fe_column
+    from dfeols.glm import ETA, FAMILIES
+
+    r = dfeols.fit_glm(ds, fml, family, workdir=tmp_path, fixef=True, tol=1e-12, fe_tol=1e-13, log_every=1e9,
+                       keep_sidecars=True, **kw)  # fmt: skip
+    assert (tmp_path / "fixef").is_dir() and r.fixef_dir == str(tmp_path / "fixef")
+    assert r.run["fixef"]["refit"] and not (tmp_path / "fixef_eta").exists()
+    rows, eta, ok, xs, fes = _glm_rows(ds, r, fml)
+    side = tmp_path / f"side{r.options['glm']['iterations'] % 2}"
+    own = pl.read_parquet([side / f"part-{s['id']:05d}.parquet" for s in ds.shards])[ETA]
+    assert ok.sum() == r.N and np.array_equal(ok, own.is_not_null().to_numpy())
+    np.testing.assert_allclose(eta[ok], own.to_numpy()[ok], rtol=0, atol=1e-9)
+
+    fam = FAMILIES[family]
+    rows, eta = rows.filter(pl.Series(ok)), eta[ok]
+    mu = fam.linkinv(eta)
+    score = (y := rows[fml.split("~")[0].strip()].to_numpy()) - mu
+    score = score * fam.mu_eta(eta) / fam.variance(mu)
+    bound = max(np.abs(rows.select(xs).to_numpy().T @ score).max(), 1e-9 * np.abs(score).sum())
+    for fe in fes:
+        g = np.unique(rows[fe_column(fe)].to_numpy(), return_inverse=True)[1]
+        assert np.abs(np.bincount(g, weights=score)).max() < 10 * bound, fe
+    assert len(y) == r.N
+    for fe in fes:  # the crossing FEs also in memory, as fit's
+        if fe in r.fixef:
+            t = r.fixef_table(fe)
+            np.testing.assert_allclose(r.fixef[fe][list(r.outcomes)[0]][t[fe_column(fe)].to_numpy()],
+                                       t["value"].to_numpy())  # fmt: skip
+
+
+def test_fixef_needs_fes_glm(ds, tmp_path):
+    with pytest.raises(ValueError, match="fixed effects"):
+        dfeols.fit_glm(ds, "cnt ~ feat", "poisson", workdir=tmp_path, fixef=True)
+
+
+@pytest.mark.skipif(shutil.which("Rscript") is None, reason="needs R with fixest")
+@pytest.mark.parametrize("family", ["poisson", "cloglog"])
+def test_fixef_vs_fixest_glm(ds, data, tmp_path, family):
+    """fixest's fixef() on fepois / feglm(cloglog), moved to dfeols's reference levels (a
+    constant per component between the two FEs), equals fit_glm's values."""
+    y = "cnt" if family == "poisson" else "exit"
+    fml = f"{y} ~ feat + posts | spell + week"
+    csv = tmp_path / "d.csv"
+    data.select(y, "feat", "posts", "spell", "week").write_csv(csv)
+    fam = "poisson" if family == "poisson" else 'binomial(link = "cloglog")'
+    code = f"""
+suppressMessages({{library(fixest); library(jsonlite)}})
+d <- read.csv("{csv}")
+m <- feglm({fml}, data = d, family = {fam}, glm.tol = 1e-12, fixef.tol = 1e-11, notes = FALSE)
+fe <- fixef(m, notes = FALSE)
+write_json(lapply(fe, function(v) list(level = I(as.numeric(names(v))), value = I(unname(v)))),
+           "{tmp_path / "fe.json"}", digits = NA)
+"""
+    out = subprocess.run(["Rscript", "-e", code], capture_output=True, text=True, timeout=300)
+    if out.returncode:
+        pytest.skip(f"R fixest not usable: {out.stderr[-300:]}")
+    fx = json.loads((tmp_path / "fe.json").read_text())
+    R = {k: dict(zip(v["level"], v["value"])) for k, v in fx.items()}
+    kw = dict(fixef=True, tol=1e-12, fe_tol=1e-13, log_every=1e9)
+    r = dfeols.fit_glm(ds, fml, family, workdir=tmp_path / "w", **kw)
+    tabs = {n: r.fixef_table(n) for n in ("spell", "week")}
+    assert len(tabs["spell"]) == len(R["spell"]) and len(tabs["week"]) == len(R["week"])
+    t2 = tabs["week"].sort("__fe__week")
+    ref = {c: R["week"][float(p["week"][0])] for (c,), p in t2.group_by("component", maintain_order=True)}
+    for n, sign in (("spell", 1.0), ("week", -1.0)):
+        t = tabs[n]
+        want = np.array([R[n][float(lv)] + sign * ref[c] for lv, c in zip(t[n], t["component"])])
+        np.testing.assert_allclose(t["value"].to_numpy(), want, atol=1e-6)

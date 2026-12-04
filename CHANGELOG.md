@@ -22,6 +22,12 @@ break the API).
   `fixef()` after the same shift per component. `Result.fixef` keeps the crossing FEs in memory as
   before, now normalised; did2s keeps the solver's values (`fit(_fixef_crossing=True)`). See
   the guide's "Fixed-effect values".
+- `fit_glm(fixef=True)` (or a folder): the same FE values for Poisson and cloglog, as fixest's
+  `fixef()` on `fepois`/`feglm`. The converged linear predictor's FE part, eta - x'b, is an
+  exact sum of FE values (after step halving too), so one more fit of it on the FEs alone gives
+  them, with the same files, normalisation and `Result.fixef`. Levels dropped as separated have
+  no value. x'b plus the values equals the GLM's own eta to 1e-9 on the dense, sparse and
+  conjugate-gradient paths; equal to fixest's `fixef()` after the shift per component.
 - `Session.calibrate` takes the controls' covariance from the fits: one-way clustered session
   fits and `placebo` keep each coefficient's per-cluster influence (`influence.npz`,
   `Result.influence()`, `Placebo.influences()`; `dfeols.influence`), whose cross products are

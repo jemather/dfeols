@@ -1,7 +1,8 @@
 # Fixed-effect values
 
 `fit(..., fixef=True)` estimates every FE's value per level, as fixest's `fixef()` does, for
-FEs nested in the partition and FEs that cross it, with varying slopes, IV and `cells=True`.
+FEs nested in the partition and FEs that cross it, with varying slopes, IV and `cells=True`;
+`fit_glm(..., fixef=True)` does the same for Poisson and cloglog.
 
 ```python
 r = dfeols.fit(ds, "y ~ x | unit + time", cluster="unit", fixef=True)
@@ -57,5 +58,25 @@ but the split between FEs is one of many.
   `y ~ 0 | fes`, on the row path.
 - **`cells=True`**: the same second fit on the residual. It reads every row, so it costs about
   as much as a fit on the row path.
+- **GLMs**: see below.
 
 The pass's time is in `Result.run["fixef"]` (with the number of components) and in the log.
+
+## GLMs
+
+```python
+r = dfeols.fit_glm(ds, "y ~ x | exporter^year + importer^year + pair", "poisson", fixef=True)
+r.fixef_table("pair")
+```
+
+The same files, columns and normalisation as `fit`'s, in the GLM's `<workdir>/fixef/`, on
+the link scale (Poisson: log). They are fixest's `fixef()` on `fepois` or `feglm`, up to the
+shift per component above.
+
+At convergence the linear predictor is `eta = x'b + the FEs' sum`, and its FE part
+`eta - x'b` is an exact sum of FE values, also after step halving (a halved eta mixes two such
+sums; per-block halving scales only FEs nested in the blocks). So after the last IRLS step,
+`eta - x'b` is written next to each shard and fitted on the FEs alone, `y ~ 0 | fes`,
+unweighted, on the row path. That adds one pass with a fit, about as much as one IRLS
+iteration. Rows dropped as separated are not in it, so their levels, when no other row has
+them, have no value. `fit_glm` takes no varying slopes, so the files have no `slope_` columns.

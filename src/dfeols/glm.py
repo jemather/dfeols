@@ -524,6 +524,7 @@ def fit_glm(
     separation: bool = True,
     keep_sidecars: bool = False,
     halving: str = "auto",
+    fixef: bool | str | os.PathLike = False,
     **fit_kw,
 ):
     """Fit a Poisson or binary cloglog model with high-dimensional FEs, by IRLS.
@@ -563,6 +564,12 @@ def fit_glm(
         the total still rose; the other blocks keep their full step. Same estimate at
         convergence, fewer iterations when many blocks share one coefficient. "auto": block
         where possible.
+    fixef : bool or path, default False
+        Estimate every FE's value per level, as fixest's `fixef()` on `fepois`/`feglm`: `True`
+        writes one Parquet file per FE to `<workdir>/fixef/`, a path writes there (replaced).
+        As in `fit(fixef=...)`: same columns and normalisation, `Result.fixef_table(fe)`,
+        crossing FEs also in `Result.fixef`. Levels dropped as separated have no value. One
+        more fit, of the converged linear predictor's FE part `eta - x'b` on the FEs alone.
     **fit_kw
         Other `fit` options (`fe_tol`, `crossing_fe`, ...).
 
@@ -592,6 +599,9 @@ def fit_glm(
     if any(t.slopes for t in f.fe_terms):
         raise NotImplementedError("fit_glm does not take varying slopes (fe[x]) yet")
     y = f.depvars[0]
+    want_fixef = fixef is not False and fixef is not None
+    if want_fixef and not f.fe_terms:
+        raise ValueError("fixef= needs fixed effects in the formula")
     rhs, _, fe_part = formula.partition("~")[2].partition("|")
     fes = [ds.fes[t.base]["column"] for t in f.fe_terms]
     if halving not in ("auto", "block", "global"):
@@ -769,6 +779,11 @@ def fit_glm(
         dev_prev = dev
     if not converged:
         log.warning("fit_glm %s: not converged after %d iterations (deviance %s)", label, it, history[-3:])
+    fixef_values, fixef_info, fixef_dir = {}, {}, None
+    if want_fixef:  # before the sidecars go: the FE part of the last eta is in them
+        fixef_dir = (wd / "fixef") if fixef is True else Path(fixef)
+        fixef_values, fixef_info = _fixef(ds, executor, prog, wd, write, y, fe_part, fixef_dir, label, r.N,
+                                          fit_kw)  # fmt: skip
     if not keep_sidecars:
         for d in sides + [wd / "pred"]:
             shutil.rmtree(d, ignore_errors=True)
@@ -782,6 +797,9 @@ def fit_glm(
     r.outcomes = {y: out}
     r.formula = formula
     r.options = dict(r.options, weights=None)
+    if want_fixef:
+        r.fixef, r.fixef_dir = fixef_values, str(fixef_dir)
+        r.run["fixef"] = fixef_info
     r.options["glm"] = {
         "family": family,
         "link": "log" if family == "poisson" else "cloglog",
@@ -809,6 +827,57 @@ def fit_glm(
         log.debug("fit_glm %s: %s not written (%r)", label, LAST, e)
     log.info("fit_glm %s: done in %s, %d iterations", label, fmt_td(time.time() - t0), it)
     return r
+
+
+# fit options that shape the FE solve, passed on to fixef's fit of eta - x'b
+_FIXEF_KW = ("subset", "max_dummy_levels", "fe_tol", "fe_method", "crossing_fe", "collin_tol", "iter_tol",
+             "iter_maxiter", "level_space_gb", "crossing_precond", "log_every", "cache")  # fmt: skip
+
+
+def shard_glm_fixef(sid: int, files: list[str], spec: dict) -> dict:
+    """The FE part of the converged linear predictor, eta - x'b (null where eta is: rows
+    missing, invalid or separated), as a sidecar named as the outcome, for fixef's refit."""
+    from .worker import sidecar_path
+
+    t0 = time.perf_counter()
+    cur = pl.read_parquet(sidecar_path(spec["cur"], sid), columns=[ETA, XB])
+    out = cur.select((pl.col(ETA) - pl.col(XB)).alias(spec["y"]))
+    p = sidecar_path(spec["out"], sid)
+    out.write_parquet(p.with_suffix(".parquet.tmp"))
+    p.with_suffix(".parquet.tmp").replace(p)
+    n = int(out[spec["y"]].is_not_null().sum())
+    return {"shard": sid, "n": n, "timing": {"total": time.perf_counter() - t0}}
+
+
+def _fixef(ds, executor, prog, wd: Path, cur: Path, y: str, fe_part: str, fixef_dir: Path, label: str, N: int,
+           fit_kw: dict) -> tuple[dict, dict]:  # fmt: skip
+    """fit_glm(fixef=...): eta - x'b is the sum of the FE values at the estimate (after step
+    halving too: the halved eta is a mix of two such sums, and block halving scales only FEs
+    nested in the blocks), so `y ~ 0 | fes` on it, unweighted, gives them back exactly, with
+    fit(fixef=...)'s normalisation (dfeols.fixef)."""
+    from .estimate import fit
+
+    t0 = time.time()
+    side = wd / "fixef_eta"
+    shutil.rmtree(side, ignore_errors=True)
+    side.mkdir(parents=True)
+    _run(executor, shard_glm_fixef, ds, lambda sid: {"cur": str(cur), "out": str(side), "y": y}, prog,
+         "fixef_eta", "fixef: FE part of eta")  # fmt: skip
+    kw = {k: v for k, v in fit_kw.items() if k in _FIXEF_KW}
+    # the sidecar is null off the GLM's sample, so the refit keeps exactly its rows: no more
+    # singletons to drop (separation dropped them already, or the GLM kept them)
+    rf = fit(ds, f"{y} ~ 0 | {fe_part.strip()}", vcov="iid", executor=executor, workdir=str(wd / "fixef_fit"),
+             label=f"{label}:fixef", record=False, fixef=fixef_dir, drop_singletons=False,
+             _sidecar={"read": str(side), "cols": [y]}, **kw)  # fmt: skip
+    shutil.rmtree(side, ignore_errors=True)
+    if rf.N != N:
+        raise RuntimeError(f"fit_glm fixef: the FE part's fit has {rf.N:,} rows, the GLM {N:,}")
+    info = dict(rf.run.get("fixef", {}), refit=True, seconds=time.time() - t0)
+    from .progress import fmt_td, plural
+
+    log.info("fit_glm %s: fixed effects in %s (%s), %s", label, fixef_dir,
+             plural(info.get("components", 0), "connected component"), fmt_td(info["seconds"]))  # fmt: skip
+    return rf.fixef, info
 
 
 def _deviance(folder: Path) -> float:

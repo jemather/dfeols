@@ -6,8 +6,8 @@
   sessions yet.
 - **The cell path** (`cells=True`) has no HC1 SEs (they need each row's residual) and no
   varying slopes.
-- **FE values** (`fixef=True`) with IV or `cells=True` take a second fit, of the residual on
-  the FEs alone, on the row path. They are not available for GLMs (`fit_glm`) yet.
+- **FE values** (`fixef=True`) with IV, `cells=True` or `fit_glm` take a second fit, of the
+  residual (GLM: the linear predictor's FE part) on the FEs alone, on the row path.
 - **The conjugate-gradient solve's speed depends on the FE graph.** Crossing FEs too large for a direct solve
   are absorbed by conjugate gradient; when A does not fit `level_space_gb` each step is
   a pass over the shards, and steps grow as the FEs connect less well. `iter_tol` (1e-8)
