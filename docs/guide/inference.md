@@ -480,6 +480,44 @@ When a placebo test fails, trust it. Calibration can show what different assumpt
 (here −0.80 to −1.09), but not which one holds. The response is a better design: check the
 leads with `did2s`, and compare molecules that all get generics, or model the pre-entry path.
 
+### What each check can and can't see
+
+Each check looks at one kind of evidence, so each misses some problems. Synthetic panels that
+each build in one known problem show the pattern:
+
+| Problem in the design | Seen by | Missed by |
+|---|---|---|
+| A pre-trend that continues after entry | leads; fake dates before real entry (set C); control outcomes that share the trend | borrowed dates on never-treated units (set B); `did2s`, which removes the timing problem, not the trend |
+| A pre-trend that stops at entry | the same checks as above, with the same answers | nothing before entry can tell it from the trend that continues |
+| A shock at entry (a concurrent policy) | only control outcomes the same shock hits | leads, `did2s`'s leads, set B, set C: before entry nothing has happened yet |
+| Effects that grow after entry, with staggered timing | TWFE's leads (from comparisons with already-treated units); `did2s` fits it | every control set: the bias is in the estimator, not the data |
+| SEs not clustered at the level of assignment | SEs clustered where the treatment varies; [`cluster_diagnostic`](#clustered-assignment) says where that is | every check on bias: the estimate is fine, its SE is too small |
+
+How to use this:
+
+- **Run the leads first, and read a failure as real.** They fire when there is a pre-trend, but
+  several leads at 5% fire now and then with none, and a pre-trend that matters can pass them.
+  Passing proves little. With staggered timing, refit with `did2s` event-time terms before
+  calling it a pre-trend.
+- **Calibration corrects only the bias its controls share.** Choose controls that carry the
+  treated units' selection: their own pre-entry years, or outcomes exposed to the same
+  confounding. Controls built without that selection (set B) can only show there is no bias
+  they share.
+- **The shift answers "what if the bias continued as before entry".** Before entry, a trend
+  that stops at entry and one that keeps going look the same, so every pre-entry check gives
+  the same answer for both, and the shift can be right for at most one of them. Report it as
+  that assumption, next to the unshifted estimate.
+- **Pass controls as fits.** Draws on the same rows (placebo dates, leads, borrowed dates) are
+  near-copies; from their per-cluster scores `calibrate` counts them about once, and the
+  shifted interval then has the right width. As plain numbers they look far more precise
+  than they are.
+- **Some problems no data check finds.** A shock at entry or an effect path TWFE can't fit
+  leaves no trace in the pre-entry data or the borrowed dates. Ruling them out is an argument
+  about the design.
+- **More rows don't change any of this.** Clustered at the level of assignment, the SE stays
+  right at any N; more rows only remove the noise that hid a bias. Heteroskedasticity-robust
+  SEs ignore the clustering and become over-precise as N grows.
+
 ## Design-based standard errors
 
 When the sample is a large share of the population, or the whole of it, sampling uncertainty
