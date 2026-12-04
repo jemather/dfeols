@@ -43,6 +43,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import polars as pl
+from numba import njit
 
 from .crossing import FAN_IN, sorted_unique
 from .demean import demean, densify, drop_singletons
@@ -1136,30 +1137,60 @@ def merge_minmax(lo_acc: np.ndarray, hi_acc: np.ndarray, item) -> None:
         np.maximum(hi_acc, hi, out=hi_acc)
 
 
-def _local_columns(Dm, idx: np.ndarray):
-    """Dm (n x P) on the levels the shard has: n x len(idx), column j = level idx[j]."""
-    import scipy.sparse as sp
+def _local_codes(Dm, idx: np.ndarray) -> np.ndarray:
+    """The crossing FEs of Dm (n x P, one 1 per row per FE) as codes on the levels the shard
+    has: k x n, row f = each row's level of one FE as a position in idx, in the narrowest
+    unsigned type that holds len(idx). Codes, not a CSR matrix: 2-4 bytes a row per FE
+    instead of 12 (float64 ones, int32 columns) plus a row pointer."""
+    n = Dm.shape[0]
+    k = Dm.nnz // n if n else 0
+    if n and (k == 0 or not np.array_equal(np.diff(Dm.indptr), np.full(n, k))):
+        raise ValueError("crossing-FE dummies need the same number of levels (one per FE) on every row")
+    L = len(idx)
+    dt = np.uint16 if L <= 2**16 else np.uint32 if L <= 2**32 else np.uint64
+    return np.ascontiguousarray(np.searchsorted(idx, Dm.indices).astype(dt).reshape(n, k).T)
 
-    cols = np.searchsorted(idx, Dm.indices).astype(np.int32 if len(idx) < 2**31 else np.int64)
-    return sp.csr_matrix((Dm.data, cols, Dm.indptr), shape=(Dm.shape[0], len(idx)))
+
+# CG step kernels on the cached codes: one pass over the rows for all of p's columns (a
+# bincount per FE and column took ~2x the CSR products). nogil, as demean_fx's kernels: a step
+# must not starve the Dask worker's heartbeat thread.
+@njit(cache=True, nogil=True)
+def _codes_matvec(G, pl):
+    """D p on the shard's own levels: each row's sum of pl over its crossing-FE levels (n x c)."""
+    k, n = G.shape
+    c = pl.shape[1]
+    U = np.zeros((n, c))
+    for i in range(n):
+        for f in range(k):
+            g = G[f, i]
+            for j in range(c):
+                U[i, j] += pl[g, j]
+    return U
+
+
+@njit(cache=True, nogil=True)
+def _codes_rmatvec(G, V, L):
+    """D'V on the shard's own levels (L x c): V's rows summed into each FE's levels."""
+    k, n = G.shape
+    c = V.shape[1]
+    S = np.zeros((L, c))
+    for i in range(n):
+        for f in range(k):
+            g = G[f, i]
+            for j in range(c):
+                S[g, j] += V[i, j]
+    return S
 
 
 def _iter_store(plan: Plan, shard_id: int, local_codes, Dm, w) -> tuple:
-    """Keep a shard's plan C state for its CG steps: the dummies on the shard's own levels
-    (Dl, n x len(idx)), so a step's products are over those levels and not all P (D6 r4,
-    12.1M location-days: each step built a dense P x 7 block, 0.68 GB, per task).
-    Returns (entry, kept): kept is False when the cache was full (or there is no token)."""
+    """Keep a shard's plan C state for its CG steps: the crossing FEs as codes on the shard's
+    own levels (G, k x n, see _local_codes), so a step's products are over those levels and
+    not all P (D6 r4, 12.1M location-days: each step built a dense P x 7 block, 0.68 GB, per
+    task). Returns (entry, kept): kept is False when the cache was full (or there is no token)."""
     idx = sorted_unique(Dm.indices)  # levels present in the shard
-    Dl = _local_columns(Dm, idx)
-    nbytes = (
-        sum(c.nbytes for c in local_codes)
-        + Dl.data.nbytes
-        + Dl.indices.nbytes
-        + Dl.indptr.nbytes
-        + w.nbytes
-        + idx.nbytes
-    )
-    entry = (local_codes, Dl, w, idx, nbytes)
+    G = _local_codes(Dm, idx)
+    nbytes = sum(c.nbytes for c in local_codes) + G.nbytes + w.nbytes + idx.nbytes
+    entry = (local_codes, G, w, idx, nbytes)
     if plan.iter_token:
         budget = _iter_cache_bytes(plan)
         with _ITER_LOCK:
@@ -1189,12 +1220,12 @@ def shard_matvec(plan: Plan, shard_id: int, files: list[str], p: np.ndarray) -> 
     if not hit:  # a worker that has not seen this shard (new, or the cache was full)
         df, _, local_codes, w = _prepare(plan, shard_id, files)
         entry, kept = _iter_store(plan, shard_id, local_codes, _global_matrix(df, plan, df.height)[0], w)
-    local_codes, Dl, w, idx, _ = entry
+    local_codes, G, w, idx, _ = entry
     t_read = time.perf_counter() - t0
-    U = Dl @ p[idx]
+    U = _codes_matvec(G, np.ascontiguousarray(p[idx], dtype=np.float64))
     if local_codes and len(w):
         U = demean(U, local_codes, w, plan.fe_tol, plan.fe_maxiter, plan.fe_method)[0]
-    S = Dl.T @ (U * w[:, None])
+    S = _codes_rmatvec(G, np.ascontiguousarray(U * w[:, None]), len(idx))
     return {
         "shard": shard_id,
         "idx": idx,

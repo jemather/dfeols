@@ -206,6 +206,34 @@ def test_shard_matvec_on_its_own_levels(monkeypatch):
     assert res["timing"]["cache_hit"] and abs(full).sum(1)[np.setdiff1d(np.arange(P), cols)].max() == 0
 
 
+def test_shard_matvec_codes_three_fes(monkeypatch):
+    # the cache holds codes (uint16 on <= 65,536 levels, wider above), not a CSR matrix:
+    # three crossing FEs, no local FE, and an empty shard
+    from dfeols import worker as wk
+
+    rng = np.random.default_rng(8)
+    for n, sizes in [(400, (30, 70, 9)), (3000, (70_000, 20, 5))]:
+        monkeypatch.setattr(wk, "_ITER_CACHE", type(wk._ITER_CACHE)())
+        offs = np.cumsum((0,) + sizes)
+        P, c = int(offs[-1]), 3
+        cols = np.concatenate([o + rng.integers(0, s, n) for o, s in zip(offs, sizes)])
+        Dm = sp.csr_matrix((np.ones(3 * n), (np.tile(np.arange(n), 3), cols)), shape=(n, P))
+        w = rng.random(n) + 0.5
+        plan = wk.Plan.__new__(wk.Plan)
+        plan.iter_token, plan.iter_cache_bytes = "t", 10**9
+        entry, kept = wk._iter_store(plan, 0, [], Dm, w)
+        G = entry[1]
+        assert kept and G.shape == (3, n)
+        assert G.dtype == (np.uint16 if len(entry[3]) <= 2**16 else np.uint32)
+        p = rng.standard_normal((P, c))
+        res = wk.shard_matvec(plan, 0, [], p)
+        full = Dm.T @ ((Dm @ p) * w[:, None])
+        np.testing.assert_allclose(res["S"], full[res["idx"]], rtol=1e-12, atol=1e-12)
+    empty = sp.csr_matrix((0, 10))
+    entry, _ = wk._iter_store(plan, 1, [], empty, np.zeros(0))
+    assert wk.shard_matvec(plan, 1, [], np.ones((10, 2)))["S"].shape == (0, 2)
+
+
 def test_checkpoint_every_s_and_flush(tmp_path):
     R = np.ones((5, 2))
     ck = cx.Checkpoint(tmp_path / "cg.npz", R, 1e-8, "jacobi", every_s=3600)
@@ -246,8 +274,8 @@ def test_iter_cache_budget_and_earlier_fits(monkeypatch):
     n, P = 1000, 50
     Dm = sp.csr_matrix((np.ones(n), (np.arange(n), np.arange(n) % P)), shape=(n, P))
     codes, w = [np.zeros(n, np.int32)], np.ones(n)
-    arrays = (codes[0], Dm.data, Dm.indices, Dm.indptr, w, np.arange(P, dtype=Dm.indices.dtype))
-    one = sum(a.nbytes for a in arrays)
+    # local codes, the crossing FE as uint16 codes on the shard's 50 levels, weights, levels
+    one = codes[0].nbytes + 2 * n + w.nbytes + np.arange(P, dtype=Dm.indices.dtype).nbytes
     assert cx.iter_cache_budget(24_000_000_000) == 9_600_000_000
 
     old = wk.Plan.__new__(wk.Plan)
