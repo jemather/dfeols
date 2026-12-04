@@ -754,8 +754,8 @@ def test_summed_parts_are_not_held_for_the_rest_of_the_pass():
 
 
 def test_due_to_retire_rules():
-    """A worker retires before a pass its lifetime would end in; not for a pass so long that
-    retiring before it would waste much of the worker; never the whole pool at once."""
+    """A worker retires before a pass its lifetime would end in, unless it has much of its
+    lifetime left (retiring would waste it); never the whole pool at once."""
     from dfeols.executors import due_to_retire
 
     life = 12 * 3600.0
@@ -766,8 +766,12 @@ def test_due_to_retire_rules():
     assert due_to_retire(lives, 25 * 60.0) == ["a", "c"]
     # a 20-min pass: 1.25 x 20 + 2 = 27 min, so a (30 min) lasts through it
     assert due_to_retire(lives, 20 * 60.0) == ["c"]
-    # a 4-h pass is over a quarter of a 12-h life: a stays for it (retires mid-pass, as before)
-    assert due_to_retire(lives, 4 * 3600.0) == ["c"]
+    # a 4-h pass: a (30 min left) would end during it and throws away little, so it goes; b
+    # (5 h left, over a quarter of its 12-h life) would end during it too but stays
+    assert due_to_retire(lives, 4 * 3600.0) == ["a", "c"]
+    assert due_to_retire(lives, 6 * 3600.0) == ["a", "c"]
+    # 36606965: a 37-min cold first pass taken as the next one's length, 3-h life, 19 min left
+    assert due_to_retire({"w": (19 * 60.0, 3 * 3600.0), "x": (2 * 3600.0, 3 * 3600.0)}, 37 * 60.0) == ["w"]
     # all due: the one with the most time left stays, so the pass can start
     assert due_to_retire({"a": (100.0, life), "b": (50.0, life)}, None) == ["b"]
     assert due_to_retire({"a": (100.0, life)}, None) == []

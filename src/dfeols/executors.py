@@ -264,15 +264,19 @@ def due_to_retire(lives: dict, expect: float | None, margin: float = 120.0,
 
     lives: {worker: (seconds left, lifetime)}; expect: the pass's expected length (the last
     pass of its type), None if none ran yet. A worker is due when its lifetime ends within the
-    margin, or within 1.25 x expect + margin, unless that is more than max_fraction of its
-    lifetime (a pass so long that retiring before it would throw away much of a worker: then
-    it retires during the pass, as without this). If every worker is due, the one with the
-    most time left stays, so the pass can start."""
+    margin, or within 1.25 x expect + margin, unless it has more than max_fraction of its
+    lifetime left (retiring it would throw away much of a worker: it retires during the pass,
+    as without this). The limit is on the time left, which is what retiring throws away, not
+    on the pass's length: a fit's first pass is cold and can be several times its later ones,
+    and BACI PPML P2 (OSCER 36606965) took its 37-min first IRLS pass as the next one's
+    length, more than a quarter of a 3-h life, so a worker 19 min from its end was kept and
+    lost a 16-min task mid-pass. If every worker is due, the one with the most time left
+    stays, so the pass can start."""
     due = []
     for w, (left, life) in lives.items():
         if left <= margin:
             due.append(w)
-        elif expect is not None and 1.25 * expect <= max_fraction * life and left <= 1.25 * expect + margin:
+        elif expect is not None and left <= max_fraction * life and left <= 1.25 * expect + margin:
             due.append(w)
     if due and len(due) == len(lives):
         due.remove(max(due, key=lambda w: lives[w][0]))
