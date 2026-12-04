@@ -178,6 +178,13 @@ break the API).
 
 ### Fixed
 
+- A pass could wait for ever after every worker left at once (Dask: "Lost all workers"):
+  the tasks Dask runs again to rebuild what was lost, pinned by affinity to workers that
+  are gone (plan C's round 1 and CG steps), stayed in no-worker after new workers joined,
+  since Dask only hands a joining worker the no-worker tasks it is named for and ignores
+  `allow_other_workers` there (distributed 2026.8.0). Every 30 s a pass now sends such tasks
+  to the workers there are, and logs it (fpp cbin 2026-12-03: round 1 sat at 36/36 for
+  90 min after a drop to 0 workers).
 - `suest` with an `lpm_dthazard` fit clustered on a variable other than the unit failed
   (`ColumnNotFoundError` in `influence.cluster_labels`): the derived sample keeps the
   cluster's code column but not its values, and the two datasets were matched by value.

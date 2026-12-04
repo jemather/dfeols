@@ -240,6 +240,31 @@ def _task_state(key, dask_scheduler=None):
     return None if ts is None else ts.state
 
 
+def _release_stranded(dask_scheduler=None) -> list:
+    """On the scheduler: send to a worker the no-worker tasks that may run anywhere
+    (allow_other_workers) but whose named workers are all gone. Dask leaves them in no-worker
+    for good: a joining worker takes only the no-worker tasks it is valid for, and
+    valid_workers() ignores loose restrictions (distributed 2026.8.0,
+    bulk_schedule_unrunnable_after_adding_worker). It bites when every worker has left: the
+    tasks recomputed then all go to no-worker, pinned to workers that never return (fpp cbin
+    2026-12-03, 09:06 'Lost all workers': round 1's lost sums waited on shards pinned by
+    affinity, and the pass sat at 36/36 for 90 min). Recommending processing lets Dask's
+    decide_worker, which does honour loose restrictions, pick a worker. Returns the keys."""
+    s = dask_scheduler
+    if not s.running:
+        return []
+    keys = [
+        ts.key
+        for ts in list(s.unrunnable)
+        if ts.loose_restrictions
+        and ts.worker_restrictions
+        and not any(a in s.workers for a in ts.worker_restrictions)
+    ]
+    if keys:
+        s.transitions({k: "processing" for k in keys}, stimulus_id=f"dfeols-release-stranded-{time.time()}")
+    return [str(k) for k in keys]
+
+
 def _unbox(box):
     """A shared argument's task: returns the one object it was submitted with (see
     DaskExecutor._scatter_shared)."""
@@ -553,6 +578,7 @@ class DaskExecutor:
     # retrying forever ("Couldn't gather keys"), and the coordinator sat 53 min until cancelled
     GATHER_TIMEOUT_S = float(os.environ.get("DFEOLS_GATHER_TIMEOUT_S", "900"))
     SUMS_NOTE_S = 600.0  # a pass still summing its parts this long after its last task says so
+    STRANDED_S = 30.0  # how often a pass looks for tasks stranded in no-worker (_release_stranded)
 
     def __init__(
         self,
@@ -661,6 +687,20 @@ class DaskExecutor:
             stage, waited / 60, sum(p.parts_left for p in pool.pools), sum(len(p.ready) for p in pool.pools),
             len(pool.running), ", ".join(f"{n} {k}" for k, n in sorted(states.items())) or "none",
         )
+
+    def _unstrand(self, stage: str) -> None:
+        """Release tasks stranded in no-worker after every worker left (_release_stranded)."""
+        try:
+            keys = self.client.run_on_scheduler(_release_stranded)
+        except Exception as e:  # noqa: BLE001 (housekeeping: the next look tries again)
+            log.debug("%s: looking for stranded tasks failed: %r", stage, e)
+            return
+        if keys:
+            log.info(
+                "%s: %d task(s) waited for workers that are gone (every worker had left; Dask "
+                "keeps such tasks waiting): sent to the workers there are now, e.g. %s",
+                stage, len(keys), ", ".join(sorted(keys)[:3]),
+            )
 
     def _retire_due(self, stage: str) -> list[str]:
         """Retire, before a pass of `stage` starts, the workers whose lifetime would end during
@@ -1002,6 +1042,7 @@ class DaskExecutor:
         last_task = None
         sums_note = self.SUMS_NOTE_S  # the pass's sums still not in this long after its last task
         t_status = float("-inf")
+        t_strand = time.monotonic()
         try:
             while pending or (feeder is not None and len(feeder)) or (pool and not pool.finished()):
                 if local_help and feeder is None and self.slots()[0] == 0:
@@ -1123,6 +1164,9 @@ class DaskExecutor:
                         s, mx = self.slots()
                     progress.set_slots(s, mx)
                     progress.running[stage] = {key_to_tid[k] for k in self._running_keys() if k in key_to_tid}
+                if time.monotonic() - t_strand >= self.STRANDED_S:
+                    t_strand = time.monotonic()
+                    self._unstrand(stage)
                 if pool and not pending and last_task is not None:
                     waited = time.perf_counter() - last_task
                     if waited >= sums_note:

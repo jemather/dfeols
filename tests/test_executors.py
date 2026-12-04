@@ -944,3 +944,95 @@ def test_a_pass_waiting_on_its_sums_says_what_for(caplog):
     msg = caplog.records[-1].getMessage()
     assert "after 90 min" in msg and "3 part(s) not arrived" in msg
     assert "2 part(s) or combine(s) running (1 no-worker, 1 unknown)" in msg
+
+
+def _task_slow(i):
+    import time
+
+    time.sleep(0.1)
+    return {"part": [i], "x": i, "timing": {"total": 0.1}}
+
+
+def _combine_slow(*parts):
+    import time
+
+    time.sleep(1.0)
+    return sorted(sum(parts, []))
+
+
+def test_sums_lost_with_every_worker_are_computed_again():
+    """Every worker leaves after the last shard while the sums are still in the tree, and new
+    ones join: the shards Dask runs again to rebuild the lost parts are pinned (affinity) to
+    workers that are gone, and Dask left them in no-worker for good, so the pass waited for
+    ever (fpp cbin 2026-12-03, 09:06 'Lost all workers': 36/36 for 90 min). They are sent to
+    the new workers (_release_stranded) and every part is summed once."""
+    import os
+
+    distributed = pytest.importorskip("distributed")
+    n, got, seen, err = 16, {}, [], {}
+    red = Reduce(
+        get=lambda r: r["part"],
+        strip=lambda r: {k: v for k, v in r.items() if k != "part"},
+        combine=_combine_slow,
+        done=lambda p: got.setdefault("sum", p),
+    )
+    prog = Progress(None, label="t", every=1e9)
+    prog.add_stage("s", {i: 1 for i in range(n)})
+    prog.start("s")
+    with (
+        distributed.LocalCluster(n_workers=2, threads_per_worker=2, dashboard_address=None) as lc,
+        distributed.Client(lc) as c,
+    ):
+        ex = DaskExecutor(c, max_workers=2, tick=0.1)
+        ex.STRANDED_S = 0.5
+
+        def lose_all():  # combines in flight: the nannies start new workers at new addresses
+            import time
+
+            time.sleep(0.3)
+            try:
+                c.run(lambda: os._exit(1))
+            except Exception:
+                pass
+
+        def on_result(tid, r):
+            seen.append(tid)
+            if len(seen) == n:
+                threading.Thread(target=lose_all, daemon=True).start()
+
+        def go():
+            try:
+                ex.run(_task_slow, [(i, 1, (i,)) for i in range(n)], on_result, prog, "s",
+                       reduce=red, affinity="fit")
+            except BaseException as e:  # noqa: BLE001
+                err["e"] = e
+
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        t.join(90)
+        assert not t.is_alive(), "the pass still waits for sums lost with every worker"
+    assert "e" not in err, err.get("e")
+    assert sorted(got["sum"]) == list(range(n))
+
+
+def test_release_stranded_leaves_other_no_worker_tasks():
+    """Only tasks that may run anywhere and whose named workers are all gone are released."""
+    from types import SimpleNamespace as NS
+
+    from dfeols.executors import _release_stranded
+
+    def ts(key, loose, restr):
+        return NS(key=key, loose_restrictions=loose, worker_restrictions=set(restr))
+
+    sent = {}
+    sched = NS(
+        running={"w-new"},
+        workers={"w-new": object()},
+        unrunnable=[ts("gone", True, ["w-old"]), ts("strict", False, ["w-old"]),
+                    ts("alive", True, ["w-new"]), ts("free", True, [])],
+        transitions=lambda recs, stimulus_id: sent.update(recs),
+    )
+    assert _release_stranded(sched) == ["gone"]
+    assert sent == {"gone": "processing"}
+    sched.running = set()
+    assert _release_stranded(sched) == []
