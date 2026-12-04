@@ -341,7 +341,7 @@ in the years just before entry are higher than earlier, compared with molecules 
 get a generic then. Molecules that get a generic were already on a rising path before it
 arrived, so the TWFE estimate is biased by that difference.
 
-**Set B: borrowed dates as controls.** The panel has no outcome that generic entry cannot affect.
+**Borrowed dates as controls.** The panel has no outcome that generic entry cannot affect.
 Days' supply and fills per claim can both shift when a generic arrives (for example, through
 switches to 90-day fills). The controls are placebo entries instead, on molecules that never
 get a generic:
@@ -369,10 +369,10 @@ negative controls, a sensitivity analysis (Schuemie et al. 2014): S1, D; 40 cont
 ```
 
 The borrowed dates find a small bias (μ = 0.012, under a tenth of the SE) and little spread
-beyond their SEs (τ = 0.016). The leads say the bias is large. Set B misses it because its
-molecules lack the selection: they never get a generic.
+beyond their SEs (τ = 0.016). The leads say the bias is large. The borrowed dates miss it
+because their molecules lack the selection: they never get a generic.
 
-**Set C: fake entries before the real one.** These controls use the molecules that do get a
+**Pre-entry dates as controls: fake entries before the real one.** These controls use the molecules that do get a
 generic, but only their years before it arrives, so no generic is present and the true effect
 is still zero:
 
@@ -391,8 +391,8 @@ negative controls, a sensitivity analysis (Schuemie et al. 2014): S1, D; 40 cont
   note: the controls are biased on average (mu / se = 6.65); the widened version ignores that bias
 ```
 
-- **Set C finds the pre-trend.** A fake entry before the real one gives +0.30 every time.
-  Set C has no rows after a real entry, so TWFE's comparisons with already-treated molecules
+- **The pre-entry dates find the pre-trend.** A fake entry before the real one gives +0.30 every time.
+  These fits have no rows after a real entry, so TWFE's comparisons with already-treated molecules
   can't produce this: the rise before entry is real.
 - **Shifting by it makes the drop larger**, −1.09 instead of −0.79. That holds only if costs
   would have kept rising after entry without the generic. If the rise is pricing ahead of
@@ -403,8 +403,8 @@ negative controls, a sensitivity analysis (Schuemie et al. 2014): S1, D; 40 cont
   Passed as `(name, coef, se)` numbers instead, they would be taken as independent, giving
   μ's SE 0.007 and a warning that they vary less than their SEs.
 
-**The controls decide the answer.** The same estimate, −0.79, becomes −0.80 with set B and
-−1.09 with set C. Each set embodies an assumption about what would have happened without
+**The controls decide the answer.** The same estimate, −0.79, becomes −0.80 with the borrowed dates and
+−1.09 with the pre-entry dates. Each set of controls embodies an assumption about what would have happened without
 entry, and the data can't choose between them. Read calibration as a range of what the
 assumptions imply, not as a corrected estimate.
 
@@ -439,8 +439,8 @@ sample, on OSCER) give the same picture:
 |---|---|---|
 | D (SE) | −0.790 (0.168) | −0.791 (0.168) |
 | Leads −1 / −2 / −3 | 0.231 / 0.333 / 0.459 | 0.234 / 0.334 / 0.461 |
-| Set B: μ, τ | 0.0122, 0 | 0.0122, 0 |
-| D shifted by set B's μ (SE) | −0.802 (0.168) | −0.803 (0.168) |
+| Borrowed dates' μ | 0.012 | 0.012 |
+| D shifted by the borrowed dates' μ | −0.802 | −0.803 |
 | Randomization p: all / first year / spending | 0.002 / 0.002 / 0.004 | 0.004 / 0.002 / 0.002 |
 | Placebo D, mean (sd): all molecules | −0.092 (0.19) | −0.077 (0.21) |
 
@@ -467,13 +467,13 @@ lead's |t| is 1.96 or more.
 
 **Reading it together.** A large `n` is not the issue in this design: with SEs clustered
 by molecule, precision is set by the 1,567 molecules, not the 5.7 million rows. Every check
-is consistent with a large drop in cost per claim at entry, but the leads and set C show a
+is consistent with a large drop in cost per claim at entry, but the leads and the pre-entry dates show a
 pre-entry rise that biases it.
 
-- Borrowed dates (set B) reproduce the timing of entry, not the selection of which molecules
+- Borrowed dates reproduce the timing of entry, not the selection of which molecules
   get generics (those whose patents expire, often the most prescribed).
 - Shuffling entry dates removes selection by construction.
-- The leads and set C look at the molecules that actually get generics, and both show the
+- The leads and the pre-entry dates look at the molecules that actually get generics, and both show the
   pre-trend.
 
 When a placebo test fails, trust it. Calibration can show what different assumptions imply
@@ -487,9 +487,9 @@ each build in one known problem show the pattern:
 
 | Problem in the design | Seen by | Missed by |
 |---|---|---|
-| A pre-trend that continues after entry | leads; fake dates before real entry (set C); control outcomes that share the trend | borrowed dates on never-treated units (set B); `did2s`, which removes the timing problem, not the trend |
+| A pre-trend that continues after entry | leads; pre-entry dates (fake entries before the real one); control outcomes that share the trend | borrowed dates (fake entries on never-treated units); `did2s`, which removes the timing problem, not the trend |
 | A pre-trend that stops at entry | the same checks as above, with the same answers | nothing before entry can tell it from the trend that continues |
-| A shock at entry (a concurrent policy) | only control outcomes the same shock hits | leads, `did2s`'s leads, set B, set C: before entry nothing has happened yet |
+| A shock at entry (a concurrent policy) | only control outcomes the same shock hits | leads, `did2s`'s leads, borrowed dates, pre-entry dates: before entry nothing has happened yet |
 | Effects that grow after entry, with staggered timing | TWFE's leads (from comparisons with already-treated units); `did2s` fits it | every control set: the bias is in the estimator, not the data |
 | SEs not clustered at the level of assignment | SEs clustered where the treatment varies; [`cluster_diagnostic`](#clustered-assignment) says where that is | every check on bias: the estimate is fine, its SE is too small |
 
@@ -501,7 +501,7 @@ How to use this:
   calling it a pre-trend.
 - **Calibration corrects only the bias its controls share.** Choose controls that carry the
   treated units' selection: their own pre-entry years, or outcomes exposed to the same
-  confounding. Controls built without that selection (set B) can only show there is no bias
+  confounding. Controls built without that selection (borrowed dates) can only show there is no bias
   they share.
 - **The shift answers "what if the bias continued as before entry".** Before entry, a trend
   that stops at entry and one that keeps going look the same, so every pre-entry check gives
