@@ -674,9 +674,10 @@ in the fitted regressors' basis, which is the 2SLS sandwich. The FE coefficients
 needed.
 
 The joint covariance is V[m, n] = Σ_g ψ_m,g ψ_n,g' over the union of the fits'
-clusters. A cluster missing from one fit's sample contributes zero there. Fits on
-different prepared data are matched by the cluster's values, for example a derived
-`lpm_dthazard` sample and the data it came from.
+clusters. A cluster missing from one fit's sample contributes zero there. A derived
+`lpm_dthazard` sample keeps its parent's cluster codes, so fits on it and on the data it
+came from are matched by code. Fits on otherwise different prepared data are matched by
+the cluster's values.
 
 Each diagonal block is that fit's own CRV1 V exactly. An off-diagonal block carries
 (c_m c_n)^½. Stata applies one G/(G−1) to every block instead, so its diagonal blocks

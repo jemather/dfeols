@@ -18,6 +18,7 @@ the prepared shards.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -101,32 +102,69 @@ def cluster_labels(root, cluster: str) -> dict:
     if meta is None:
         raise KeyError(f"{cluster!r} is not a cluster of the prepared data in {root}")
     col, comps = meta["column"], list(meta["components"])
+    missing = [c for c in comps if c not in ds.columns]
+    if missing:
+        raise ValueError(
+            f"the prepared data in {root} keeps {cluster!r}'s codes but not its values {missing}, "
+            "and its parent is not the preparation it was derived from: refit on current data"
+        )
     files = [str(Path(ds.root) / f) for s in ds.shards for f in s["files"]]
     df = pl.scan_parquet(files).select(col, *comps).unique().collect(engine="streaming")
     return {int(c): tuple(r) for c, *r in df.iter_rows()}
 
 
+def code_source(root, dataset: str) -> tuple[str, str]:
+    """(sha256, folder) of the prepared data whose cluster codes the data in `root` uses:
+    its own, or for an `lpm_dthazard` derived sample (which keeps its parent's FE and cluster
+    code columns) the parent's, when the parent is still the preparation it was built from."""
+    import json
+
+    from .prep import META
+
+    try:
+        meta = json.loads((Path(root) / META).read_text())
+    except (OSError, ValueError):
+        return dataset, str(root)
+    dh = meta.get("dthazard") or {}
+    parent = dh.get("parent")
+    if not parent or not (Path(parent) / META).exists():
+        return dataset, str(root)
+    pbytes = (Path(parent) / META).read_bytes()
+    psha = hashlib.sha256(pbytes).hexdigest()
+    if "parent_meta_sha256" in dh:
+        ok = dh["parent_meta_sha256"] == psha
+    else:  # built before the sha was recorded: its folder name is keyed by the parent's preparation
+        from .dthazard import _sample_key
+
+        ok = Path(root).name == _sample_key(parent, json.loads(pbytes), dh.get("spec") or {})
+    return code_source(parent, psha) if ok else (dataset, str(root))
+
+
 def align_blocks(items: list[Influence], mats: list[np.ndarray]) -> np.ndarray:
     """Stack each item's psi columns `mats[i]` (rows over its `codes`) on the union of their
-    clusters: clusters x (sum of columns), zero where an item lacks a cluster. Items on the
-    same prepared data are matched by code, others by the cluster's values; all must share
-    the cluster name."""
+    clusters: clusters x (sum of columns), zero where an item lacks a cluster. Items whose
+    data share one coding (the same prepared data, or a derived sample and its parent:
+    `code_source`) are matched by code, others by the cluster's values; all must share the
+    cluster name."""
     names = {it.cluster for it in items}
     if len(names) > 1:
         raise ValueError(f"the estimates are clustered on different variables: {sorted(names)}")
-    same = len({it.dataset for it in items}) <= 1
+    srcs = [code_source(it.root, it.dataset) for it in items]
+    same = len({sha for sha, _ in srcs}) <= 1
     lab_cache: dict = {}
 
-    def keys(it: Influence):
+    def keys(it: Influence, src):
         if same:
             return [int(c) for c in it.codes]
-        if it.dataset not in lab_cache:
-            lab_cache[it.dataset] = cluster_labels(it.root, it.cluster)
-        lab = lab_cache[it.dataset]
+        sha, root = src
+        if sha not in lab_cache:
+            lab_cache[sha] = cluster_labels(root, it.cluster)
+        lab = lab_cache[sha]
         return [lab[int(c)] for c in it.codes]
 
     index: dict = {}
-    rows = [np.array([index.setdefault(k, len(index)) for k in keys(it)], np.int64) for it in items]
+    rows = [np.array([index.setdefault(k, len(index)) for k in keys(it, src)], np.int64)
+            for it, src in zip(items, srcs)]  # fmt: skip
     widths = [np.asarray(M).reshape(len(r), -1).shape[1] for r, M in zip(rows, mats)]
     P = np.zeros((len(index), sum(widths)))
     o = 0

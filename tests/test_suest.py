@@ -222,3 +222,45 @@ def test_lpm_dthazard_scores(tmp_path):
     np.testing.assert_allclose(s.block("all"), r.vcov(), rtol=1e-10)
     assert s.G == data["uid"].n_unique() and np.abs(s.block("iv", "all")).max() > 0
     assert h.fd.influence() is not None
+
+
+def test_lpm_dthazard_cluster_not_unit(tmp_path):
+    # cluster c (not the unit, and also an FE): the derived sample keeps c's code column but
+    # not c itself, so the fits are matched by code through the sample's parent
+    import json
+
+    from dfeols import influence as inf_mod
+    from dfeols.prep import Dataset
+    from test_dthazard import hazard_panel
+
+    data = hazard_panel(n=1500).with_columns(c=pl.col("uid") // 15)
+    ds = dfeols.prep(data, shard_dir=tmp_path / "sh", partition="c", fixed_effects=["t", "c", "uid"],
+                     clusters=["c"], target_rows=2000)  # fmt: skip
+    kw = dict(cluster="c", scores=True, log_every=1e9)
+    a = dfeols.fit(ds, "x1 ~ x2 | uid + t", workdir=str(tmp_path / "a"), **kw)
+    h = dfeols.lpm_dthazard(ds, "y ~ x1 + x2 | c + t", unit="uid", time="t", workdir=tmp_path / "h",
+                            label="hz", **kw)  # fmt: skip
+    ia, ih = a.influence(), h.iv.influence()
+    assert ia.dataset != ih.dataset and "c" not in Dataset.open(ih.root).columns
+    s = dfeols.suest([a, h], labels=["a", "h"], cluster="c")
+    np.testing.assert_allclose(s.block("a"), a.vcov(), rtol=1e-10)
+    np.testing.assert_allclose(s.block("h"), h.iv.vcov(), rtol=1e-10)
+    # equal to stacking the two by code
+    n = int(max(ia.codes.max(), ih.codes.max())) + 1
+    P = np.zeros((n, 3))
+    P[ia.codes, :1] = ia.psi[next(iter(ia.psi))]
+    P[ih.codes, 1:] = ih.psi[next(iter(ih.psi))]
+    np.testing.assert_allclose(s.vcov, P.T @ P, rtol=1e-12, atol=0)
+    assert np.abs(s.block("a", "h")).max() > 0 and s.G == data["c"].n_unique()
+
+    # a sample built before the parent's sha was recorded: matched by its folder's key
+    mp = Path(ih.root) / "dfeols_meta.json"
+    m = json.loads(mp.read_text())
+    m["dthazard"].pop("parent_meta_sha256")
+    mp.write_text(json.dumps(m))
+    assert inf_mod.code_source(ih.root, ih.dataset)[0] == ia.dataset
+    # a parent re-prepared since: no common coding, and a clear error instead of a wrong match
+    m["dthazard"]["parent_meta_sha256"] = "0" * 64
+    mp.write_text(json.dumps(m))
+    with pytest.raises(ValueError, match="keeps 'c'"):
+        dfeols.suest([a, h], labels=["a", "h"], cluster="c")

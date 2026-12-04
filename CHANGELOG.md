@@ -178,6 +178,14 @@ break the API).
 
 ### Fixed
 
+- `suest` with an `lpm_dthazard` fit clustered on a variable other than the unit failed
+  (`ColumnNotFoundError` in `influence.cluster_labels`): the derived sample keeps the
+  cluster's code column but not its values, and the two datasets were matched by value.
+  A derived sample now records its parent's `dfeols_meta.json` sha256 and fits on it and on
+  its parent are matched by code (`influence.code_source`; samples built before are checked
+  by their folder's key instead). If the parent has been re-prepared since, the error says
+  so. Also applies to `calibrate`'s control covariances (fpp 2026-12-04).
+
 - Log: the cluster's switch between asking for replacements ahead and only after workers leave is debug (it flipped every few minutes, 40 lines in 90 min). A pass whose shards are all done but whose sums are still out after 10 minutes now says so every 10 minutes, with the parts not arrived and each running part's or combine's scheduler state (fpp cbin 2026-12-03: demean + X'X sat at 36/36 for 90 min with nothing in the log).
 
 - Log: the pool's routine upkeep lines (retiring N workers before the pass, N workers retire within M min and replacements asked, keeping N idle workers between passes) are debug; a long fit_glm (OSCER 36606965) printed one every few minutes between its iteration lines.

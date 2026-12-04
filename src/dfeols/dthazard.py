@@ -56,6 +56,24 @@ DROP_REASONS = {
 }
 
 
+def _sample_key(parent_root, parent_meta: dict, spec: dict) -> str:
+    """The derived sample's folder name under <parent>/_dthazard: the parent's preparation
+    (its folder, `created` and rows) and the sample's spec."""
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "v": SAMPLE_VERSION,
+                "root": str(Path(parent_root).resolve()),
+                "created": parent_meta.get("created"),
+                "n_rows": parent_meta.get("n_rows"),
+                **{k: v for k, v in spec.items() if k != "read"},
+            },
+            sort_keys=True,
+            default=str,
+        ).encode()
+    ).hexdigest()[:16]
+
+
 def _instrument_columns(terms: list[Term], instrumented: list[int], j: int, cat_levels: dict) -> list:
     """(term index, level or None, column name) for every instrument column the builder
     makes: one per continuous term, one per level of the categorical for an i() term (the
@@ -595,19 +613,7 @@ def lpm_dthazard(
         "write": write,
     }
 
-    key = hashlib.sha256(
-        json.dumps(
-            {
-                "v": SAMPLE_VERSION,
-                "root": str(Path(ds.root).resolve()),
-                "created": ds.meta.get("created"),
-                "n_rows": ds.n_rows,
-                **{k: v for k, v in spec.items() if k != "read"},
-            },
-            sort_keys=True,
-            default=str,
-        ).encode()
-    ).hexdigest()[:16]
+    key = _sample_key(ds.root, ds.meta, spec)
     sample_dir = Path(ds.root) / "_dthazard" / key
     warnings: list[str] = []
     log.info("%s", _plan(ds, f, label or "dthazard", unit, time, diff, levels, compare, sample_dir, executor))
@@ -998,6 +1004,9 @@ def _build_sample(ds: Dataset, spec: dict, out: Path, executor, label: str) -> b
             created=time.strftime("%Y-%m-%d %H:%M:%S"),
             dthazard={
                 "parent": str(Path(ds.root).resolve()),
+                # the parent's dfeols_meta.json sha256: the sample keeps its FE and cluster
+                # codes, so fits on both can be matched by code (influence.code_source)
+                "parent_meta_sha256": hashlib.sha256((Path(ds.root) / META).read_bytes()).hexdigest(),
                 "parent_rows": ds.n_rows,
                 "spec": {k: v for k, v in spec.items() if k != "read"},
                 "dropped": dropped,
