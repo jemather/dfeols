@@ -13,7 +13,10 @@
 #
 # Per replication: pooled FE-PPML b with CRV1 SEs by pair-product and by pair, and the
 # split-panel jackknife (W&Z eq. 14 / their sim code: 2 b - mean of the 4 fits on exporter half x
-# importer half, halves i <= N/2 and j <= N/2).
+# importer half, halves i <= N/2 and j <= N/2), and their analytical correction (wz_analytic).
+# Variant B (--xcommon 1 --zshare s): x_ijt the same for every product, driven by country-year
+# parts shared by the products' FEs; share s of the error's variance a pair part common to all
+# products.
 #
 # Rscript sim_products.R --dgp 2 --N 50 --T 5 --P 1,4,16 --reps 500 --seed 1 --out results.json
 
@@ -25,18 +28,25 @@ suppressPackageStartupMessages({
 
 args <- commandArgs(trailingOnly = TRUE)
 opt <- list(dgp = "2", N = "50", T = "5", P = "1", reps = "100", seed = "1", out = "", threads = "4",
-            jackknife = "1")
+            jackknife = "1", analytic = "1", xcommon = "0", zshare = "0")
 for (a in seq(1, length(args), by = 2)) opt[[sub("^--", "", args[a])]] <- args[a + 1]
 dgps <- as.integer(strsplit(opt$dgp, ",")[[1]])
 N <- as.integer(opt$N); TT <- as.integer(opt$T); Ps <- as.integer(strsplit(opt$P, ",")[[1]])
-reps <- as.integer(opt$reps); jk <- opt$jackknife == "1"
+reps <- as.integer(opt$reps); jk <- opt$jackknife == "1"; an <- opt$analytic == "1"
+xcommon <- opt$xcommon == "1"; zshare <- as.numeric(opt$zshare)
 setFixest_nthreads(as.integer(opt$threads))
 
-draw <- function(N, TT, P) {
+draw <- function(N, TT, P, xcommon = FALSE, zshare = 0) {
   # one draw of all products; rows ordered k, t, j, i
   d <- CJ(k = seq_len(P), t = seq_len(TT), j = seq_len(N), i = seq_len(N))
   a <- array(rnorm(N * TT * P, 0, 1 / 16), c(N, TT, P))  # a[i, t, k]
   g <- array(rnorm(N * TT * P, 0, 1 / 16), c(N, TT, P))  # g[j, t, k]
+  if (xcommon) {
+    # variant B: a country-year part c_it (d_jt) shared by every product's FE drives one x_ijt
+    # common to all products, as a pair-year policy (an RTA) would
+    cc <- rnorm(N * TT, 0, 1 / 16); dd <- rnorm(N * TT, 0, 1 / 16)
+    a <- a + array(cc, c(N, TT, P)); g <- g + array(dd, c(N, TT, P))
+  }
   e <- array(rnorm(N * N * P, 0, 1 / 16), c(N, N, P))    # e[i, j, k]
   ai <- a[cbind(d$i, d$t, d$k)]
   gj <- g[cbind(d$j, d$t, d$k)]
@@ -46,14 +56,21 @@ draw <- function(N, TT, P) {
   A <- aperm(array(a, c(N, TT, P, N)), c(1, 4, 3, 2))  # a[i,t,k] -> [i, j, k, t]
   G <- aperm(array(g, c(N, TT, P, N)), c(4, 1, 3, 2))  # g[j,t,k] -> [i, j, k, t]
   rho <- 0.3
+  if (xcommon) {  # x's drivers: the shared parts only, the same for every k
+    C <- aperm(array(cc, c(N, TT, P, N)), c(1, 4, 3, 2))
+    D <- aperm(array(dd, c(N, TT, P, N)), c(4, 1, 3, 2))
+  } else {
+    C <- A; D <- G
+  }
   for (tt in seq_len(TT)) {
-    v <- rnorm(N * N * P, 0, 1 / 2)
-    zz <- rnorm(N * N * P)
+    v <- if (xcommon) rep(rnorm(N * N, 0, 1 / 2), P) else rnorm(N * N * P, 0, 1 / 2)
+    # error: a pair part shared by all products (share zshare of the variance) + a product part
+    zz <- sqrt(zshare) * rep(rnorm(N * N), P) + sqrt(1 - zshare) * rnorm(N * N * P)
     if (tt == 1) {
-      x[, , , 1] <- A[, , , 1] + G[, , , 1] + v
+      x[, , , 1] <- C[, , , 1] + D[, , , 1] + v
       z[, , , 1] <- zz
     } else {
-      x[, , , tt] <- x[, , , tt - 1] / 2 + A[, , , tt] + G[, , , tt] + v
+      x[, , , tt] <- x[, , , tt - 1] / 2 + C[, , , tt] + D[, , , tt] + v
       z[, , , tt] <- rho * z[, , , tt - 1] + sqrt(1 - rho^2) * zz
     }
   }
@@ -83,12 +100,62 @@ fit1 <- function(d, cl = TRUE) {
   f
 }
 
+pinv <- function(M, tol = 1e-10) {
+  sv <- svd(M)
+  keep <- sv$d > tol * max(sv$d)
+  sv$v[, keep, drop = FALSE] %*% (t(sv$u[, keep, drop = FALSE]) / sv$d[keep])
+}
+
+wz_analytic <- function(d, f, N) {
+  # W&Z (2021) analytical bias of the three-way FE-PPML coefficient, as their Stata
+  # ppml_fe_bias (point estimate only; `analyticalbiascorrection` in ppml_fe_bias.ado),
+  # with exporter = i^k and importer = j^k so the product-specific four-way model is three-way.
+  # Balanced panels (every pair has all T years), one regressor.
+  lam <- fitted(f)
+  xt <- demean(d$x, d[, .(ikt = paste(i, k, t), jkt = paste(j, k, t), ijk = paste(i, j, k))],
+               weights = lam, tol = 1e-10)[, 1]
+  o <- order(d$k, d$i, d$j, d$t)
+  TT <- max(d$t); np <- nrow(d) / TT
+  L <- matrix(lam[o], np, TT, byrow = TRUE)
+  E <- matrix(d$y[o], np, TT, byrow = TRUE) - L
+  X <- matrix(xt[o], np, TT, byrow = TRUE)
+  ex <- (d$k[o][seq(1, nrow(d), TT)] - 1) * N + d$i[o][seq(1, nrow(d), TT)]
+  im <- (d$k[o][seq(1, nrow(d), TT)] - 1) * N + d$j[o][seq(1, nrow(d), TT)]
+  S <- rowSums(L); th <- L / S
+  cix <- function(s, t) (s - 1) * TT + t  # T x T blocks as rows of T^2, row-major
+  H <- xHS <- xG <- SS <- matrix(0, np, TT * TT)
+  for (s in seq_len(TT)) for (t in seq_len(TT)) H[, cix(s, t)] <- S * ((s == t) * th[, s] - th[, s] * th[, t])
+  Hx <- matrix(0, np, TT)
+  for (t in seq_len(TT)) for (s in seq_len(TT)) Hx[, t] <- Hx[, t] + H[, cix(t, s)] * X[, s]
+  for (s in seq_len(TT)) for (t in seq_len(TT)) {
+    xHS[, cix(s, t)] <- E[, s] * Hx[, t]
+    xG[, cix(s, t)] <- -(H[, cix(s, t)] * X[, s] + H[, cix(t, s)] * X[, t])
+    SS[, cix(s, t)] <- E[, s] * E[, t]
+  }
+  side <- function(g) {
+    Hg <- rowsum(H, g); xHSg <- rowsum(xHS, g); xGg <- rowsum(xG, g); SSg <- rowsum(SS, g)
+    b1 <- b2 <- numeric(nrow(Hg))
+    for (r in seq_len(nrow(Hg))) {
+      Hi <- pinv(matrix(Hg[r, ], TT, TT, byrow = TRUE))
+      b1[r] <- sum(diag(matrix(xHSg[r, ], TT, TT, byrow = TRUE) %*% Hi))
+      b2[r] <- sum(diag(Hi %*% matrix(xGg[r, ], TT, TT, byrow = TRUE) %*% Hi %*%
+                          matrix(SSg[r, ], TT, TT, byrow = TRUE)))
+    }
+    list(val = -mean(b1) + mean(b2) / 2, n = nrow(Hg))
+  }
+  B <- side(ex); D <- side(im)
+  W <- sum(L * X^2) / np
+  # their small-sample factors N/(N-1), with N the countries per product (the partners of each
+  # exporter-product), and B / (pairs per exporter), D / (pairs per importer)
+  (N / (N - 1) * B$val / (np / B$n) + N / (N - 1) * D$val / (np / D$n)) / W
+}
+
 rows <- list()
 set.seed(as.integer(opt$seed))
 t0 <- Sys.time()
 for (r in seq_len(reps)) {
   for (P in Ps) {
-    d0 <- draw(N, TT, P)
+    d0 <- draw(N, TT, P, xcommon, zshare)
     for (dgp in dgps) {
       d <- copy(d0)
       d[, y := lambda * omega(d0, dgp)]
@@ -108,8 +175,11 @@ for (r in seq_len(reps)) {
         }
         bj <- 2 * b - mean(sub)
       }
+      ba <- if (an) b - wz_analytic(d, f, N) else NA_real_
       rows[[length(rows) + 1]] <- list(rep = r, dgp = dgp, N = N, T = TT, P = P, n = nobs(f),
+                                       xcommon = xcommon, zshare = zshare,
                                        b = b, se_pairprod = se_pp, se_pair = se_p, b_jack = bj,
+                                       b_analytic = ba,
                                        iter = f$iterations)
     }
   }
@@ -125,8 +195,13 @@ summ <- res[, {
        cover_pair = mean(abs(b - 1) <= 1.96 * se_pair),
        jack_bias100 = 100 * mean(b_jack - 1, na.rm = TRUE),
        jack_se_sd = mean(se_pairprod) / sd(b_jack, na.rm = TRUE),
-       jack_cover = mean(abs(b_jack - 1) <= 1.96 * se_pairprod, na.rm = TRUE))
-}, by = .(dgp, N, T, P)]
+       jack_cover = mean(abs(b_jack - 1) <= 1.96 * se_pairprod, na.rm = TRUE),
+       jack_cover_pair = mean(abs(b_jack - 1) <= 1.96 * se_pair, na.rm = TRUE),
+       an_bias100 = 100 * mean(b_analytic - 1, na.rm = TRUE),
+       an_se_sd = mean(se_pairprod) / sd(b_analytic, na.rm = TRUE),
+       an_cover = mean(abs(b_analytic - 1) <= 1.96 * se_pairprod, na.rm = TRUE),
+       an_cover_pair = mean(abs(b_analytic - 1) <= 1.96 * se_pair, na.rm = TRUE))
+}, by = .(dgp, N, T, P, xcommon, zshare)]
 print(summ, digits = 3)
 if (nzchar(opt$out)) {
   write_json(list(opt = opt, summary = summ, reps = res,
