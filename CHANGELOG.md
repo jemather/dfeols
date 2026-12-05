@@ -178,6 +178,12 @@ break the API).
 
 ### Fixed
 
+- `crossing_fe="iterate"`'s worker memory estimate (and `dfeols plan`'s) counted the
+  regressor block twice more than its tasks hold: round 1 and 2 peak at 3.7-3.9 copies of
+  [Y X], a CG step without level space at 2.5-2.7, within the 4 the other paths count
+  (measured on one shard, k 40 and 120). It now counts the block as they do, plus the level
+  arrays. fpp cbin's 259-regressor fit was refused at 26.6 GB on 24 GB workers (19.9 GB on
+  the default path).
 - A pass could wait for ever after every worker left at once (Dask: "Lost all workers"):
   the tasks Dask runs again to rebuild what was lost, pinned by affinity to workers that
   are gone (plan C's round 1 and CG steps), stayed in no-worker after new workers joined,

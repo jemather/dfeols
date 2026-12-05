@@ -338,8 +338,13 @@ def estimate_worker_gb(plan: Plan, rows: int, n_cols: int, cells: bool = False) 
     if cells:
         return cells_worker_gb(rows, n_cols, m + plan.k_x, len(plan.local_fes) + len(plan.global_fes) + 1)
     if plan.crossing_iterate:
-        gb = worker_gb(rows, n_cols, m, plan.k_x, 0) + rows * (m + plan.k_x) * 8 * 2 / 1e9
-        return gb + iterate_level_gb(plan, rows)
+        # the regressor block as on the other paths (4 copies): its tasks hold no more. Measured
+        # (tracemalloc, one shard, ~2,000 crossing levels, k 40 and 120): round 1 and round 2
+        # peak at 3.7-3.9 copies of [Y X], a CG step without level space at 2.5-2.7; the
+        # default path's round 1 at 4.3. The 2 more copies this added since plan C began
+        # refused fpp cbin's monthly-bin fit (259 regressors: 26.6 GB vs 19.9 on the default
+        # path, workers 24 GB; 2026-12-04)
+        return worker_gb(rows, n_cols, m, plan.k_x, 0) + iterate_level_gb(plan, rows)
     levels = sum(L for *_, L in plan.global_fes) if plan.sparse_global else 0
     return worker_gb(rows, n_cols, m, plan.k_x, plan.n_dummy, levels)
 

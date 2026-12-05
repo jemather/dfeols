@@ -271,3 +271,18 @@ def test_sum_budget_at_oscer_scale():
     n = cx.sum_budget(24 * 10**9, 3_476_028)
     assert 190e6 < n < 200e6
     assert cx.FAN_IN * (cx.SUM_BYTES * n + 8 * 3_476_029) <= cx.SUM_INPUT_SHARE * 24e9
+
+
+def test_iterate_worker_estimate_holds_the_regressor_block_once(ds):
+    """Plan C's tasks hold no more of [Y X] than the other paths' (measured: round 1 and 2 at
+    3.7-3.9 copies, a CG step without level space at 2.5-2.7, the default path at 4.3), so
+    its estimate counts the block as they do (worker_gb), plus the level arrays. It added 2 more copies,
+    which refused fpp cbin's 259-regressor fit (26.6 GB vs 19.9 on the default path)."""
+    from dfeols.estimate import estimate_worker_gb, iterate_level_gb, worker_gb
+
+    it = dfeols.build_plan(ds, F, crossing_fe="iterate")
+    assert it.crossing_iterate
+    rows, n_cols = 2_000_000, len(ds.columns)
+    m = len(it.formula.depvars)
+    got = estimate_worker_gb(it, rows, n_cols)
+    assert got == pytest.approx(worker_gb(rows, n_cols, m, it.k_x, 0) + iterate_level_gb(it, rows))
