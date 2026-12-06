@@ -19,6 +19,15 @@ first year" row; their "subsequent years" row is lm_later).
     build:  .venv/bin/python -I repo/replication/baci/jb.py build \
                 --data 'outbox/baci_tariff_v2/data/*.parquet' --out build/baci/jb
     fit:    .venv/bin/python -I repo/replication/baci/jb.py fit --out build/baci/jb [--fits J1 ...]
+                [--cluster ijc]
+    variant: .venv/bin/python -I repo/replication/baci/jb.py variant --src build/baci/jb \
+                --out build/baci/jb_rta --pairs rta
+
+Variants (Ted 2026-12-06: both of each; cluster by triplet ijc as J&B):
+    pairs   all pairs (the build), or `rta`: pairs with rta == 1 in some year of the sample
+            (6,645 pairs, 8.35M rows), so their pre-RTA years stay in
+    margin  lm (every preference, GSP included), or lm_rta = lm where rta == 1, else 0 (J&B
+            count only RTA preferences); fits J1r, J2r, J3r
 
 Fits (CRV1 by pair; J&B cluster by triplet, also reported where dfeols gives it):
     J1    fepois v ~ lm
@@ -43,6 +52,9 @@ FITS = {
     "J1lt": ("v ~ lt", "poisson"),
     "J2": ("v ~ lm_first + lm_later", "poisson"),
     "J3": ("pos ~ lm", "ols"),
+    "J1r": ("v ~ lm_rta", "poisson"),
+    "J2r": ("v ~ lm_rta_first + lm_rta_later", "poisson"),
+    "J3r": ("pos ~ lm_rta", "ols"),
 }
 # J&B Table 2 (PPML, benchmark col 1) and the extensive margin (0.05 pp per 1% margin, p. 17)
 JB = {"first": (2.22, 1.27), "later": (3.71, 1.16), "N": 80_641, "panels": 10_703}
@@ -72,8 +84,8 @@ def build(data: str, out: Path, years: tuple[int, int], chapters: tuple[int, int
             lm_first=pl.col("lm") * pl.col("first").cast(pl.Float64),
             lm_later=pl.col("lm") * (~pl.col("first")).cast(pl.Float64),
         )
-        .select("t", "i", "j", "chain", "k", "pair", "ijc", "v", "pos", "lt", "lm", "lm_first",
-                "lm_later", "first", "rta", "rta_entry", "mfn", "applied", "has_pref", "intra_eu")  # fmt: skip
+        .select("t", "i", "j", "chain", "k", "pair", "ijc", "v", "pos", "lt", "lm", "lm_first", "lm_later",
+                "first", "rta", "rta_entry", "mfn", "applied", "has_pref", "intra_eu")  # fmt: skip
         .sort("chain", "i", "j", "t")
     )
     pq = out / "sample.parquet"
@@ -102,7 +114,32 @@ def build(data: str, out: Path, years: tuple[int, int], chapters: tuple[int, int
     return st
 
 
-def fit(out: Path, names: list[str], workers: int, cores: int, memory: str, reprep: bool) -> None:
+def variant(src: Path, out: Path, pairs: str) -> dict:
+    """Copy the build's sample with the lm_rta columns, optionally only pairs ever in an RTA."""
+    out.mkdir(parents=True, exist_ok=True)
+    lf = pl.scan_parquet(src / "sample.parquet")
+    if pairs == "rta":
+        lf = lf.join(lf.filter(pl.col("rta") == 1).select("pair").unique(), on="pair", how="semi")
+    in_rta = (pl.col("rta") == 1).fill_null(False).cast(pl.Float64)
+    lf = lf.with_columns(lm_rta=pl.col("lm") * in_rta).with_columns(
+        lm_rta_first=pl.col("lm_rta") * pl.col("first").cast(pl.Float64),
+        lm_rta_later=pl.col("lm_rta") * (~pl.col("first")).cast(pl.Float64),
+    )
+    lf.sort("chain", "i", "j", "t").sink_parquet(out / "sample.parquet")
+    st = pl.scan_parquet(out / "sample.parquet").select(
+        pl.len().alias("rows"),
+        pl.col("pos").cast(pl.Int64).sum().alias("positive"),
+        pl.col("pair").n_unique().alias("pairs"),
+        (pl.col("lm_rta").abs() > 1e-12).sum().alias("lm_rta_nonzero"),
+        (pl.col("lm").abs() > 1e-12).sum().alias("lm_nonzero"),
+    ).collect(engine="streaming").to_dicts()[0]
+    st.update(src=str(src), pair_rule=pairs)
+    (out / "build.json").write_text(json.dumps(st, indent=1, default=str))
+    return st
+
+
+def fit(out: Path, names: list[str], workers: int, cores: int, memory: str, reprep: bool,
+        cluster: str = "pair") -> None:  # fmt: skip
     import dfeols
 
     res_path = out / "fits.json"
@@ -122,16 +159,16 @@ def fit(out: Path, names: list[str], workers: int, cores: int, memory: str, repr
         t1 = time.time()
         wd = str(out / "runs" / name)
         if fam == "poisson":
-            r = dfeols.fit_glm(ds, f"{f} | {FE}", family="poisson", cluster="pair", executor=ex, workdir=wd,
+            r = dfeols.fit_glm(ds, f"{f} | {FE}", family="poisson", cluster=cluster, executor=ex, workdir=wd,
                                tol=1e-8, fe_tol=1e-6)  # fmt: skip
         else:
-            r = dfeols.fit(ds, f"{f} | {FE}", cluster="pair", executor=ex, workdir=wd, label=f"jb {name}")
+            r = dfeols.fit(ds, f"{f} | {FE}", cluster=cluster, executor=ex, workdir=wd, label=f"jb {name}")
         tb = r.tidy()
         rec = {"formula": f"{f} | {FE}", "family": fam, "N": int(r.N),
                "b": {k: float(v) for k, v in tb["Estimate"].items()},
-               "se_pair": {k: float(v) for k, v in tb["Std. Error"].items()},
+               "cluster": cluster, "se": {k: float(v) for k, v in tb["Std. Error"].items()},
                "clusters": r.G, "sec": round(time.time() - t1, 1)}  # fmt: skip
-        res["fits"][name] = rec
+        res["fits"][name if cluster == "pair" else f"{name}_{cluster}"] = rec
         res_path.write_text(json.dumps(res, indent=1, default=str))
         print(name, json.dumps(rec), flush=True)
 
@@ -151,11 +188,18 @@ def main() -> None:
     f.add_argument("--cores", type=int, default=2)
     f.add_argument("--memory", default="12GB")
     f.add_argument("--reprep", action="store_true")
+    f.add_argument("--cluster", default="pair", choices=["pair", "ijc"])
+    v = sub.add_parser("variant")
+    v.add_argument("--src", type=Path, required=True)
+    v.add_argument("--out", type=Path, required=True)
+    v.add_argument("--pairs", default="all", choices=["all", "rta"])
     a = ap.parse_args()
     if a.cmd == "build":
         print(json.dumps(build(a.data, a.out, tuple(a.years), tuple(a.chapters)), indent=1, default=str))
+    elif a.cmd == "variant":
+        print(json.dumps(variant(a.src, a.out, a.pairs), indent=1, default=str))
     else:
-        fit(a.out, a.fits, a.workers, a.cores, a.memory, a.reprep)
+        fit(a.out, a.fits, a.workers, a.cores, a.memory, a.reprep, a.cluster)
 
 
 if __name__ == "__main__":
