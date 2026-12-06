@@ -168,6 +168,9 @@ def fit(out: Path, names: list[str], workers: int, cores: int, memory: str, repr
                "b": {k: float(v) for k, v in tb["Estimate"].items()},
                "cluster": cluster, "se": {k: float(v) for k, v in tb["Std. Error"].items()},
                "clusters": r.G, "sec": round(time.time() - t1, 1)}  # fmt: skip
+        g = r.options.get("glm")
+        if g:
+            rec.update(converged=g["converged"], iterations=g["iterations"], deviance=g["deviance"])
         res["fits"][name if cluster == "pair" else f"{name}_{cluster}"] = rec
         res_path.write_text(json.dumps(res, indent=1, default=str))
         print(name, json.dumps(rec), flush=True)
