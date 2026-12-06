@@ -104,7 +104,8 @@ Small-sample corrections follow fixest/pyfixest (`vcov.py`).
 - Site profiles (TOML) hold everything scheduler-specific. Built-in fixes:
   - clear a `/proc` `SLURM_CONF` (configless Slurm breaks nested `sbatch`);
   - bind the coordinator to a private/internal interface;
-  - set `POLARS_TEMP_DIR` and `POLARS_OOC_SPILL_DIR` (Polars 2's streaming spill) to scratch;
+  - set `POLARS_TEMP_DIR` and `POLARS_OOC_SPILL_DIR` (Polars 2's streaming spill) to scratch,
+    the spill in a folder per host (Polars deletes spill folders of processes it can't see);
   - pin `POLARS_OVERRIDE_TOTAL_MEMORY_MB` to the job allocation.
 
 ## Progress and ETA

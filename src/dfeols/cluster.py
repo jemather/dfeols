@@ -157,11 +157,17 @@ def _env_lines(p: Profile, cores: int, memory: str | None = None, worker: bool =
     # Polars sizes its memory budget from the node's RAM, not the job's limit,
     # and spills to /var/tmp, which is small on many compute nodes. Pin both. Polars 2's
     # streaming engine spills to POLARS_OOC_SPILL_DIR (default /var/tmp/polars-$USER/spill)
-    # and ignores POLARS_TEMP_DIR, so set both.
+    # and ignores POLARS_TEMP_DIR, so set both. The spill dir gets a folder per host: Polars
+    # keeps each process's spill in <dir>/<pid> and removes the <pid> folders whose process
+    # it doesn't see running, which on shared scratch includes every live process on another
+    # node (FPP job 36684744: the coordinator's folder vanished and its streaming query
+    # panicked 6,592 times per data step).
     if memory:
         lines.append(f"export POLARS_OVERRIDE_TOTAL_MEMORY_MB={int(_memory_bytes(memory) * 0.9 / 2**20)}")
     spill = str(p.scratch_dir("tmp", "polars")) if p.scratch else "${TMPDIR:-/tmp}/polars-$USER"
-    lines += [f"mkdir -p {spill}", f"export POLARS_TEMP_DIR={spill}", f"export POLARS_OOC_SPILL_DIR={spill}/spill"]
+    host_spill = f"{spill}/spill/$(hostname -s)"
+    lines += [f"mkdir -p {host_spill}", f"export POLARS_TEMP_DIR={spill}",
+              f"export POLARS_OOC_SPILL_DIR={host_spill}"]
     # Dask logs "Event loop was unresponsive" at INFO whenever a task holds the GIL over 3 s,
     # which on OSCER was 95% of a worker's .err (cellxgene H:L2, 36372921: 6521 messages, 26
     # over 30 s). Report only stalls long enough to matter; a profile's env can lower it.

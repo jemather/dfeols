@@ -1,5 +1,7 @@
 """Command-line entry point: argument handling that needs no scheduler."""
 
+from pathlib import Path
+
 import pytest
 
 import dfeols
@@ -102,9 +104,31 @@ def test_env_lines_pin_polars_spill_to_scratch(tmp_path):
                 env={}, worker={}, coordinator={})
     lines = _env_lines(p, 4, "24GB", worker=True)
     spill = str(tmp_path / "tmp" / "polars")
+    host_spill = f"{spill}/spill/$(hostname -s)"
     assert f"export POLARS_TEMP_DIR={spill}" in lines
-    assert f"export POLARS_OOC_SPILL_DIR={spill}/spill" in lines
-    assert lines.index(f"mkdir -p {spill}") < lines.index(f"export POLARS_OOC_SPILL_DIR={spill}/spill")
+    assert f"export POLARS_OOC_SPILL_DIR={host_spill}" in lines
+    assert lines.index(f"mkdir -p {host_spill}") < lines.index(f"export POLARS_OOC_SPILL_DIR={host_spill}")
+
+
+def test_env_lines_give_each_host_its_own_spill_dir(tmp_path):
+    """Polars removes <spill>/<pid> folders whose pid isn't running on its own node; on a
+    shared spill dir a process on another node deleted the coordinator's live folder (FPP job
+    36684744). Run the lines in a shell: the spill dir must end in this host's name and exist."""
+    import subprocess
+
+    from dfeols.cluster import _env_lines
+    from dfeols.site import Profile
+
+    p = Profile(name="t", scheduler="slurm", queue=None, account=None, project=None,
+                scratch=str(tmp_path), prologue=[], interface=None, extra_directives=[],
+                env={}, worker={}, coordinator={})
+    for worker in (True, False):
+        script = "\n".join(_env_lines(p, 4, "24GB", worker=worker) + ['echo "$POLARS_OOC_SPILL_DIR"'])
+        out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+        host = subprocess.run(["hostname", "-s"], capture_output=True, text=True, check=True)
+        spill = Path(out.stdout.strip())
+        assert spill == tmp_path / "tmp" / "polars" / "spill" / host.stdout.strip()
+        assert spill.is_dir()
 
 
 def test_submit_sets_the_coordinator_queue_and_walltime(monkeypatch, tmp_path):
