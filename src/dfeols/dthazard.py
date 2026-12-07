@@ -812,11 +812,22 @@ def lpm_dthazard(
             continue
         p = rpath if role == "iv" else rpath.with_name(f"{ROLE_FILE[role]}.estrec.json")
         try:
-            r.write_estimation(p)
+            from .record import trimmed_sections
+
+            recs = r.write_estimation(p)
             files["record_iv" if role == "iv" else f"record_{ROLE_FILE[role]}"] = str(p)
             log.info("lpm_dthazard %s: %s record %s", label, ROLE_FILE[role], p)
-        except Exception:
+            if cut := [s for rec in recs.values() for s in trimmed_sections(rec)]:
+                warnings.append(
+                    f"the {ROLE_FILE[role]} estimation record {p.name} was over estrec's size limit "
+                    f"and was written trimmed; left out: {'; '.join(cut)}"
+                )
+                log.warning("lpm_dthazard %s: %s", label, warnings[-1])
+        except Exception as e:
             log.exception("lpm_dthazard %s: writing the %s estimation record failed", label, role)
+            warnings.append(
+                f"no {ROLE_FILE[role]} estimation record: writing {p.name} failed ({type(e).__name__}: {e})"
+            )
 
     out = HazardResult(
         iv=res,

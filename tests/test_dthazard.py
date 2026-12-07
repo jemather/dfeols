@@ -387,6 +387,77 @@ def test_i_term_record_validates(ds, tmp_path):
     assert rec["extensions"]["dfeols"]["dthazard"]["excluded_levels"] == {"i(age, ref=53)": ["50"]}
 
 
+def test_record_first_stage_vcovs_as_a_table(ds, tmp_path):
+    """The first stages' k x k vcovs (k**3 numbers) are not in extensions.dfeols.first_stage,
+    which keeps their standard errors; they are structures.first_stage_vcov, one table per
+    vcov type, spilled beside the record when large. first_stage_vcov=False leaves them out."""
+    est = pytest.importorskip("estrec")
+    pytest.importorskip("jsonschema")
+    h = lpm_dthazard(
+        ds, "y ~ x1:i(g) | t", unit="uid", time="t", cluster="uid", workdir=tmp_path, log_every=1e9
+    )
+    rec = est.read(tmp_path / "result.estrec.json")
+    bad = [i for i in est.validate(rec, base_dir=tmp_path) if i.level != "info"]
+    assert not bad, "\n".join(map(str, bad))
+    fs = rec["extensions"]["dfeols"]["first_stage"]
+    assert fs["vcov"] == "structures.first_stage_vcov"
+    per = h.iv.iv["first_stage"]["per_endogenous"]
+    for e, src in zip(fs["per_endogenous"], per):
+        assert "vcov" not in e and set(e["std_error"]) == set(src["vcov"])
+        for t, V in src["vcov"].items():
+            np.testing.assert_allclose(e["std_error"][t], np.sqrt(np.diag(V)), rtol=1e-15)
+    tables = {t["type"]: t for t in rec["structures"]["first_stage_vcov"]}
+    assert set(tables) == {"CRV1"}  # cluster="uid": the default vcov only
+    tab = tables["CRV1"]
+    insts = per[0]["instruments"]
+    n = len(insts)
+    assert tab["columns"] == ["endogenous", "instrument", *insts] and len(tab["rows"]) == len(per) * n
+    for l, src in enumerate(per):
+        rows = tab["rows"][l * n : (l + 1) * n]
+        block = np.array([row[2:] for row in rows])
+        assert {row[0] for row in rows} == {src["endogenous"]} and [row[1] for row in rows] == insts
+        np.testing.assert_array_equal(block, np.asarray(src["vcov"]["CRV1"]))
+    out = h.iv.write_estimation(
+        tmp_path / "nofs.estrec.json", first_stage_vcov=False, first_stage_params=False
+    )
+    r2 = out["y"]
+    assert "first_stage_vcov" not in r2["structures"]
+    assert r2["extensions"]["dfeols"]["first_stage"]["vcov"] == "omitted"
+    assert not [p for p in r2["parameters"] if p.get("component") == "first_stage"]
+    assert [p for p in rec["parameters"] if p.get("component") == "first_stage"]
+
+
+def test_oversized_record_is_written_trimmed_and_warned(ds, tmp_path, monkeypatch):
+    """A record over estrec's size limit is written without its optional sections (first-stage
+    parameter rows first), says what it left out, and lpm_dthazard warns; a record that
+    can't be written at all is a warning too, not only a log line."""
+    est = pytest.importorskip("estrec")
+    pytest.importorskip("jsonschema")
+    import estrec.records as er
+
+    full = lpm_dthazard(ds, "y ~ x1:i(g) | t", unit="uid", time="t", workdir=tmp_path / "a", log_every=1e9)
+    size = (tmp_path / "a" / "result.estrec.json").stat().st_size
+    monkeypatch.setattr(er, "FAIL_BYTES", size - 1000)
+    h = lpm_dthazard(ds, "y ~ x1:i(g) | t", unit="uid", time="t", workdir=tmp_path / "b", log_every=1e9)
+    assert "record_iv" in h.files
+    rec = est.read(tmp_path / "b" / "result.estrec.json")
+    cut = rec["extensions"]["dfeols"]["trimmed"]
+    assert cut and cut[0].startswith("parameters: first-stage rows")
+    assert not [p for p in rec["parameters"] if p.get("component") == "first_stage"]
+    assert [p["term"] for p in rec["parameters"]] == list(full.iv.coefnames)
+    msg = [m for m in rec["meta"]["messages"] if m.get("code") == "record_trimmed"]
+    assert len(msg) == 1 and "left out: parameters: first-stage rows" in msg[0]["message"]
+    bad = [i for i in est.validate(rec, base_dir=tmp_path / "b") if i.level == "error"]
+    assert not bad, "\n".join(map(str, bad))
+    assert any("written trimmed" in w and "result.estrec.json" in w for w in h.warnings)
+    assert not any("written trimmed" in w for w in full.warnings)
+
+    monkeypatch.setattr(er, "FAIL_BYTES", 100)  # nothing fits: no record, and a warning says so
+    h = lpm_dthazard(ds, "y ~ x1:i(g) | t", unit="uid", time="t", workdir=tmp_path / "c", log_every=1e9)
+    assert "record_iv" not in h.files and not (tmp_path / "c" / "result.estrec.json").exists()
+    assert any(w.startswith("no result estimation record") for w in h.warnings)
+
+
 def test_time_dummies_exact_first_stage(ds, tmp_path):
     """i(t): in the t >= 2 sample the wave dummies are spanned by their own differences, so
     their first stages fit exactly (no F tests, exact_fit); x's coefficient equals the fit

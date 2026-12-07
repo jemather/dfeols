@@ -249,6 +249,17 @@ break the API).
 
 ### Fixed
 
+- IV estimation records grew with the cube of the regressor count: every first stage's full
+  k x k vcov sat in `extensions.dfeols.first_stage`, so an `lpm_dthazard` fit with ~88 binned
+  terms wrote a 19.7-25.9 MB record, over estrec's 16 MB limit, and got none. The extension now
+  keeps each vcov type's standard errors; the matrices are `structures.first_stage_vcov` (one
+  table per vcov type, spilled to `<record>.first_stage_vcov_0.parquet` when large) or left out
+  with `write_estimation(first_stage_vcov=False)`; `first_stage_params=False` keeps the
+  first-stage coefficients out of `parameters`. At 88 terms the record is 3.6 MB, at 150 10.3 MB.
+- A record still over the limit is written trimmed instead of not at all: first-stage parameter
+  rows, then the extension's first-stage arrays, `dthazard.G`, timing, ... are left out until
+  it fits, named in `meta.messages` (code `record_trimmed`) and `extensions.dfeols.trimmed`.
+  `lpm_dthazard` puts a trimmed or missing record in the result's `warnings`, not only the log.
 - `crossing_fe="iterate"`'s worker memory estimate (and `dfeols plan`'s) counted the
   regressor block twice more than its tasks hold: round 1 and 2 peak at 3.7-3.9 copies of
   [Y X], a CG step without level space at 2.5-2.7, within the 4 the other paths count

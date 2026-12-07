@@ -558,6 +558,42 @@ def _first_stage(iv: dict, default_vcov: str, overid: list | None) -> tuple[dict
     return {"kind": "object", "per_endogenous": per}, tests
 
 
+def _first_stage_ext(iv: dict, vcov_at: str) -> dict:
+    """extensions.dfeols.first_stage: every first-stage statistic dfeols computed, with each
+    vcov's standard errors in place of the full k x k matrix. Those matrices are k per IV
+    fit, so k**3 numbers (12 MB of JSON at k = 74); they go to structures.first_stage_vcov
+    (`vcov_at`), which the writer can spill to a side file, or are left out."""
+    per = []
+    for e in iv["first_stage"]["per_endogenous"]:
+        out = {k: v for k, v in e.items() if k != "vcov"}
+        out["std_error"] = {
+            t: np.sqrt(np.diag(np.asarray(V, float))).tolist() for t, V in (e.get("vcov") or {}).items()
+        }
+        per.append(out)
+    rest = {k: v for k, v in iv["first_stage"].items() if k != "per_endogenous"}
+    return {**rest, "per_endogenous": per, "vcov": vcov_at}
+
+
+def _first_stage_vcov_tables(iv: dict) -> list[dict]:
+    """structures.first_stage_vcov: per vcov type one table, a row per (endogenous
+    regressor, instrument) and a column per instrument, stacking each first stage's
+    coefficient vcov. Exact first stages (no vcov) have no rows."""
+    per = iv["first_stage"]["per_endogenous"]
+    types = list(dict.fromkeys(t for e in per for t in (e.get("vcov") or {})))
+    out = []
+    for t in types:
+        insts = next(e["instruments"] for e in per if t in (e.get("vcov") or {}))
+        rows = [
+            [e["endogenous"], inst, *map(float, row)]
+            for e in per
+            if t in (e.get("vcov") or {})
+            for inst, row in zip(e["instruments"], e["vcov"][t])
+        ]
+        cols = ["endogenous", "instrument", *insts]
+        out.append({"kind": "table", "type": VCOV_TYPES.get(t, t), "columns": cols, "rows": rows})
+    return out
+
+
 def _clusters(r) -> list[str]:
     """The cluster variables: one, or two for two-way clustering ("a+b")."""
     return r.cluster.split("+") if r.cluster else []
@@ -649,12 +685,20 @@ def to_estimation(
     tags: list[str] | None = None,
     notes: str | None = None,
     provenance: bool = True,
+    first_stage_vcov: bool = True,
+    first_stage_params: bool = True,
 ) -> dict:
     """The `estimation` record of response `y` of `result` (optional when the fit has
     one response), unencoded (numpy arrays allowed).
 
     publication  a `publication` block: citation (CSL-JSON), locator, links
     provenance   False leaves out provenance (software, environment, execution, ...)
+    first_stage_vcov    IV: the first stages' full covariance matrices, as
+                 `structures.first_stage_vcov` (one table per vcov type, which the writer
+                 spills to a Parquet file beside the record when large); False leaves them
+                 out. The standard errors are in `extensions.dfeols.first_stage` either way
+    first_stage_params  IV: the first-stage coefficients as `parameters` rows (component
+                 "first_stage"); False keeps them only in `extensions.dfeols.first_stage`
 
     Write it with `estrec.write` (or `Result.write_estimation`), which encodes it,
     adds history and the core digest, spills large structures and can redact."""
@@ -761,7 +805,7 @@ def to_estimation(
         else:
             continue
         params.append(out)
-    params += _first_stage_params(r, opts) if iv else []
+    params += _first_stage_params(r, opts) if iv and first_stage_params else []
     vcovs = []
     for vt in [v for v in opts.get("vcov", []) if v in o["vcov"]] or list(o["vcov"]):
         Vt, dft = o["vcov"][vt]
@@ -945,6 +989,8 @@ def to_estimation(
     tests: list[dict] = []
     if iv:
         structures["first_stage"], tests = _first_stage(iv, r.vcov_default, o.get("overid"))
+        if first_stage_vcov and (fsv := _first_stage_vcov_tables(iv)):
+            structures["first_stage_vcov"] = fsv
 
     # ---- specification
     sample = run.get("sample") or {}
@@ -994,7 +1040,8 @@ def to_estimation(
     if absorption:
         ext["absorption"] = absorption
     if iv:
-        ext["first_stage"] = iv["first_stage"]
+        at = "structures.first_stage_vcov" if first_stage_vcov else "omitted"
+        ext["first_stage"] = _first_stage_ext(iv, at)
     if run.get("dthazard"):
         ext["dthazard"] = run["dthazard"]
     if r.timing:
@@ -1345,20 +1392,111 @@ def write_estimation(
     as written. `level` is the disclosure level (1-5, default 4 or what `purpose` needs;
     see `record_level`); `purpose` names purpose profiles such as "dcas/0.1". `redact=True`
     removes the identifying fields; other keywords go to `to_estimation`. For every response
-    of a fit, see `write_estimations`."""
+    of a fit, see `write_estimations`.
+
+    A record over estrec's size limit (`estrec.FAIL_BYTES`) is written trimmed rather than
+    not at all: optional sections are left out one at a time, first-stage parameter rows
+    first (`_TRIM_STEPS`), until it fits; `meta.messages` (code "record_trimmed") and
+    `extensions.dfeols.trimmed` name what was left out."""
     from . import __version__
 
     rec = to_estimation(result, y, **kwargs)
-    return ef.write(
-        rec,
-        path,
-        digest=digest,
-        spill_large=spill_large,
-        redact_identifying=identifying_paths(rec) if redact else False,
-        by={"name": "dfeols", "version": __version__},
-        level=record_level(level),
-        purpose=purpose,
-    )
+    trimmed: list[str] = []
+    first_error = None
+    while True:
+        try:
+            return ef.write(
+                rec,
+                path,
+                digest=digest,
+                spill_large=spill_large,
+                redact_identifying=identifying_paths(rec) if redact else False,
+                by={"name": "dfeols", "version": __version__},
+                level=record_level(level),
+                purpose=purpose,
+            )
+        except ef.EstimationError as e:
+            if "byte limit" not in str(e) or (step := _trim_record(rec, spill_large)) is None:
+                raise
+            first_error = first_error or str(e)
+            trimmed.append(step)
+            _note_trimmed(rec, trimmed, first_error)
+
+
+# Optional parts of a record, in the order write_estimation leaves them out of one that is
+# over the size limit: (what, where it is, remover). Each remover returns True if it removed
+# something. First-stage rows of `parameters` go first: their estimates and standard errors
+# are still in extensions.dfeols.first_stage.
+def _drop_fs_params(rec: dict) -> bool:
+    n = len(rec.get("parameters") or [])
+    rec["parameters"] = [p for p in rec.get("parameters") or [] if p.get("component") != "first_stage"]
+    return len(rec["parameters"]) < n
+
+
+def _drop_fs_ext_arrays(rec: dict) -> bool:
+    fs = ((rec.get("extensions") or {}).get("dfeols") or {}).get("first_stage") or {}
+    hit = False
+    for e in fs.get("per_endogenous") or []:
+        for k in ("coef", "std_error", "instruments"):
+            hit |= e.pop(k, None) is not None
+    return hit
+
+
+def _drop_path(*keys: str):
+    def drop(rec: dict) -> bool:
+        d = rec
+        for k in keys[:-1]:
+            d = d.get(k) if isinstance(d, dict) else None
+        return isinstance(d, dict) and d.pop(keys[-1], None) is not None
+
+    return drop
+
+
+_TRIM_STEPS = (
+    ("parameters: first-stage rows (estimates and standard errors still in extensions.dfeols.first_stage)",
+     _drop_fs_params),
+    ("structures.first_stage_vcov", _drop_path("structures", "first_stage_vcov")),
+    ("extensions.dfeols.first_stage: per-endogenous coef, std_error and instruments", _drop_fs_ext_arrays),
+    ("extensions.dfeols.dthazard.G (also in first_stage_G.csv)",
+     _drop_path("extensions", "dfeols", "dthazard", "G")),
+    ("extensions.dfeols.timing", _drop_path("extensions", "dfeols", "timing")),
+    ("extensions.dfeols.absorption", _drop_path("extensions", "dfeols", "absorption")),
+)  # fmt: skip
+
+
+def _trim_record(rec: dict, spilled: bool) -> str | None:
+    """Apply the next trim step that removes something; then, the largest remaining entry
+    of extensions.dfeols other than the fit's identity. None when nothing is left to drop.
+    When the writer spills, structures are links to side files already: dropping one would
+    only orphan its file."""
+    for what, step in _TRIM_STEPS:
+        if spilled and what.startswith("structures."):
+            continue
+        if step(rec):
+            return what
+    ext = (rec.get("extensions") or {}).get("dfeols") or {}
+    keep = {"by", "added", "fit", "trimmed", "replay"}
+    rest = [k for k in ext if k not in keep]
+    if not rest:
+        return None
+    big = max(rest, key=lambda k: len(json.dumps(ef.to_json(ext[k]))))
+    del ext[big]
+    return f"extensions.dfeols.{big}"
+
+
+def _note_trimmed(rec: dict, trimmed: list[str], first_error: str) -> None:
+    m = re.search(r"record is ([\d,]+) bytes, above the ([\d,]+) byte limit", first_error)
+    size = f"{m.group(1)} bytes, over estrec's {m.group(2)}-byte limit" if m else "over estrec's size limit"
+    msgs = [x for x in rec.setdefault("meta", {}).get("messages") or [] if x.get("code") != "record_trimmed"]
+    msgs.append({"level": "warning", "code": "record_trimmed", "source": "dfeols",
+                 "message": f"the full record was {size}; left out: {'; '.join(trimmed)}"})  # fmt: skip
+    rec["meta"]["messages"] = msgs
+    rec.setdefault("extensions", {}).setdefault("dfeols", {})["trimmed"] = list(trimmed)
+
+
+def trimmed_sections(rec: dict) -> list[str]:
+    """What write_estimation left out of a record to fit the size limit ([] when nothing)."""
+    return list(((rec.get("extensions") or {}).get("dfeols") or {}).get("trimmed") or [])
 
 
 def write_estimations(result, path: str | os.PathLike, **kwargs: Any) -> dict[str, dict]:
