@@ -9,6 +9,14 @@ break the API).
 
 ### Added
 
+- Durable CG step sums, opt-in with `DFEOLS_DURABLE_CG=1`: in a crossing-FE solve with a pass
+  over the shards per CG step, each worker keeps a running sum of the shards it ran and writes
+  it to the fit's workdir at the end of the step (and every `DFEOLS_DURABLE_FLUSH_S` seconds,
+  default 1800); the coordinator sums the files and reruns only the shards no file covers, so a
+  worker lost mid-step costs its unwritten shards, not the step. CG step tasks ask for more
+  memory to cover the running sums (logged). OSCER TLC D5: no measurable write cost (job
+  36574825); two workers SIGKILLed mid-step, 53 and 56 shards rerun, same coefficients (job
+  36589135). Off by default until measured at H scale.
 - `dfeols.suest`: the joint CRV1 covariance of separately fitted models (Stata's `suest`,
   clustered), for products, differences and joint tests of coefficients from fits that
   cannot share a `stack` (OLS with an `lpm_dthazard` IV, say). `fit(scores=True)` (and

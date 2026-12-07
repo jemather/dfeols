@@ -380,6 +380,26 @@ def task_slot_gb(plan: Plan, need_gb: float, executor) -> float:
     return need_gb * W / (W - cache)
 
 
+def durable_held_fraction(plan: Plan, P: int, c: int, executor) -> float:
+    """Share of a worker's memory its durable CG running sums hold through a step (on only with
+    DFEOLS_DURABLE_CG and a CG checkpoint; crossing.step_fold_bytes): CG step tasks share what
+    is left, so their MEMORY requests are scaled by 1 / (1 - this). Capped at 0.5, with a
+    warning: workers that small should be bigger, or run without durable sums."""
+    if not os.environ.get("DFEOLS_DURABLE_CG") or not getattr(plan, "cg_checkpoint", None):
+        return 0.0
+    from . import crossing as cx
+
+    W = cx.worker_bytes(executor)
+    if not W:
+        return 0.0
+    f = cx.step_fold_bytes(P, c) / W
+    if f > 0.5:
+        log.warning("durable CG sums: a worker's running sums (up to %.1f GB) are %.0f%% of its "
+                    "memory; counting 50%%. Use bigger workers or turn DFEOLS_DURABLE_CG off",
+                    cx.step_fold_bytes(P, c) / 1e9, 100 * f)
+    return min(f, 0.5)
+
+
 def worker_gb(rows: int, n_cols: int, m: int, k_x: int, n_dummy: int, sparse_levels: int = 0) -> float:
     """estimate_worker_gb from counts alone (the planner has no Plan): `m` outcomes and
     endogenous regressors, `k_x` regressor-block columns, `n_dummy` crossing-FE dummies,
@@ -967,6 +987,26 @@ def _tss(plan: Plan, acc: dict, m: int, collin_tol: float, cols=None) -> np.ndar
 CG_CHECKPOINT_EVERY_S = 300.0
 
 
+def _durable_cg_sums(plan, P: int, n_trees: int) -> dict:
+    """Reduce fields for durable CG step sums (executors.Reduce.store), when DFEOLS_DURABLE_CG
+    is set and the fit has a work directory (its CG checkpoint's): each worker writes its sum
+    to `<work dir>/cg_sums/` at least every DFEOLS_DURABLE_FLUSH_S (default 1800) seconds and
+    at the end of the step. Off by default: the extra /scratch writes are being measured
+    (docs/idea_execution_layer.md, IO budget)."""
+    from . import crossing as cx
+
+    ck = getattr(plan, "cg_checkpoint", None)
+    if not os.environ.get("DFEOLS_DURABLE_CG") or not ck:
+        return {}
+    bounds = None if n_trees == 1 else cx.tree_bounds(P, n_trees)
+    return {
+        "store": str(Path(ck).parent / "cg_sums"),
+        "fold": functools.partial(cx.step_fold, P=P, bounds=bounds),
+        "seal": cx.step_seal,
+        "flush_s": float(os.environ.get("DFEOLS_DURABLE_FLUSH_S", "1800")),
+    }
+
+
 def _cg_scale(acc: dict, diag: np.ndarray, act: np.ndarray, c: int) -> np.ndarray | None:
     """Per column of the CG right-hand side R = D~'W [Z~ Y~]: the size it would have without
     cancellation, sqrt(max diag A) x sqrt(the column's Z~'W Z~ or Y~'W Y~), an upper bound on
@@ -1113,9 +1153,15 @@ def _crossing_cg(
     if gb_round is not None and not level:
         n_cols = len(ds.columns)
 
+        held = durable_held_fraction(plan, P, c, executor)
+        if held:
+            log.info("fit %s: durable CG sums hold up to %.1f GB a worker; "
+                     "CG step tasks ask %.0f%% more memory",
+                     label, cx.step_fold_bytes(P, c) / 1e9, 100 * held / (1 - held))
+
         def gb_step_of(r, n_cols=n_cols):
             need = estimate_worker_gb(plan, r, n_cols) - iterate_level_gb(plan, r)
-            return task_slot_gb(plan, max(need, 0.5), executor)
+            return task_slot_gb(plan, max(need, 0.5), executor) / (1 - held)
 
         gb_step = gb_step_of(max(rows.values(), default=1))
 
@@ -1151,6 +1197,7 @@ def _crossing_cg(
                 done=done,
                 combine_gb=cx.step_combine_gb(P, c) / n_trees,
                 trees=n_trees,
+                **_durable_cg_sums(plan, P, n_trees),
             )
             executor.run(shard_matvec, tasks, lambda tid, res: None, prog, name, reduce=red, **affinity)
         else:

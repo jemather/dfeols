@@ -1036,3 +1036,186 @@ def test_release_stranded_leaves_other_no_worker_tasks():
     assert sent == {"gone": "processing"}
     sched.running = set()
     assert _release_stranded(sched) == []
+
+
+# ---- durable sums (Reduce.store, docs/idea_execution_layer.md)
+
+
+def test_select_sum_files_counts_each_task_once():
+    from dfeols.executors import select_sum_files
+
+    keep, cov = select_sum_files([("a", [0, 1, 2]), ("b", [3]), ("c", [2, 4]), ("d", [5])])
+    assert keep == ["a", "b", "d"] and cov == {0, 1, 2, 3, 5}  # c overlaps a: 4 runs again
+
+
+def _red(got, store=None, trees=1, flush_s=0.0):
+    return Reduce(
+        get=(lambda r: r["part"]) if trees == 1 else _get_slice,
+        strip=_strip_part,
+        combine=_combine,
+        done=lambda p: got.setdefault("sum", p),
+        trees=trees,
+        store=store,
+        flush_s=flush_s,
+    )
+
+
+def _get_slice(r, j):
+    return [x for x in r["part"] if x % 2 == j]
+
+
+def _strip_part(r):
+    return {k: v for k, v in r.items() if k != "part"}
+
+
+@pytest.mark.parametrize("trees", [1, 2])
+@pytest.mark.parametrize("flush_s", [0.0, 1e-9])  # at the end only; after every task
+def test_durable_sums_every_part_once(tmp_path, trees, flush_s):
+    distributed = pytest.importorskip("distributed")
+    n, got, seen = 13, {}, []
+    prog = Progress(None, label="t", every=1e9)
+    prog.add_stage("cg1", {i: 1 for i in range(n)})
+    prog.start("cg1")
+    with (
+        distributed.LocalCluster(n_workers=2, threads_per_worker=2, dashboard_address=None) as lc,
+        distributed.Client(lc) as c,
+    ):
+        DaskExecutor(c, max_workers=2, tick=0.05).run(
+            _task, [(i, 1, (i,)) for i in range(n)], lambda t, r: seen.append(r), prog, "cg1",
+            reduce=_red(got, str(tmp_path / "sums"), trees, flush_s), affinity="fit",
+        )
+    total = got["sum"] if trees == 1 else sorted(sum(got["sum"], []))
+    assert sorted(total) == list(range(n))
+    assert len(seen) == n and all("part" not in r for r in seen)
+    assert not any((tmp_path / "sums").iterdir())  # the pass's files are removed
+
+
+def _task_kills_its_worker(i, marker, store):
+    """_task, except that the first worker to hold two shards in its running sum (Reduce.store)
+    dies at its next task, taking that sum with it."""
+    import os
+    import time
+    from pathlib import Path
+
+    from dfeols import executors as E
+
+    time.sleep(0.05)
+    held = sum(len(v[1]) for k, v in E._ACC.items() if str(k[0]).startswith(store) and k[1] == 0)
+    if held >= 2 and not Path(marker).exists():
+        Path(marker).touch()
+        os._exit(1)
+    return _task(i)
+
+
+def test_durable_sums_survive_a_lost_worker(tmp_path, caplog):
+    """A worker dies holding the running sum of the shards it ran: those shards run again on
+    the others and the total counts each exactly once."""
+    import functools
+    import logging
+
+    distributed = pytest.importorskip("distributed")
+    n, got = 12, {}
+    prog = Progress(None, label="t", every=1e9)
+    prog.add_stage("cg1", {i: 1 for i in range(n)})
+    prog.start("cg1")
+    fn = functools.partial(_task_kills_its_worker, marker=str(tmp_path / "killed"),
+                           store=str(tmp_path / "sums"))
+    with (
+        caplog.at_level(logging.WARNING, logger="dfeols"),
+        distributed.LocalCluster(n_workers=3, threads_per_worker=1, dashboard_address=None) as lc,
+        distributed.Client(lc) as c,
+    ):
+        DaskExecutor(c, max_workers=3, tick=0.05).run(
+            fn, [(i, 1, (i,)) for i in range(n)], lambda t, r: None, prog, "cg1",
+            reduce=_red(got, str(tmp_path / "sums")),
+        )
+    assert sorted(got["sum"]) == list(range(n))
+    assert (tmp_path / "killed").exists()
+    assert any("running them again" in r.getMessage() for r in caplog.records)
+
+
+def test_step_fold_and_seal_equal_step_combine():
+    import numpy as np
+
+    from dfeols import crossing as cx
+
+    rng = np.random.default_rng(0)
+    P, c = 500, 3
+    parts = []
+    for _ in range(9):
+        idx = np.sort(rng.choice(P, size=rng.integers(1, 80), replace=False))
+        parts.append((idx, rng.normal(size=(len(idx), c))))
+    want = cx.step_combine(*parts, P=P)
+    for bounds in (None, cx.tree_bounds(P, 3)):
+        trees = 1 if bounds is None else 3
+        for j in range(trees):
+            acc = None
+            for p in parts:
+                q = p if bounds is None else cx._slice_levels(p, int(bounds[j]), int(bounds[j + 1]))
+                acc = cx.step_fold(acc, q, j, P=P, bounds=bounds)
+            idx, S = cx.step_seal(acc)
+            lo, hi = (0, P) if bounds is None else (int(bounds[j]), int(bounds[j + 1]))
+            sel = (want[0] >= lo) & (want[0] < hi)
+            np.testing.assert_array_equal(idx, want[0][sel])
+            np.testing.assert_allclose(S, want[1][sel], rtol=1e-12, atol=1e-12)
+
+
+def test_fit_with_durable_cg_sums_equals_in_process(tmp_path, monkeypatch, caplog):
+    """Plan C with a pass per CG step (level_space_gb tiny) on Dask with DFEOLS_DURABLE_CG: the
+    same coefficients as the in-process fit."""
+    import sys
+    from pathlib import Path
+
+    import numpy as np
+    import polars as pl
+
+    import dfeols
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from simdata import sim_panel
+
+    d = sim_panel().with_columns(cw=(pl.col("id_f") % 100) * 100 + pl.col("week"))
+    ds = dfeols.prep(
+        d, shard_dir=tmp_path / "s", partition="id_a", fixed_effects=["spell", "cw", "week"], target_rows=3000
+    )
+    f = "eng ~ feat + posts | spell + cw + week"
+    kw = dict(crossing_fe="iterate", log_every=1e9, level_space_gb=2e-4)
+    a = dfeols.fit(ds, f, executor=_NoReduce(), workdir=str(tmp_path / "a"), **kw)
+    monkeypatch.setenv("DFEOLS_DURABLE_CG", "1")
+    monkeypatch.setenv("DFEOLS_DURABLE_FLUSH_S", "0")
+    distributed = pytest.importorskip("distributed")
+    import logging
+
+    with (
+        caplog.at_level(logging.INFO, logger="dfeols"),
+        distributed.LocalCluster(n_workers=2, threads_per_worker=1, dashboard_address=None) as lc,
+        distributed.Client(lc) as c,
+    ):
+        b = dfeols.fit(
+            ds, f, executor=DaskExecutor(c, max_workers=2, tick=0.1), workdir=str(tmp_path / "b"), **kw
+        )
+    assert b.options["crossing_cg"]["mode"] == "pass"
+    assert any("files written by the workers" in r.getMessage() for r in caplog.records)
+    np.testing.assert_allclose(a.coef(), b.coef(), rtol=1e-10)
+
+
+def test_durable_running_sums_count_against_step_task_memory(monkeypatch, caplog):
+    """The running sums a worker holds through a CG step (step_fold) are left out of no task's
+    MEMORY: CG step tasks share the rest, so their requests grow by 1 / (1 - held share)."""
+    import logging
+    from types import SimpleNamespace
+
+    from dfeols import crossing as cx
+    from dfeols.estimate import durable_held_fraction
+
+    assert cx.step_fold_bytes(36_500_000, 4) == 36_500_000 * 73  # ~2.7 GB: block, seen, sealed copy
+    plan = SimpleNamespace(cg_checkpoint="/x/cg.npz")
+    ex = SimpleNamespace(worker_memory=60e9)
+    monkeypatch.delenv("DFEOLS_DURABLE_CG", raising=False)
+    assert durable_held_fraction(plan, 36_500_000, 4, ex) == 0.0  # off by default
+    monkeypatch.setenv("DFEOLS_DURABLE_CG", "1")
+    assert durable_held_fraction(SimpleNamespace(cg_checkpoint=None), 36_500_000, 4, ex) == 0.0
+    assert durable_held_fraction(plan, 36_500_000, 4, ex) == pytest.approx(36_500_000 * 73 / 60e9)
+    with caplog.at_level(logging.WARNING, logger="dfeols"):
+        assert durable_held_fraction(plan, 36_500_000, 4, SimpleNamespace(worker_memory=4e9)) == 0.5
+    assert any("Use bigger workers" in r.getMessage() for r in caplog.records)
