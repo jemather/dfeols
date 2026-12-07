@@ -481,3 +481,94 @@ write_json(lapply(fe, function(v) list(level = I(as.numeric(names(v))), value = 
         t = tabs[n]
         want = np.array([R[n][float(lv)] + sign * ref[c] for lv, c in zip(t[n], t["component"])])
         np.testing.assert_allclose(t["value"].to_numpy(), want, atol=1e-6)
+
+
+def _fe_separated_panel(seed=7):
+    """Rows separated by two FEs together, which no all-zero group shows (Correia, Guimaraes &
+    Zylkin 2019): in each partition p, cell (i=1, j=1) is positive, (i=1, j=2) is zero, and
+    j=1 meets no other i. z = 1[i=1] - 1[j=1] is 0 on every positive row and 1 on the (1, 2)
+    zeros, so their Poisson mean is 0 at the MLE; every i, j group still has positive rows.
+    Other cells (i in 2..5, j in 2..5) are ordinary. Cells repeat over t = 0..3."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for p in range(30):
+        for t in range(4):
+            rows.append((p, 1, 1, t, 1))
+            rows.append((p, 1, 2, t, 0))
+            for i in range(2, 6):
+                for j in range(2, 6):
+                    rows.append((p, i, j, t, 2))
+    p, i, j, t, kind = map(np.array, zip(*rows))
+    x = rng.normal(size=len(p))
+    mu = np.exp(0.4 * x + 0.2 * i - 0.1 * j)
+    y = np.where(kind == 0, 0.0, np.where(kind == 1, 1.0 + rng.poisson(mu), rng.poisson(mu)).astype(float))
+    df = pl.DataFrame({"p": p, "i": i, "j": j, "t": t, "x": x, "y": y, "sep": kind == 0})
+    return df.with_columns(pi=pl.col("p") * 10 + pl.col("i"), pj=pl.col("p") * 10 + pl.col("j"))
+
+
+def test_coefficient_rule_ends_fe_separation_creep(tmp_path, caplog):
+    """With rows separated by FEs together the deviance creeps down as their means go to 0; with
+    a deviance tolerance it cannot reach in time, the coefficient rule stops the fit, warns, and
+    b equals the fit without the separated rows (the MLE's limit)."""
+    df = _fe_separated_panel()
+    ds = dfeols.prep(df, shard_dir=tmp_path / "sh", partition="p", fixed_effects=["pi", "pj"],
+                     target_rows=2000)  # fmt: skip
+    kw = dict(workdir=tmp_path / "w", log_every=1e9, tol=1e-14, maxiter=25)
+    with caplog.at_level("WARNING", logger="dfeols"):
+        r = dfeols.fit_glm(ds, "y ~ x | pi + pj", "poisson", **kw)
+    g = r.options["glm"]
+    assert g["converged"] and g["stopped_by"] == "coefficients" and g["iterations"] < 25
+    assert "separated by a combination of FEs" in caplog.text
+    clean = df.filter(~pl.col("sep")).to_pandas()
+    m = pf.fepois("y ~ x | pi + pj", data=clean, iwls_tol=1e-12, fixef_tol=1e-13)
+    np.testing.assert_allclose(r.coef(), m.coef().to_numpy(), rtol=1e-6)
+    assert r.N == len(df)  # the separated rows are still counted
+    r0 = dfeols.fit_glm(ds, "y ~ x | pi + pj", "poisson", beta_tol=None, **dict(kw, workdir=tmp_path / "w0"))
+    assert not r0.options["glm"]["converged"] and r0.options["glm"]["stopped_by"] is None
+
+
+def test_separation_lp_drops_fe_combination_rows(tmp_path):
+    """separation='lp' finds exactly the rows separated by the FEs together: N without them,
+    converged by the deviance rule, b equal to pyfixest on the data without them."""
+    df = _fe_separated_panel()
+    ds = dfeols.prep(df, shard_dir=tmp_path / "sh", partition="p", fixed_effects=["pi", "pj"],
+                     target_rows=2000)  # fmt: skip
+    r = dfeols.fit_glm(ds, "y ~ x | pi + pj", "poisson", separation="lp", workdir=tmp_path / "w",
+                       log_every=1e9)  # fmt: skip
+    g = r.options["glm"]
+    clean = df.filter(~pl.col("sep"))
+    m = pf.fepois("y ~ x | pi + pj", data=clean.to_pandas(), iwls_tol=1e-12, fixef_tol=1e-13)
+    assert g["lp_separated_rows"] == int(df["sep"].sum()) and r.N == m._N
+    assert g["converged"] and g["stopped_by"] == "deviance"
+    np.testing.assert_allclose(r.coef(), m.coef().to_numpy(), **TOL)
+
+
+def test_lp_separated_against_brute_force():
+    """_lp_separated on random small three-FE panels: every row it flags has a certificate
+    (checked by an independent LP per row: max z_i with z = D g, z = 0 on positives, z >= 0
+    on zeros, z_i <= 1), and every row it keeps has none."""
+    import scipy.sparse as sp
+    from scipy.optimize import linprog
+
+    from dfeols.glm import _lp_separated
+
+    rng = np.random.default_rng(11)
+    for _ in range(6):
+        n = 120
+        f1, f2, f3 = rng.integers(0, 8, n), rng.integers(0, 8, n), rng.integers(0, 12, n)
+        y = np.where(rng.uniform(size=n) < 0.55, 0.0, 1.0 + rng.poisson(1.0, n))
+        ids = {"a": f1, "b": f2 + 100, "c": f3 + 1000}
+        got = _lp_separated(ids, y, np.ones(n, bool), ["a", "b", "c"])
+        D = sp.hstack([sp.csr_matrix((np.ones(n), (np.arange(n), np.unique(v, return_inverse=True)[1])))
+                       for v in ids.values()]).tocsr()  # fmt: skip
+        k = D.shape[1]
+        pos, zr = np.flatnonzero(y > 0), np.flatnonzero(y <= 0)
+        for i in zr:
+            c = -D[i].toarray().ravel()
+            res = linprog(
+                c, A_ub=sp.vstack([-D[zr], D[i]]), b_ub=np.r_[np.zeros(len(zr)), 1.0], A_eq=D[pos],
+                b_eq=np.zeros(len(pos)), bounds=[(None, None)] * k, method="highs",
+            )  # fmt: skip
+            assert res.status == 0
+            assert got[i] == (-res.fun > 1e-6), i
+        assert not got[pos].any()

@@ -9,6 +9,21 @@ break the API).
 
 ### Added
 
+- `fit_glm(beta_tol=1e-5)`: a second stopping rule. The fit also counts as converged after 3
+  full IRLS steps in a row in which no coefficient moves by more than beta_tol * (1 + |b|) and
+  the deviance changes by less than max(100 * tol, 1e-6). Rows separated by a combination of
+  FEs (which no all-zero group shows) make the deviance creep down for ever while b is settled:
+  the D13 RTA-pairs PPML fits stopped unconverged at 50 iterations with the deviance falling
+  ~2e-8 a step, and their b equalled the fit without those rows to 4 digits. A warning names
+  the case; `options["glm"]["stopped_by"]` is "deviance" or "coefficients", `coef_changes`
+  the per-iteration moves. `beta_tol=None`: the deviance rule only.
+- `fit_glm(separation="lp")` (Poisson, every FE nested in the partition): also drops the rows
+  separated by a combination of FEs, by an exact LP per connected component of the FE graph in
+  each shard (Correia, Guimaraes & Zylkin 2019; the max-support certificate z = D g with z = 0
+  on positive rows, z >= 0 on zeros), alternating with the group loop until neither drops a
+  row. `options["glm"]["lp_separated_rows"]` counts them. On the D13 RTA-pairs sample (8.35M
+  rows, 837 chains) a standalone version dropped 23,574 rows in 10.5 min on 6 processes; the
+  refit converged by the deviance rule and equalled fixest on the same rows (rel 2e-7).
 - `dfeols.sunab(ds, formula, cohort, period, ref_p=-1, ref_c=None, agg="period")`: Sun and
   Abraham's (2021) event study, as fixest's `sunab()`. One `fit` with a dummy per cohort and
   relative period, made when a shard is read (`Plan.factor`, so every FE path, cluster and

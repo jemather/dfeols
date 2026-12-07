@@ -69,6 +69,8 @@ log = logging.getLogger(__name__)
 
 Z, W, ETA, XB = "_glm_z", "_glm_w", "_glm_eta", "_glm_xb"
 MAX_HALVINGS = 20
+_BETA_STREAK = 3  # full IRLS steps in a row under beta_tol before the coefficient rule stops
+_BETA_DEV_GATE = 1e-6  # ... each with the deviance changing by less than max(100 * tol, this)
 BLOCK_HALVINGS = 12  # a block's FE step is tried at 1, 1/2, ..., 2^-12 and 0 (shard_glm_block_halve)
 _WARM = True  # IRLS warm start of the local demeaning (tests switch it off to compare)
 _LOCAL_SEPARATION = True  # separation over FEs nested in the partition within each shard (tests compare)
@@ -184,7 +186,28 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
             alive &= ~np.isin(ids[c], dead)
     local = [c for c in spec.get("local", ()) if c in ids] if spec["mode"] == "scan" else []
     dead_local = _separate_local(ids, y, alive, local, fam.binary, spec.get("singletons", True)) if local else {}
-    out = {"shard": sid, "n": int(alive.sum()), "sum_y": float(y[alive].sum()), "n_valid": int(valid.sum())}
+    lp_file = Path(spec["lp_dir"]) / f"lp-{sid:05d}.npy" if spec.get("lp_dir") else None
+    lp_rows = 0
+    if lp_file is not None and spec["mode"] == "scan":
+        # separation by FE combinations (every FE nested in the partition, so the shard holds
+        # all of each group): exact LP, then the group loop again, until neither drops a row
+        dropped = np.zeros(len(y), bool)
+        while alive.any():
+            sep = _lp_separated(ids, y, alive, local)
+            if not sep.any():
+                break
+            dropped |= sep
+            alive &= ~sep
+            more = _separate_local(ids, y, alive, local, fam.binary, spec.get("singletons", True))
+            for c, lv in more.items():
+                dead_local[c] = np.union1d(dead_local.get(c, np.zeros(0, np.int64)), lv)
+        lp_rows = int(dropped.sum())
+        np.save(lp_file.with_suffix(".tmp.npy"), np.flatnonzero(dropped))
+        lp_file.with_suffix(".tmp.npy").replace(lp_file)
+    elif lp_file is not None:  # write: the rows the scan's LP dropped (same rows, same order)
+        alive[np.load(lp_file)] = False
+    out = {"shard": sid, "n": int(alive.sum()), "sum_y": float(y[alive].sum()), "n_valid": int(valid.sum()),
+           "lp_rows": lp_rows}  # fmt: skip
     if spec["mode"] == "scan":
         out["dead_local"] = dead_local
         out["levels"] = {}
@@ -252,6 +275,66 @@ def _separate_local(ids: dict, y, alive, local: list, binary: bool, singletons: 
                 changed = True
     alive[rows[~keep]] = False
     return {c: lvs[c][dead[c]] for c in local}
+
+
+def _lp_separated(ids: dict, y, alive, fes: list) -> np.ndarray:
+    """Rows separated by a combination of the FEs `fes` (Correia, Guimaraes & Zylkin 2019), for
+    rows `alive` whose FE groups all lie in this shard: z = D g with z = 0 on rows with y > 0
+    and z >= 0 on rows with y = 0 (D: the FE dummies); a row with z > 0 has mean 0 at the MLE.
+    Certificates form a cone, so maximising sum(min(z, 1)) over the zeros finds their union.
+    One LP (HiGHS) per connected component of the FE graph. Poisson only: for a binary
+    outcome the y = 1 side needs the mirror certificate, not done here. Returns a row mask."""
+    import scipy.sparse as sp
+    from scipy.optimize import linprog
+    from scipy.sparse.csgraph import connected_components
+
+    out = np.zeros(len(y), bool)
+    rows = np.flatnonzero(alive)
+    if not len(rows) or not fes:
+        return out
+    codes, off = [], 0
+    for c in fes:
+        _, inv = np.unique(ids[c][rows], return_inverse=True)
+        codes.append(inv + off)
+        off += int(inv.max()) + 1
+    # levels joined by sharing a row: each row links its first FE's level to the others'
+    a = np.concatenate([codes[0]] * (len(codes) - 1)) if len(codes) > 1 else codes[0]
+    b = np.concatenate(codes[1:]) if len(codes) > 1 else codes[0]
+    g = sp.csr_matrix((np.ones(len(a)), (a, b)), shape=(off, off))
+    _, comp = connected_components(g, directed=False)
+    rc = comp[codes[0]]
+    yy = y[rows]
+    order = np.argsort(rc, kind="stable")
+    bounds_ = np.flatnonzero(np.diff(rc[order])) + 1
+    for part in np.split(order, bounds_):
+        zero = yy[part] <= 0
+        if not zero.any() or zero.all():
+            continue
+        n = len(part)
+        cols = np.concatenate([cd[part] for cd in codes])
+        uc, cinv = np.unique(cols, return_inverse=True)
+        ri = np.tile(np.arange(n), len(codes))
+        D = sp.csr_matrix((np.ones(len(ri)), (ri, cinv)), shape=(n, len(uc)))
+        k, zr, pr = D.shape[1], np.flatnonzero(zero), np.flatnonzero(~zero)
+        nz = len(zr)
+        DZ = D[zr]
+        A_ub = sp.vstack([sp.hstack([-DZ, sp.identity(nz)]), sp.hstack([-DZ, sp.csr_matrix((nz, nz))])])
+        A_ub = A_ub.tocsr()
+        A_eq = sp.hstack([D[pr], sp.csr_matrix((len(pr), nz))]).tocsr()
+        res = None
+        for method in ("highs", "highs-ds", "highs-ipm"):  # one method can fail on a component
+            res = linprog(
+                np.r_[np.zeros(k), -np.ones(nz)], A_ub=A_ub, b_ub=np.zeros(2 * nz), A_eq=A_eq,
+                b_eq=np.zeros(len(pr)), bounds=[(None, None)] * k + [(0, 1)] * nz, method=method,
+            )  # fmt: skip
+            if res.status == 0:
+                break
+        if res.status != 0:
+            log.warning("fit_glm: separation LP failed on a component of %d rows (%s); its rows are kept",
+                        n, res.message)  # fmt: skip
+            continue
+        out[rows[part[zr[res.x[k:] > 1e-6]]]] = True
+    return out
 
 
 def shard_glm_halve(sid: int, files: list[str], spec: dict) -> dict:
@@ -477,6 +560,8 @@ def _plan(label, family, fam, y, fes, ds, executor, tol, maxiter, separation, dr
         if all_local:
             t = (f"separation: one pass over the shards, each dropping {what} until none is left "
                  "(every FE is nested in the partition, so each shard settles its own groups)")
+            if separation == "lp":
+                t += ", then rows separated by a combination of FEs (an exact LP per connected component)"
         else:
             t = f"separation: passes over the shards dropping {what}, until a pass drops nothing"
             if local:
@@ -521,7 +606,8 @@ def fit_glm(
     workdir=None,
     tol: float = 1e-8,
     maxiter: int = 50,
-    separation: bool = True,
+    beta_tol: float | None = 1e-5,
+    separation: bool | str = True,
     keep_sidecars: bool = False,
     halving: str = "auto",
     fixef: bool | str | os.PathLike = False,
@@ -552,8 +638,21 @@ def fit_glm(
         Converged when the deviance changes by less than this, relative to 0.1 + deviance.
     maxiter : int, default 50
         Most IRLS iterations; a warning is logged if it has not converged.
-    separation : bool, default True
-        Drop FE groups whose outcome never varies before fitting.
+    beta_tol : float or None, default 1e-5
+        Also converged when, for 3 full IRLS steps in a row, no coefficient moves by more than
+        beta_tol * (1 + |b|) and the deviance changes by less than max(100 * tol, 1e-6). This
+        ends fits whose deviance keeps creeping down because some rows are separated by a
+        combination of FEs that the all-zero-group check misses (their FEs run to -inf; b
+        settles; separation="lp" drops them instead). A warning names the case. The scale is the
+        demeaning's: with fe_tol 1e-6, a converged fit's coefficients still move by 1e-6 to 1e-5
+        a step (BACI, 2026-12-07). `options["glm"]["stopped_by"]` is "deviance" or
+        "coefficients". None: the deviance rule only.
+    separation : bool or "lp", default True
+        Drop FE groups whose outcome never varies before fitting. "lp" (Poisson, every FE nested
+        in the partition) also drops rows separated by a combination of FEs, which no single
+        group shows, by an exact linear program per connected component of the FE graph
+        (Correia, Guimaraes & Zylkin 2019): without it such fits converge only by the
+        coefficient rule (beta_tol). `options["glm"]["lp_separated_rows"]` counts them.
     keep_sidecars : bool, default False
         Keep the per-shard working-column files after the fit.
     halving : {"auto", "block", "global"}, default "auto"
@@ -648,9 +747,21 @@ def fit_glm(
     local = [ds.fes[t.base]["column"] for t in f.fe_terms if ds.fes[t.base].get("nested_in_partition")]
     local = list(dict.fromkeys(local)) if separation and _LOCAL_SEPARATION else []
     glob = [c for c in dict.fromkeys(fes) if c not in local]
+    if separation not in (True, False, "lp"):
+        raise ValueError(f"separation must be True, False or 'lp', got {separation!r}")
+    lp_dir = None
+    if separation == "lp":
+        if family != "poisson":
+            raise ValueError("separation='lp' is for family='poisson'")
+        if not local or glob:
+            raise ValueError("separation='lp' needs every FE nested in the partition")
+        lp_dir = wd / "lpsep"
+        shutil.rmtree(lp_dir, ignore_errors=True)
+        lp_dir.mkdir(parents=True)
     dead_local: dict[int, dict[str, np.ndarray]] = {}
-    spec = {"family": family, "y": y, "vars": xvars, "fes": fes, "dead": dead, "mode": "scan", "subset": subset,
-            "local": local, "singletons": drop_singletons}  # fmt: skip
+    spec = {"family": family, "y": y, "vars": xvars, "fes": fes, "dead": dead, "mode": "scan",
+            "subset": subset, "local": local, "singletons": drop_singletons,
+            "lp_dir": str(lp_dir) if lp_dir else None}  # fmt: skip
 
     def spec_of(sid, base=None):  # one shared spec (scattered once if large) and the shard's own levels
         return (base or spec, dead_local.get(sid, {}))
@@ -705,15 +816,18 @@ def fit_glm(
         if not changed:
             break
     ybar = sum(r["sum_y"] for r in res.values()) / max(n_alive, 1)
+    lp_sep_rows = sum(r.get("lp_rows", 0) for r in res.values())
     if n_alive == 0:
         raise ValueError(f"fit_glm: no rows left after the separation check ({passes} passes)")
-    log.info("fit_glm %s: %s rows, %s dropped as separated (%d passes, %s)", label, f"{n_alive:,}",
-             f"{n0 - n_alive:,}", passes, fmt_td(time.time() - t0))  # fmt: skip
+    log.info("fit_glm %s: %s rows, %s dropped as separated%s (%d passes, %s)", label, f"{n_alive:,}",
+             f"{n0 - n_alive:,}", f", {lp_sep_rows:,} of them by the FE-combination LP" if lp_dir else "",
+             passes, fmt_td(time.time() - t0))  # fmt: skip
     wspec = dict(spec, mode="write", ybar=ybar, out=str(sides[0]))
     _run(executor, shard_glm_init, ds, lambda sid: spec_of(sid, wspec), prog, "glm_init", "working columns")
 
     zf = f"{Z} ~{rhs}|{fe_part}" if fe_part else f"{Z} ~{rhs}"
     dev_prev, it, converged, r, history, halvings, block_halved = None, 0, False, None, [], [], []
+    b_prev, b_streak, b_changes, stopped_by = None, 0, [], None
     hush = _IterationLines(label)  # iteration 2 on: their fits' lines are said by the plan
     for it in range(1, maxiter + 1):
         t_it = time.time()
@@ -766,6 +880,20 @@ def fit_glm(
         history.append(dev)
         rel = None if dev_prev is None else abs(dev - dev_prev) / (0.1 + abs(dev))
         change = "" if rel is None else f", change {rel:.1e} (stops below {tol:g})"
+        # coefficient rule, on full steps only (a shortened step's r is the fit before it)
+        b = np.asarray(r.coef(Z), np.float64)
+        db = None
+        if nh == 0 and nblk == 0 and b.size:
+            if b_prev is not None:
+                db = float(np.max(np.abs(b - b_prev) / (1.0 + np.abs(b))))
+                small = rel is not None and rel < max(100 * tol, _BETA_DEV_GATE)
+                b_streak = b_streak + 1 if beta_tol is not None and db <= beta_tol and small else 0
+            b_prev = b
+        else:
+            b_streak = 0
+        b_changes.append(db)
+        if db is not None:
+            change += f", coefficients {db:.1e}"
         parts = ([f"a shorter FE step in {nblk:,} block{'s' if nblk != 1 else ''}"] if nblk else []) + (
             [f"{nh} step halving{'s' if nh > 1 else ''}"] if nh else [])  # fmt: skip
         halved = (f" after {' and '.join(parts)} (the full step's deviance was {dev_full:.4g})"
@@ -774,7 +902,16 @@ def fit_glm(
                  fmt_td(time.time() - t_it))  # fmt: skip
         # not on a shortened step: r is the fit before it, so iterate once more from it
         if nh == 0 and nblk == 0 and dev_prev is not None and abs(dev - dev_prev) / (0.1 + abs(dev)) < tol:
-            converged = True
+            converged, stopped_by = True, "deviance"
+            break
+        if b_streak >= _BETA_STREAK:
+            converged, stopped_by = True, "coefficients"
+            log.warning(
+                "fit_glm %s: stopped at iteration %d: the coefficients moved by at most %.1e (beta_tol "
+                "%g) for %d steps while the deviance still changes by %.1e (tol %g). Usually rows "
+                "separated by a combination of FEs, which the all-zero-group check does not drop: "
+                "their fitted means head to 0 and their FEs to -inf, the coefficients do not move. "
+                "N counts those rows.", label, it, db, beta_tol, _BETA_STREAK, rel, tol)  # fmt: skip
             break
         dev_prev = dev
     if not converged:
@@ -805,6 +942,9 @@ def fit_glm(
         "link": "log" if family == "poisson" else "cloglog",
         "iterations": it,
         "converged": converged,
+        "stopped_by": stopped_by,
+        "beta_tol": beta_tol,
+        "coef_changes": b_changes,
         "deviance": history[-1],
         "deviance_history": history,
         "step_halvings": halvings,
@@ -812,6 +952,7 @@ def fit_glm(
         "block_halvings": block_halved,
         "tol": tol,
         "separated_rows": int(n0 - n_alive),
+        "lp_separated_rows": int(lp_sep_rows) if lp_dir else None,
         "separation_passes": passes,
         "seconds": round(time.time() - t0, 2),
     }
