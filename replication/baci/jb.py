@@ -22,12 +22,17 @@ first year" row; their "subsequent years" row is lm_later).
                 [--cluster ijc]
     variant: .venv/bin/python -I repo/replication/baci/jb.py variant --src build/baci/jb \
                 --out build/baci/jb_rta --pairs rta
+    covered: .venv/bin/python -I repo/replication/baci/jb.py covered --dir build/baci/jb_all
 
 Variants (Ted 2026-12-06: both of each; cluster by triplet ijc as J&B):
     pairs   all pairs (the build), or `rta`: pairs with rta == 1 in some year of the sample
             (6,645 pairs, 8.35M rows), so their pre-RTA years stay in
     margin  lm (every preference, GSP included), or lm_rta = lm where rta == 1, else 0 (J&B
             count only RTA preferences); fits J1r, J2r, J3r
+Ted 2026-12-07: also J&B's own 74 agreements ("the covered ones"), and SEs both by pair and by
+triplet, as the fixest reference reports:
+    covered lm_jb = lm for a pair of one of their agreements from their entry year on, else 0
+            (`covered --dir`, which adds the columns in place); fits J1c, J2c, J3c
 
 Fits (CRV1 by pair; J&B cluster by triplet, also reported where dfeols gives it):
     J1    fepois v ~ lm
@@ -55,9 +60,26 @@ FITS = {
     "J1r": ("v ~ lm_rta", "poisson"),
     "J2r": ("v ~ lm_rta_first + lm_rta_later", "poisson"),
     "J3r": ("pos ~ lm_rta", "ols"),
+    "J1c": ("v ~ lm_jb", "poisson"),
+    "J2c": ("v ~ lm_jb_first + lm_jb_later", "poisson"),
+    "J3c": ("pos ~ lm_jb", "ols"),
 }
 # J&B Table 2 (PPML, benchmark col 1) and the extensive margin (0.05 pp per 1% margin, p. 17)
 JB = {"first": (2.22, 1.27), "later": (3.71, 1.16), "N": 80_641, "panels": 10_703}
+# J&B Appendix 1 (p. 27): the 74 agreements they cover, with the year of entry into force.
+# EUN: the EU's members in each year (J&B write EU27); SACU: South Africa and its 4 partners.
+JB_RTAS = """ARG BOL 1997; ARG CHL 1996; ARG COL 2005; ARG ECU 2005; ARG PER 2005; ARG VEN 2005;
+AUS CHL 2009; AUS SGP 2003; AUS THA 2005; AUS USA 2005; BOL BRA 1997; BOL MEX 1995; BOL PRY 1997;
+BOL URY 1997; BRA CHL 1996; BRA COL 2005; BRA ECU 2005; BRA PER 2005; BRA VEN 2005; BRN CHL 2006;
+CAN CHL 1997; CAN CRI 2002; CAN MEX 1994; CAN PER 2009; CHL CHN 2006; CHL CRI 2002; CHL SLV 2002;
+CHL ISL 2004; CHL KOR 2004; CHL MEX 1999; CHL NZL 2006; CHL NOR 2004; CHL PRY 1996; CHL PER 1998;
+CHL SGP 2006; CHL CHE 2004; CHL URY 1996; CHL USA 2004; CHN NZL 2008; COL PRY 2005; COL URY 2005;
+CRI MEX 1995; CRI USA 2006; DOM USA 2006; ECU PRY 2005; ECU URY 2005; SLV MEX 2001; SLV USA 2006;
+EUN CHL 2003; EUN EGY 2004; EUN SACU 2000; GTM MEX 2001; GTM USA 2006; HND MEX 2001; HND USA 2006;
+JPN MEX 2005; JPN THA 2007; KOR SGP 2006; MEX NIC 1998; MEX URY 2004; MEX USA 1994; MAR USA 2006;
+NZL SGP 2001; NZL THA 2005; NIC USA 2006; PAN SGP 2006; PRY PER 2005; PRY VEN 2005; PER THA 2003;
+PER URY 2005; PER USA 2009; SGP USA 2004; TUR EGY 2004; URY VEN 2005"""
+JB_GROUPS = {"SACU": ("ZAF", "BWA", "LSO", "NAM", "SWZ")}
 
 
 def build(data: str, out: Path, years: tuple[int, int], chapters: tuple[int, int]) -> dict:
@@ -138,6 +160,56 @@ def variant(src: Path, out: Path, pairs: str) -> dict:
     return st
 
 
+def jb_pairs(countries: Path) -> pl.DataFrame:
+    """(i, j, t, jb_entry) for every year 1995-2024 of a J&B agreement's country pairs, both
+    directions, from the tariff build's crosswalk (TRAINS numeric kind: iso3, t -> BACI code)."""
+    xw = pl.read_parquet(countries).filter(pl.col("kind") == "num").select("iso3", "t", "baci").unique()
+    ags = [a.split() for a in JB_RTAS.replace("\n", " ").split(";")]
+    assert len(ags) == 74, len(ags)
+    rows = [(x, y, int(e)) for a, b, e in ags for x in JB_GROUPS.get(a, (a,)) for y in JB_GROUPS.get(b, (b,))]
+    ag = pl.DataFrame(rows, schema={"a": pl.Utf8, "b": pl.Utf8, "jb_entry": pl.Int16}, orient="row")
+    m =(ag.join(xw.rename({"iso3": "a", "baci": "i"}), on="a")
+           .join(xw.rename({"iso3": "b", "baci": "j"}), on=["b", "t"]))  # fmt: skip
+    m = pl.concat([m.select("i", "j", "t", "jb_entry"), m.select(i="j", j="i", t="t", jb_entry="jb_entry")])
+    # a pair in two listed agreements (none expected) keeps the earlier entry
+    return m.group_by("i", "j", "t").agg(pl.col("jb_entry").min())
+
+
+def covered(d: Path, countries: Path) -> dict:
+    """Add J&B's covered-agreement margin to d/sample.parquet (rewritten in place): lm_jb = lm
+    for a pair of one of their 74 agreements from its entry year on (their dates), else 0;
+    lm_jb_first / lm_jb_later split it at the entry year as J&B's Table 2."""
+    jp = jb_pairs(countries)
+    pq = d / "sample.parquet"
+    lf = pl.scan_parquet(pq)
+    sch = lf.collect_schema()
+    jp = jp.with_columns(*(pl.col(c).cast(sch[c]) for c in ("i", "j", "t")))
+    lf = lf.drop([c for c in ("jb_entry", "lm_jb", "lm_jb_first", "lm_jb_later") if c in sch])
+    on = (pl.col("t") >= pl.col("jb_entry")).fill_null(False)
+    first = (pl.col("t") == pl.col("jb_entry")).fill_null(False)
+    tmp = d / "sample.parquet.tmp"
+    (lf.join(jp.lazy(), on=["i", "j", "t"], how="left")
+       .with_columns(lm_jb=pl.col("lm") * on.cast(pl.Float64))
+       .with_columns(lm_jb_first=pl.col("lm_jb") * first.cast(pl.Float64),
+                     lm_jb_later=pl.col("lm_jb") * (~first).cast(pl.Float64))
+       .sink_parquet(tmp))  # fmt: skip
+    tmp.replace(pq)
+    s = pl.scan_parquet(pq)
+    st = s.select(
+        pl.len().alias("rows"),
+        pl.col("jb_entry").is_not_null().sum().alias("jb_pair_rows"),
+        (pl.col("t") >= pl.col("jb_entry")).fill_null(False).sum().alias("jb_in_force_rows"),
+        (pl.col("lm_jb").abs() > 1e-12).sum().alias("lm_jb_nonzero"),
+        (pl.col("lm_jb_first").abs() > 1e-12).sum().alias("lm_jb_first_nonzero"),
+        pl.col("pair").filter(pl.col("jb_entry").is_not_null()).n_unique().alias("jb_pairs"),
+        (pl.col("jb_entry").is_not_null() & (pl.col("rta") != 1)).sum().alias("jb_rows_larch_rta_0"),
+    ).collect(engine="streaming").to_dicts()[0]
+    bj = json.loads((d / "build.json").read_text()) if (d / "build.json").exists() else {}
+    bj["covered"] = {**st, "countries": str(countries), "agreements": 74}
+    (d / "build.json").write_text(json.dumps(bj, indent=1, default=str))
+    return st
+
+
 def fit(out: Path, names: list[str], workers: int, cores: int, memory: str, reprep: bool,
         cluster: str = "pair", separation: str = "groups", tag: str = "") -> None:  # fmt: skip
     import dfeols
@@ -200,9 +272,14 @@ def main() -> None:
     v.add_argument("--src", type=Path, required=True)
     v.add_argument("--out", type=Path, required=True)
     v.add_argument("--pairs", default="all", choices=["all", "rta"])
+    c = sub.add_parser("covered")
+    c.add_argument("--dir", type=Path, required=True)
+    c.add_argument("--countries", type=Path, default=Path("build/baci/tariff/countries.parquet"))
     a = ap.parse_args()
     if a.cmd == "build":
         print(json.dumps(build(a.data, a.out, tuple(a.years), tuple(a.chapters)), indent=1, default=str))
+    elif a.cmd == "covered":
+        print(json.dumps(covered(a.dir, a.countries), indent=1, default=str))
     elif a.cmd == "variant":
         print(json.dumps(variant(a.src, a.out, a.pairs), indent=1, default=str))
     else:
