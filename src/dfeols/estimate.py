@@ -32,6 +32,7 @@ from .vcov import df_k as _df_k
 from .vcov import vcov_crv1, vcov_hetero, vcov_iid
 from .worker import (
     Plan,
+    factor_made,
     iter_cache_keep,
     merge_minmax,
     merge_present,
@@ -253,7 +254,7 @@ def build_plan(
         if v == "CRV1" and not cluster:
             raise ValueError("CRV1 needs cluster=")
 
-    made = {factor["name"]} if factor else set()  # its levels are the cells, 0 for no cell
+    made = factor_made(factor)  # the cell column (levels: the cells, 0 for no cell) and demeaned copies
     cats = sorted({t.cat for t in (*f.terms, *f.endog, *f.instruments) if t.cat} - made)
     missing_cats = set(cats) - set(ds.columns)
     if missing_cats:

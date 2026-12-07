@@ -8,6 +8,7 @@ from .cluster import executor
 from .did2s import did2s
 from .dthazard import lpm_dthazard
 from .estimate import build_plan, fit
+from .etwfe import etwfe, etwfe_aggregate
 from .event import event_tests, eventstudy, sunab, sunab_aggregate
 from .executors import DaskExecutor, SerialExecutor, keep_pool
 from .glm import fit_glm
@@ -41,6 +42,8 @@ __all__ = [
     "lpm_dthazard",
     "did2s",
     "did_imputation",
+    "etwfe",
+    "etwfe_aggregate",
     "sunab",
     "sunab_aggregate",
     "eventstudy",

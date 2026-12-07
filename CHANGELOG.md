@@ -28,6 +28,15 @@ break the API).
   computation to 1e-10, and to R didimputation 0.5.1 without weights (1e-6). With weights the
   R package's standard errors scale the design by w, not sqrt(w); dfeols follows Theorem 3.
   Records claim inference/0.1 and did/0.1, method `imputation`.
+- `dfeols.etwfe(ds, formula, cohort, period, cgroup="notyet", agg="simple")`: Wooldridge's
+  (2021) extended two-way FE for linear models, as R's `etwfe()` then `emfx()`. One `fit` with
+  a dummy per cohort and period on the treated rows and, with covariates, their interactions
+  with the covariate less its cohort's mean (`Plan.factor` now also makes those columns). A
+  pass before it returns rows and covariate sums by cohort and period: the reference levels,
+  cohort means and the averages' weights. `agg` is `"simple"`, `"group"`, `"calendar"`,
+  `"event"` or None; `dfeols.etwfe_aggregate` gives another without refitting. Equal to R
+  etwfe 0.6.2 and marginaleffects 1.0.0 (coefficients and averages 1e-8). Records claim
+  inference/0.1 and did/0.1, method `extended_twfe`.
 - `dfeols.eventstudy(ds, formula, cohort, period, ref_p=-1, window=None)`: the two-way FE
   event study (Stata's `eventdd`), one dummy per relative period shared by the cohorts, ends
   binned with `window=(-5, 5)`.

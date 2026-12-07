@@ -69,6 +69,7 @@ nav:
       - Two-stage DiD (Gardner): guide/did2s.md
       - Imputation DiD (Borusyak, Jaravel and Spiess): guide/did-imputation.md
       - Event studies and staggered adoption: guide/event-study.md
+      - Extended two-way FE (Wooldridge): guide/etwfe.md
   - Reference:
       - reference/index.md
       - Fitting: reference/fitting.md

@@ -183,7 +183,9 @@ class Plan:
     # "cells", "n", "drop"}. Each row gets the integer column `name`: the dummy (1..n) that
     # `cells`, a list of (cohort, period - cohort, dummy), gives its cohort and relative
     # period, 0 when it has none, so `i(name, ref=0)` is one column per dummy. Rows whose
-    # cohort is in `drop` (always treated) leave the sample.
+    # cohort is in `drop` (always treated) leave the sample. "demean", if there, lists (name,
+    # variable, ((cohort, mean), ...)): the column `name` is the variable less its cohort's mean
+    # (dfeols.etwfe's covariates).
     factor: dict | None = None
 
     @property
@@ -301,8 +303,9 @@ def _load(
     cols = sample | (set(f.variables) - set(created) - placebo)
     fac = plan.factor
     if fac:  # the cell column is made below; its cohort and period are read (and must not be null)
-        sample = (sample - {fac["name"]}) | {fac["cohort"], fac["period"]}
-        cols = (cols - {fac["name"]}) | {fac["cohort"], fac["period"]}
+        made = factor_made(fac)
+        sample = (sample - made) | {fac["cohort"], fac["period"]}
+        cols = (cols - made) | {fac["cohort"], fac["period"]}
     cols.update(c for _, c in plan.local_fes)
     cols.update(c for _, c, _ in plan.global_fes)
     if plan.cluster:
@@ -387,6 +390,11 @@ def _load(
     return df
 
 
+def factor_made(fac: dict | None) -> set:
+    """The columns Plan.factor makes at load time (not in the dataset)."""
+    return {fac["name"], *(d[0] for d in fac.get("demean", ()))} if fac else set()
+
+
 def _factor_column(df: pl.DataFrame, fac: dict, dropped: dict | None = None) -> pl.DataFrame:
     """Plan.factor's cell column on a shard's rows, in their order; always-treated cohorts'
     rows are removed first (counted in dropped["always_treated"])."""
@@ -401,12 +409,20 @@ def _factor_column(df: pl.DataFrame, fac: dict, dropped: dict | None = None) -> 
         {"__fc": [c for c, _, _ in cells], "__fr": [r for _, r, _ in cells], fac["name"]: [i for _, _, i in cells]},
         schema={"__fc": pl.Int64, "__fr": pl.Int64, fac["name"]: pl.Int64},
     )
-    return (
+    df = (
         df.with_columns(co.alias("__fc"), (pe - co).alias("__fr"))
         .join(table, on=["__fc", "__fr"], how="left", maintain_order="left")
         .with_columns(pl.col(fac["name"]).fill_null(0))
-        .drop("__fc", "__fr")
     )
+    for name, var, means in fac.get("demean", ()):
+        m = pl.DataFrame({"__fc": [c for c, _ in means], "__fm": [v for _, v in means]},
+                         schema={"__fc": pl.Int64, "__fm": pl.Float64})  # fmt: skip
+        df = (
+            df.join(m, on="__fc", how="left", maintain_order="left")
+            .with_columns((pl.col(var).cast(pl.Float64) - pl.col("__fm").fill_null(0.0)).alias(name))
+            .drop("__fm")
+        )
+    return df.drop("__fc", "__fr")
 
 
 def _outcome_block(plan: Plan, df, n: int) -> np.ndarray:

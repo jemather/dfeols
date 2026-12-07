@@ -9,8 +9,8 @@ made when a shard is read, so every FE path, cluster and weight option of `fit` 
 | An effect per period relative to treatment, two-way FE | `dfeols.eventstudy` | Stata `eventdd` |
 | The same, robust to effects that differ by cohort | `dfeols.sunab` | fixest `sunab()`, Stata `eventstudyinteract` |
 
-[`dfeols.did2s`](did2s.md) and [`dfeols.did_imputation`](did-imputation.md) are the other
-robust estimators in dfeols.
+[`dfeols.did2s`](did2s.md), [`dfeols.did_imputation`](did-imputation.md) and
+[`dfeols.etwfe`](etwfe.md) are the other robust estimators in dfeols.
 
 ```python
 ds = dfeols.prep(src, shard_dir=..., partition="unit", fixed_effects=["unit", "year"],
@@ -139,4 +139,8 @@ and a reference cohort; the dense, sparse and conjugate-gradient paths; serial a
 Against fixest 0.14.2, `sunab` agrees to 1e-8 on the coefficients, the standard errors and
 the names, for every aggregation, with and without weights, and `Result.wald` equals fixest's
 `wald()`. One difference, on purpose: with an always-treated cohort in the data, fixest keeps
-its rows as controls and drops one unrelated row instead. dfeols drops the cohort.
+its rows as controls and drops one unrelated row instead. dfeols drops the cohort, as Sun and
+Abraham say to. Stata's `eventstudyinteract` (Sun's own), run on the sample without that
+cohort, gives dfeols's estimates (2e-6, reghdfe's tolerance) on the same rows. Its standard
+errors are up to 2% larger: it adds the cohort shares' sampling variance, which fixest and
+dfeols take as fixed.

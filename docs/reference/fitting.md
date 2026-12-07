@@ -14,6 +14,10 @@
 
 ::: dfeols.imputation.did_imputation
 
+::: dfeols.etwfe.etwfe
+
+::: dfeols.etwfe.etwfe_aggregate
+
 ::: dfeols.event.sunab
 
 ::: dfeols.event.sunab_aggregate

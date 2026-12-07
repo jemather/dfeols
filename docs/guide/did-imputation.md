@@ -78,3 +78,9 @@ to 1e-6 or better (its imputation is iterative). With weights the estimates agre
 standard errors differ by a few percent: the R package scales the FE design by `w` where
 Theorem 3 has `sqrt(w)`. Its numbers equal the exact computation done that way; dfeols's equal
 the theorem's.
+
+Against Stata's `did_imputation` (Borusyak's, November 2023), with `autosample` and
+`minn(0)`: estimates and standard errors agree to 1e-7 with and without weights, so on
+weights Stata and dfeols agree and the R package is the one that differs (3% on the test
+panel). The pre-trend estimates agree to 4e-7; their standard errors differ by 2e-4, the
+difference between reghdfe's and fixest's small-sample factors.

@@ -1003,10 +1003,51 @@ def to_estimation(
     ext["replay"] = {"call": spec["call"], **({"commit": src["commit"]} if src.get("commit") else {})}
     if run.get("sunab"):
         _sunab_overlay(record, r, ext)
+    elif run.get("etwfe"):
+        _etwfe_overlay(record, r, ext)
     elif run.get("eventstudy"):
         ext["eventstudy"] = run["eventstudy"]
     record["extensions"] = {"dfeols": ext}
     return record
+
+
+def _etwfe_overlay(record: dict, r, ext: dict) -> None:
+    """A `dfeols.etwfe` record: the regression's record as inference/0.1 and did/0.1, method
+    extended_twfe; each reported row says which average it is."""
+    info = r.run["etwfe"]
+    record["meta"]["estimator"] = {"family": "did", "method": "extended_twfe"}
+    record["meta"]["profiles"] = ["inference/0.1", "did/0.1"] + [
+        p for p in record["meta"]["profiles"] if p not in ("inference/0.1", "linear-fe/0.1")
+    ]
+    others = [f for f in r.fe if f not in (info["period"], info["cohort"])]
+    design = {
+        "time": info["period"],
+        "unit": others[0] if len(others) == 1 and len(r.fe) == 2 else None,
+        "cohort": info["cohort"],
+        "never_treated_code": info["gref"],
+        "panel": True,
+        "comparison": "not_yet_treated" if info["cgroup"] == "notyet" else "never_treated",
+        "covariates": list(info["covariates"]) or None,
+    }
+    record["specification"]["did"] = {k_: v for k_, v in design.items() if v is not None}
+    cells = {c["term"]: c for c in info["cells"]}
+    rows = info.get("did_rows") or {}
+    for row in record["parameters"]:
+        t = row["term"]
+        if t in rows:
+            row["did"] = rows[t]
+        elif t in cells:
+            c = cells[t]
+            row["did"] = {"type": "att_gt", "cohort": c["cohort"], "period": c["period"],
+                          "event_time": c["event_time"]}  # fmt: skip
+    record["metrics"]["n_cohorts"] = len({c["cohort"] for c in info["cells"]})
+    record["metrics"]["n_periods"] = len(info["periods"])
+    record["structures"]["did"] = {
+        "kind": "object", "cohorts": info["cohorts"], "periods": info["periods"],
+        "cells": [{"cohort": t["cohort"], "period": t["period"], "n": t["n"]} for t in info["table"]
+                  if [t["cohort"], t["period"]] in info["treated"]],
+    }  # fmt: skip
+    ext["etwfe"] = {k_: v for k_, v in info.items() if k_ not in ("table", "treated", "others")}
 
 
 def _sunab_overlay(record: dict, r, ext: dict) -> None:
