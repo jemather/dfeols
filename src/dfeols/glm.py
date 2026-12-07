@@ -97,6 +97,12 @@ def _xlogy(x, y):
         return np.where(x > 0, x * np.log(np.where(x > 0, x, 1.0) / y), 0.0)
 
 
+def _ylogy(y):
+    """y log y, 0 at y = 0."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(y > 0, y * np.log(np.where(y > 0, y, 1.0)), 0.0)
+
+
 _EPS = 1e-15
 
 def _pois_inv(eta):
@@ -231,6 +237,11 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
         side = pl.DataFrame({Z: z, W: w, ETA: eta, XB: xb}).with_columns(pl.all().fill_nan(None))
         side.write_parquet(path.with_suffix(".parquet.tmp"))
         path.with_suffix(".parquet.tmp").replace(path)
+        if not fam.binary:  # the saturated Poisson log-likelihood: log_lik = it - deviance / 2
+            from scipy.special import gammaln
+
+            ya = y[alive]
+            out["ll_saturated"] = float((_ylogy(ya) - ya - gammaln(ya + 1.0)).sum())
     out["timing"] = {"total": time.perf_counter() - t0}
     return out
 
@@ -611,6 +622,11 @@ def fit_glm(
     keep_sidecars: bool = False,
     halving: str = "auto",
     fixef: bool | str | os.PathLike = False,
+    record: bool | str | os.PathLike = True,
+    publication: dict | None = None,
+    redact: bool = False,
+    record_level: int | None = None,
+    purpose: str | list[str] | None = None,
     **fit_kw,
 ):
     """Fit a Poisson or binary cloglog model with high-dimensional FEs, by IRLS.
@@ -669,6 +685,12 @@ def fit_glm(
         As in `fit(fixef=...)`: same columns and normalisation, `Result.fixef_table(fe)`,
         crossing FEs also in `Result.fixef`. Levels dropped as separated have no value. One
         more fit, of the converged linear predictor's FE part `eta - x'b` on the FEs alone.
+    record : bool or path, default True
+        Write the estimation record (profiles glm/0.1, inference/0.1, dfeols/0.1): True to
+        `<workdir>/result.estrec.json`, a path there, False none. It has the family and link,
+        deviance, log-likelihood, rows dropped as separated, and the IRLS convergence.
+    publication, redact, record_level, purpose : optional
+        As in `fit`, for the record.
     **fit_kw
         Other `fit` options (`fe_tol`, `crossing_fe`, ...).
 
@@ -688,10 +710,9 @@ def fit_glm(
     if not isinstance(ds, Dataset):
         ds = Dataset.open(ds)
     executor = executor or SerialExecutor()
-    for bad in ("weights", "predict", "predict_keep", "cells", "record"):
+    for bad in ("weights", "predict", "predict_keep", "cells"):
         if fit_kw.get(bad):
             raise NotImplementedError(f"fit_glm does not take {bad}= yet")
-    fit_kw.pop("record", None)
     f = parse(formula)
     if f.iv or len(f.depvars) != 1:
         raise ValueError("fit_glm takes one outcome and no IV part")
@@ -823,7 +844,9 @@ def fit_glm(
              f"{n0 - n_alive:,}", f", {lp_sep_rows:,} of them by the FE-combination LP" if lp_dir else "",
              passes, fmt_td(time.time() - t0))  # fmt: skip
     wspec = dict(spec, mode="write", ybar=ybar, out=str(sides[0]))
-    _run(executor, shard_glm_init, ds, lambda sid: spec_of(sid, wspec), prog, "glm_init", "working columns")
+    init = _run(executor, shard_glm_init, ds, lambda sid: spec_of(sid, wspec), prog, "glm_init",
+                "working columns")  # fmt: skip
+    ll_sat = sum(r_["ll_saturated"] for r_ in init.values()) if not fam.binary else 0.0
 
     zf = f"{Z} ~{rhs}|{fe_part}" if fe_part else f"{Z} ~{rhs}"
     dev_prev, it, converged, r, history, halvings, block_halved = None, 0, False, None, [], [], []
@@ -933,13 +956,20 @@ def fit_glm(
         out.pop(k, None)
     r.outcomes = {y: out}
     r.formula = formula
+    r.label = label  # the GLM's, not its last IRLS step's (label:itN)
     r.options = dict(r.options, weights=None)
     if want_fixef:
         r.fixef, r.fixef_dir = fixef_values, str(fixef_dir)
         r.run["fixef"] = fixef_info
+    # log-likelihood: the saturated model's less half the deviance (0 for a binary outcome), on
+    # the rows the working columns were written for; unknown if the fit then dropped more
+    log_lik = ll_sat - history[-1] / 2.0 if r.N == n_alive and np.isfinite(history[-1]) else None
     r.options["glm"] = {
         "family": family,
         "link": "log" if family == "poisson" else "cloglog",
+        "log_lik": log_lik,
+        "maxiter": maxiter,
+        "separation": separation,
         "iterations": it,
         "converged": converged,
         "stopped_by": stopped_by,
@@ -956,6 +986,19 @@ def fit_glm(
         "separation_passes": passes,
         "seconds": round(time.time() - t0, 2),
     }
+    call = _glm_call(formula, family, cluster, vcov, tol, maxiter, beta_tol, separation, halving, fixef,
+                     fit_kw)  # fmt: skip
+    r.run = dict(r.run or {}, call=call)
+    if record:
+        rpath = wd / "result.estrec.json" if record is True else Path(record)
+        try:
+            from . import record as _record
+
+            level = _record.record_level(record_level, executor)
+            r.write_estimation(rpath, publication=publication, redact=redact, level=level, purpose=purpose)
+            log.info("fit_glm %s: record %s", label, rpath)
+        except Exception:  # the fit is done; a record can be rewritten with r.write_estimation
+            log.exception("fit_glm %s: writing the estimation record failed", label)
     try:  # for the next run's plan
         running, most = executor.slots()
         (wd / LAST).write_text(json.dumps({
@@ -1019,6 +1062,24 @@ def _fixef(ds, executor, prog, wd: Path, cur: Path, y: str, fe_part: str, fixef_
     log.info("fit_glm %s: fixed effects in %s (%s), %s", label, fixef_dir,
              plural(info.get("components", 0), "connected component"), fmt_td(info["seconds"]))  # fmt: skip
     return rf.fixef, info
+
+
+def _glm_call(formula, family, cluster, vcov, tol, maxiter, beta_tol, separation, halving, fixef,
+              fit_kw) -> str:  # fmt: skip
+    """The fit_glm call as the record states it: the arguments that differ from the defaults."""
+    args = [repr(formula), repr(family)]
+    for k, v, default in (("cluster", cluster, None), ("vcov", vcov, None), ("tol", tol, 1e-8),
+                          ("maxiter", maxiter, 50), ("beta_tol", beta_tol, 1e-5),
+                          ("separation", separation, True), ("halving", halving, "auto"),
+                          ("fixef", fixef, False)):  # fmt: skip
+        if v != default:
+            args.append(f"{k}={v!r}" if k != "fixef" or isinstance(v, bool) else "fixef=<path>")
+    args += [f"{k}={fit_kw[k]!r}" for k in sorted(fit_kw) if k in _CALL_KW]
+    return f"dfeols.fit_glm(ds, {', '.join(args)})"
+
+
+_CALL_KW = ("subset", "drop_singletons", "fe_tol", "fe_maxiter", "fe_method", "crossing_fe",
+            "max_dummy_levels", "collin_tol", "iter_tol", "iter_maxiter")  # fmt: skip
 
 
 def _deviance(folder: Path) -> float:

@@ -450,7 +450,7 @@ def etwfe(
         from .glm import fit_glm
 
         r = fit_glm(ds, inner, "poisson", executor=executor, workdir=str(wd / "fit"), label=label,
-                    subset=full_subset, _factor=fac, **fit_kw)  # fmt: skip
+                    record=False, subset=full_subset, _factor=fac, **fit_kw)  # fmt: skip
     else:
         r = fit(ds, inner, executor=executor, workdir=str(wd / "fit"), label=label, record=False,
                 subset=full_subset, _factor=fac, **fit_kw)  # fmt: skip

@@ -36,7 +36,7 @@ with no covariates. A treated row's effect is `exp(eta) - exp(eta0)`, with `eta0
 predictor without its cell's terms (emfx's `.Dtreat = FALSE`); the averages are of that, and
 their variance is the delta method's with the exact gradient. One pass after the fit returns
 each cohort and period's rows, summed effects and summed gradients, so `etwfe_aggregate` needs
-no refit. No weights, and no estimation record yet (`fit_glm` writes none).
+no refit. No weights, and no estimation record yet for `family="poisson"`.
 
 **Comparison rows.** `cgroup="notyet"` (default) uses not-yet-treated rows: dummies from each
 cohort's treatment on. `cgroup="never"` uses the never treated only: a dummy for every period

@@ -9,6 +9,14 @@ break the API).
 
 ### Added
 
+- `fit_glm(record=True)`: an estimation record, as `fit` writes (`<workdir>/result.estrec.json`;
+  `publication`, `redact`, `record_level`, `purpose` as in `fit`). Profiles glm/0.1 and
+  inference/0.1: distribution and link, deviance, log-likelihood (Poisson: the saturated
+  model's from the working-columns pass, less half the deviance; equal to pyfixest's fepois),
+  rows dropped as separated (`metrics.n_separated`, `sample.dropped.separated`, no longer
+  counted as missing), IRLS convergence in `structures.numerics`, the `fit_glm` call; the IRLS
+  history in `extensions.dfeols.glm`. Before, `to_estimation` failed on a GLM result (no RSS).
+  `Result.label` is the GLM's label, not its last IRLS step's.
 - `fit_glm(beta_tol=1e-5)`: a second stopping rule. The fit also counts as converged after 3
   full IRLS steps in a row in which no coefficient moves by more than beta_tol * (1 + |b|) and
   the deviance changes by less than max(100 * tol, 1e-6). Rows separated by a combination of

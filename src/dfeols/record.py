@@ -866,7 +866,8 @@ def to_estimation(
         metrics["df_absorbed_nested"] = dfk_plain - dfk_cl
     if run.get("sum_weights") is not None:
         metrics["sum_weights"] = run["sum_weights"]
-    metrics["rss"] = o["rss"]
+    if "rss" in o:  # not for a GLM (fit_glm)
+        metrics["rss"] = o["rss"]
     if "tss" in o:
         metrics["tss_within" if run.get("n_local_fes", 1) and has_fe else "tss"] = o["tss"]
     if "r2" in o:
@@ -877,7 +878,8 @@ def to_estimation(
             "definition": "1 - RSS / TSS of the response demeaned by the absorbed FEs "
             "(dummy FEs are regressors in RSS, not in TSS)",
         }
-    metrics["sigma"] = float(np.sqrt(o["rss"] / df_resid)) if df_resid > 0 else None
+    if "rss" in o:
+        metrics["sigma"] = float(np.sqrt(o["rss"] / df_resid)) if df_resid > 0 else None
     if iv:
         metrics["kappa"] = o.get("kappa")
         if iv.get("fuller") is not None:
@@ -1054,8 +1056,101 @@ def to_estimation(
         _etwfe_overlay(record, r, ext)
     elif run.get("eventstudy"):
         ext["eventstudy"] = run["eventstudy"]
+    if opts.get("glm"):
+        _glm_overlay(record, r, ext)
     record["extensions"] = {"dfeols": ext}
     return record
+
+
+GLM_DISTRIBUTION = {"poisson": ("poisson", "log"), "cloglog": ("binomial", "cloglog")}
+# fit_glm(separation=) as glm/0.1's list of methods: "fe" all-zero (or all-one) FE groups;
+# "fe_lp" the exact LP over FE combinations (Correia, Guimaraes & Zylkin 2019), not in
+# estrec's vocabulary (ppmlhdfe's "simplex" is its LP over the regressors)
+_SEPARATION = {True: ["fe"], False: [], "lp": ["fe", "fe_lp"]}
+
+
+def _glm_overlay(record: dict, r, ext: dict) -> None:
+    """A `fit_glm` record (glm/0.1): the converged IRLS step's weighted fit, relabelled. The
+    estimator is the GLM's; the linear fit's RSS and R² don't apply; deviance, log-likelihood
+    and the rows dropped as separated join the metrics; numerics describe the IRLS loop (the
+    weighted fits' FE solve is its inner solver); the loop's history goes to the extension."""
+    g = dict(r.options["glm"])
+    dist, link = GLM_DISTRIBUTION[g["family"]]
+    meta = record["meta"]
+    meta["estimator"] = {"family": "glm", "distribution": dist, "link": link, "method": "irls"}
+    meta["profiles"] = ["inference/0.1", "glm/0.1"] + [
+        p for p in meta["profiles"] if p not in ("inference/0.1", "linear-fe/0.1")
+    ]
+    msgs = meta.setdefault("messages", [])
+    if not g.get("converged"):
+        meta["status"] = "warning"
+        msgs.append({"level": "warning", "code": "not_converged", "source": "dfeols",
+                     "message": f"IRLS did not converge in {g['iterations']} iterations"})  # fmt: skip
+    elif g.get("stopped_by") == "coefficients":
+        msgs.append({"level": "warning", "code": "stopped_by_coefficients", "source": "dfeols",
+                     "message": "IRLS stopped by the coefficient rule (beta_tol): the coefficients "
+                                "settled while the deviance still fell, usually rows separated by a "
+                                "combination of FEs"})  # fmt: skip
+    n_sep = int(g.get("separated_rows") or 0)
+    if n_sep:
+        msgs.append({"level": "info", "code": "separated", "source": "dfeols",
+                     "message": f"{n_sep:,} rows dropped as separated (FE groups whose outcome never varies, "
+                                "and singleton groups, removed together until none is left"
+                                + (f"; {g['lp_separated_rows']:,} of them by the FE-combination LP"
+                                   if g.get("lp_separated_rows") else "") + ")"})  # fmt: skip
+    if not msgs:
+        del meta["messages"]
+
+    m = record["metrics"]
+    for k_ in ("rss", "tss", "tss_within", "r2", "r2_within", "sigma"):
+        m.pop(k_, None)
+    m.pop("sum_weights", None)  # the IRLS working weights' sum: not the GLM's
+    m["deviance"] = g["deviance"]
+    if g.get("log_lik") is not None:
+        m["log_lik"] = g["log_lik"]
+    m["n_separated"] = n_sep
+    m["nobs_full"] = m.get("nobs_full", m["nobs"]) + n_sep
+
+    for v in record["structures"].get("vcov") or []:
+        if v.get("type") == "iid":  # dispersion 1, fixest's (N-1)/(N-K) (glm._iid_to_glm)
+            K = r.N - (v["ssc"].get("factors") or {}).get("N-K", r.N)
+            v["ssc"] = {**v["ssc"], "formula": "(N-1)/(N-K), dispersion 1",
+                        "factors": {"(N-1)/(N-K)": (r.N - 1) / (r.N - K) if r.N > K else None,
+                                    "dispersion": 1.0}}  # fmt: skip
+    num = record["structures"]["numerics"]
+    inner = {k_: num.pop(k_) for k_ in ("algorithm", "tolerance", "max_iterations", "iterations", "iterative")
+             if k_ in num}  # fmt: skip
+    num.update(
+        algorithm="IRLS (iteratively reweighted least squares), each step a weighted fit with the FEs "
+        f"absorbed: {inner.get('algorithm', 'none')}; step halving when the deviance rises "
+        f"({g.get('halving', 'global')})",
+        iterative=True,
+        tolerance=g["tol"],
+        max_iterations=g.get("maxiter"),
+        iterations=g["iterations"],
+        converged=bool(g.get("converged")) and num.get("converged", True) is not False,
+        stopped_by=g.get("stopped_by"),
+        fixef_tolerance=inner.get("tolerance"),
+        fixef_max_iterations=inner.get("max_iterations"),
+    )
+    if inner.get("iterations") is not None:
+        num["fixef_iterations_last_step"] = inner["iterations"]
+    record["structures"]["numerics"] = {k_: v for k_, v in num.items() if v is not None}
+
+    sp = record["specification"]
+    sp["weights"] = None
+    sp["offset"] = None
+    dropped = sp["sample"].setdefault("dropped", {})
+    if n_sep:  # the weighted fits see separated rows as missing (their working columns are null)
+        dropped["missing"] = max(int(dropped.get("missing", 0)) - n_sep, 0)
+        dropped["separated"] = n_sep
+    opts = {k_: v for k_, v in sp["options"].items() if k_ not in ("glm", "weights")}
+    opts.update(family=g["family"], tolerance=g["tol"], max_iterations=g.get("maxiter"),
+                beta_tol=g.get("beta_tol"), separation=_SEPARATION.get(g.get("separation"), []),
+                halving=g.get("halving"),
+                fixef_tolerance=opts.get("fe_tol"))  # fmt: skip
+    sp["options"] = {k_: v for k_, v in opts.items() if v is not None}
+    ext["glm"] = {k_: v for k_, v in g.items() if k_ not in ("log_lik",)}
 
 
 def _etwfe_overlay(record: dict, r, ext: dict) -> None:

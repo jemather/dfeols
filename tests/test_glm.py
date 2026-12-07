@@ -572,3 +572,57 @@ def test_lp_separated_against_brute_force():
             assert res.status == 0
             assert got[i] == (-res.fun > 1e-6), i
         assert not got[pos].any()
+
+
+def test_record_poisson_validates_and_equals_fepois(ds, data, tmp_path):
+    """fit_glm writes a glm/0.1 record: distribution and link, deviance and log-likelihood
+    equal to pyfixest's fepois, the separated rows counted apart from missing ones, IRLS
+    convergence in numerics, the fit_glm call; record=False writes none."""
+    est = pytest.importorskip("estrec")
+    pytest.importorskip("jsonschema")
+    fml = "cnt ~ feat + posts | spell + week"
+    r = dfeols.fit_glm(ds, fml, "poisson", cluster="id_a", vcov=["CRV1", "iid"], workdir=tmp_path,
+                       label="pois", log_every=1e9)  # fmt: skip
+    p = tmp_path / "result.estrec.json"
+    rec = est.read(p, nonfinite="string")
+    bad = [i for i in est.validate(rec, base_dir=tmp_path) if i.level != "info"]
+    assert not bad, "\n".join(map(str, bad))
+    assert rec["meta"]["profiles"][:2] == ["inference/0.1", "glm/0.1"]
+    assert "linear-fe/0.1" not in rec["meta"]["profiles"]
+    want = {"family": "glm", "distribution": "poisson", "link": "log", "method": "irls"}
+    assert rec["meta"]["estimator"] == want
+    assert rec["meta"]["title"] == "pois"
+    m = pf.fepois(fml, data=data.to_pandas(), vcov={"CRV1": "id_a"}, iwls_tol=1e-12, fixef_tol=1e-13)
+    mt = rec["metrics"]
+    assert mt["nobs"] == m._N
+    np.testing.assert_allclose(mt["log_lik"], m._loglik, rtol=1e-7)
+    np.testing.assert_allclose(mt["deviance"], float(m.deviance), rtol=1e-7)
+    assert not {"rss", "r2", "sigma", "sum_weights"} & set(mt)
+    g = r.options["glm"]
+    dropped = rec["specification"]["sample"]["dropped"]
+    assert mt["n_separated"] == dropped["separated"] == g["separated_rows"] > 0
+    assert dropped["missing"] == 0  # no missing values in these data: separated rows aren't missing
+    assert mt["nobs_full"] == data.height
+    num = rec["structures"]["numerics"]
+    assert num["converged"] is True and num["iterations"] == g["iterations"]
+    assert num["algorithm"].startswith("IRLS")
+    assert rec["specification"]["call"].startswith(f"dfeols.fit_glm(ds, {fml!r}, 'poisson', cluster='id_a'")
+    iid = next(v for v in rec["structures"]["vcov"] if v["type"] == "iid")
+    assert "dispersion 1" in iid["ssc"]["formula"]
+    np.testing.assert_allclose([x["estimate"] for x in rec["parameters"]], m.coef().to_numpy(), rtol=1e-6)
+
+    dfeols.fit_glm(ds, fml, "poisson", workdir=tmp_path / "n", record=False, log_every=1e9)
+    assert not (tmp_path / "n" / "result.estrec.json").exists()
+
+
+def test_record_cloglog_log_lik_is_minus_half_deviance(ds, tmp_path):
+    est = pytest.importorskip("estrec")
+    pytest.importorskip("jsonschema")
+    dfeols.fit_glm(ds, "exit ~ feat + posts | spell", "cloglog", cluster="id_a", workdir=tmp_path,
+                   log_every=1e9)
+    rec = est.read(tmp_path / "result.estrec.json", nonfinite="string")
+    bad = [i for i in est.validate(rec, base_dir=tmp_path) if i.level != "info"]
+    assert not bad, "\n".join(map(str, bad))
+    e = rec["meta"]["estimator"]
+    assert e["distribution"] == "binomial" and e["link"] == "cloglog"
+    assert rec["metrics"]["log_lik"] == pytest.approx(-rec["metrics"]["deviance"] / 2, rel=1e-12)
