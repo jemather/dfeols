@@ -52,6 +52,10 @@ break the API).
   `"event"` or None; `dfeols.etwfe_aggregate` gives another without refitting. Equal to R
   etwfe 0.6.2 and marginaleffects 1.0.0 (coefficients and averages 1e-8). Records claim
   inference/0.1 and did/0.1, method `extended_twfe`.
+- `etwfe(family="poisson")`: Poisson extended TWFE as R's `etwfe(family = "poisson")`, fitted
+  by `fit_glm` with cohort and period dummies (no absorbed FEs, as R), and emfx's averages of
+  exp(eta) - exp(eta0) with the delta method from one pass of per-cell effects and gradients.
+  Equal to R etwfe and emfx (1e-13; SEs 1e-7). No estimation record yet.
 - `sunab(share_variance=True)` (and `sunab_aggregate(..., share_variance=)`): adds the cohort
   shares' sampling variance to each aggregate's variance, as Stata's `eventstudyinteract`; equal
   to it to 1e-8, with and without weights. Round 1 also sums each cell's w^2 (`Plan.factor`), so

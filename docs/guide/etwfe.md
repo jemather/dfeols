@@ -1,6 +1,6 @@
 # Extended two-way FE (Wooldridge)
 
-`dfeols.etwfe` is Wooldridge's (2021) extended two-way fixed effects for linear models, as
+`dfeols.etwfe` is Wooldridge's (2021) extended two-way fixed effects, linear or Poisson, as
 `etwfe()` followed by `emfx()` in R (Stata: `jwdid`):
 
 ```python
@@ -29,6 +29,15 @@ row's demeaned covariates. An average is therefore a linear combination of coeff
 fixed weights, and its covariance is `A V A'`. Rows count equally in the average whether or
 not the fit is weighted, as in `emfx`.
 
+**Poisson** (`family="poisson"`), as R's `etwfe(family = "poisson")`: the model is fitted by
+`fit_glm` with the cohort and period as dummy regressors and no absorbed FEs (R's `fe =
+"none"`, its default for that family), so the formula has no FE part: `"y ~ x"`, or `"y ~ 1"`
+with no covariates. A treated row's effect is `exp(eta) - exp(eta0)`, with `eta0` its linear
+predictor without its cell's terms (emfx's `.Dtreat = FALSE`); the averages are of that, and
+their variance is the delta method's with the exact gradient. One pass after the fit returns
+each cohort and period's rows, summed effects and summed gradients, so `etwfe_aggregate` needs
+no refit. No weights, and no estimation record yet (`fit_glm` writes none).
+
 **Comparison rows.** `cgroup="notyet"` (default) uses not-yet-treated rows: dummies from each
 cohort's treatment on. `cgroup="never"` uses the never treated only: a dummy for every period
 of a treated cohort but the one before treatment, so `agg="event"` shows leads.
@@ -56,8 +65,8 @@ the record.
 
 ## Limits (for now)
 
-- Linear models only. The R package's Poisson and logit need average marginal effects of
-  `fit_glm`.
+- Gaussian and Poisson. Not the R package's logit and other families, and Poisson only in
+  its no-FE form (with absorbed FEs R gives no standard errors either).
 - Covariates are plain variables. No heterogeneity variable (`xvar`), no `fe = "vs"` or
   `"none"` forms.
 - The weights of the averages are counted on the data's rows where the cohort, period and
@@ -79,3 +88,8 @@ Against R etwfe 0.6.2 with marginaleffects 1.0.0, on three specifications (cohor
 covariate; unit FEs with never-treated controls and a covariate; unit FEs with weights): the
 regression's coefficients, standard errors and names agree to 1e-8, every `emfx` average to
 1e-8, and its standard error to 1e-5 (marginaleffects differentiates numerically).
+
+Poisson, against R `etwfe(family = "poisson")` and `emfx`, with and without a covariate:
+coefficients and every average agree to 1e-13 on the test panel (test tolerance 1e-8), their
+standard errors to 1e-7 (test 1e-5). Also equal to `fit_glm` on hand-built dummies with the
+averages and gradients computed row by row, to 1e-7.

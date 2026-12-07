@@ -36,7 +36,7 @@ import polars as pl
 
 from .estimate import fit
 from .executors import SerialExecutor
-from .formula import parse
+from .formula import intercept_written, parse
 from .prep import Dataset
 from .progress import Progress
 from .results import Result
@@ -100,6 +100,66 @@ def cell_sums(ds: Dataset, cohort: str, period: str, xs: list[str], executor=Non
     executor.run(_sums_task, tasks, on_result, prog, "cohorts")
     prog.finish("cohorts")
     return dict(sorted(found.items()))
+
+
+def _ame_task(paths: list[str], spec: dict) -> dict:
+    """Poisson: per (cohort, period) over the rows in spec["keys"], the rows, the sum of each
+    row's effect exp(eta) - exp(eta0) and the sum of its gradient exp(eta) X - exp(eta0) X0
+    (eta0, X0: the row with every cell column at 0, emfx's .Dtreat = FALSE)."""
+    from .expr import condition
+    from .worker import _factor_column, _reported_columns
+
+    t0 = _time.perf_counter()
+    plan, fac = spec["plan"], spec["plan"].factor
+    cols = sorted({fac["cohort"], fac["period"], *spec["xs"]})
+    lf = pl.scan_parquet(paths).select(*cols, *spec["sub_cols"])
+    if spec["subset"]:
+        lf = lf.filter(condition(spec["subset"]))
+    df = lf.select(cols).drop_nulls().collect(engine="streaming")
+    df = df.with_columns(pl.col(fac["cohort"]).cast(pl.Int64), pl.col(fac["period"]).cast(pl.Int64))
+    keys = spec["keys"]
+    c_, p_ = df[fac["cohort"]].to_numpy(), df[fac["period"]].to_numpy()
+    on = np.array([(a, b) in keys for a, b in zip(c_.tolist(), p_.tolist())], bool)
+    df, c_, p_ = df.filter(pl.Series(on)), c_[on], p_[on]
+    out: dict = {}
+    if df.height:
+        df = _factor_column(df, fac)
+        X = _reported_columns(plan, df, df.height)
+        X0 = X.copy()
+        X0[:, spec["cell_cols"]] = 0.0
+        e1, e0 = np.exp(X @ spec["beta"]), np.exp(X0 @ spec["beta"])
+        G = e1[:, None] * X - e0[:, None] * X0
+        k = pl.DataFrame({"c": c_, "p": p_}).with_row_index("i").group_by("c", "p").agg(pl.col("i"))
+        for c, p, idx in k.iter_rows():
+            idx = np.asarray(idx)
+            out[(c, p)] = (len(idx), float((e1[idx] - e0[idx]).sum()), G[idx].sum(0))
+    return {"cells": out, "timing": {"total": _time.perf_counter() - t0}}
+
+
+def _ame_sums(ds, executor, spec) -> dict:
+    n_tasks = max(1, min(len(ds.shards), 4 * int(getattr(executor, "max_workers", None) or 1)))
+    groups: list[list[dict]] = [[] for _ in range(n_tasks)]
+    for i, s in enumerate(ds.shards):
+        groups[i % n_tasks].append(s)
+    tasks = [(i, max(sum(s["rows"] for s in g), 1), ([p for s in g for p in ds.shard_paths(s)], spec))
+             for i, g in enumerate(groups) if g]  # fmt: skip
+    found: dict = {}
+    seen: set = set()
+
+    def on_result(tid, r):
+        if tid in seen:
+            return
+        seen.add(tid)
+        for key, (n, s, g) in r["cells"].items():
+            a = found.get(key)
+            found[key] = (n, s, g) if a is None else (a[0] + n, a[1] + s, a[2] + g)
+
+    prog = Progress(None, label="etwfe", every=60)
+    prog.add_stage("effects", {tid: rows for tid, rows, _ in tasks})
+    prog.start("effects")
+    executor.run(_ame_task, tasks, on_result, prog, "effects")
+    prog.finish("effects")
+    return found
 
 
 def design(pairs: list, cgroup: str = "notyet", gref=None, tref=None) -> dict:
@@ -178,10 +238,18 @@ def _aggregate(cells: Result, agg) -> Result:
     groups: dict = {}
     for c, p in rows:
         groups.setdefault(_agg_key(agg, c, p), []).append((c, p))
-    names, A, did = [], [], []
+    ame = {(e["cohort"], e["period"]): e for e in info.get("effects") or []}
+    names, A, did, est = [], [], [], []
     for key in sorted(groups, key=lambda k: (0, 0) if k == "ATT" else (1, k)):
-        n_grp = sum(table[k]["n"] for k in groups[key])
-        a = np.zeros(len(cells.coefnames))
+        if ame:  # Poisson: the average of exp(eta) - exp(eta0) and its gradient (delta method)
+            n_grp = sum(ame[k]["n"] for k in groups[key] if k in ame)
+            a = sum((np.asarray(ame[k]["gradient"]) for k in groups[key] if k in ame), np.zeros(len(cells.coefnames)))
+            a = a / max(n_grp, 1)
+            est.append(sum(ame[k]["effect"] for k in groups[key] if k in ame) / max(n_grp, 1))
+            groups[key] = []
+        else:
+            n_grp = sum(table[k]["n"] for k in groups[key])
+            a = np.zeros(len(cells.coefnames))
         for k in groups[key]:
             t = table[k]
             i = pos.get(_cell_name(cohort, period, *k))
@@ -192,6 +260,8 @@ def _aggregate(cells: Result, agg) -> Result:
                 if i is not None:
                     a[i] = s / n_grp
         if not a.any():  # no coefficient behind it (the period before treatment: zero by construction)
+            if ame:
+                est.pop()
             continue
         A.append(a)
         if agg == "simple":
@@ -211,7 +281,7 @@ def _aggregate(cells: Result, agg) -> Result:
     A = np.vstack(A)
     out = {}
     for y, o in cells.outcomes.items():
-        out[y] = {**o, "coef": A @ np.asarray(o["coef"]),
+        out[y] = {**o, "coef": np.array(est) if ame else A @ np.asarray(o["coef"]),
                   "vcov": {t: (A @ np.asarray(V) @ A.T, df) for t, (V, df) in o["vcov"].items()}}  # fmt: skip
     var = {"simple": cohort, "group": cohort, "calendar": period, "event": period}[agg]
     return replace(
@@ -250,6 +320,7 @@ def etwfe(
     gref: int | None = None,
     tref: int | None = None,
     agg: str | None = "simple",
+    family: str = "gaussian",
     executor=None,
     workdir: str | None = None,
     label: str | None = None,
@@ -287,6 +358,12 @@ def etwfe(
         The average reported: over all treated rows, by cohort, by period, by periods since
         treatment, or None for the regression's coefficients. `dfeols.etwfe_aggregate` gives
         another without refitting.
+    family : {"gaussian", "poisson"}
+        "poisson" fits the model by `fit_glm` with the cohort and period as dummy regressors
+        and no absorbed FEs, as R's etwfe does for that family (its `fe = "none"`), so the
+        formula takes no FE part. The averages are emfx's on the response scale, of
+        exp(eta) - exp(eta0) with eta0 the row's linear predictor without its cell's terms,
+        and their variance is the delta method's. No weights.
     executor, workdir, label, record, publication, redact, record_level, purpose
         As `fit`.
     **fit_kw
@@ -304,9 +381,20 @@ def etwfe(
     t_start = _time.time()
     if "cells" in fit_kw or "predict" in fit_kw:
         raise NotImplementedError("etwfe: not with cells= or predict=")
-    f = parse(formula)
+    lhs_, _, rhs_ = formula.partition("~")
+    if "|" not in rhs_ and intercept_written(rhs_):  # `y ~ 1` with no FEs (family="poisson"): no covariates
+        f = replace(parse(f"{lhs_} ~ __none__"), terms=(), intercept=rhs_.strip() == "1")
+    else:
+        f = parse(formula)
     if f.iv:
         raise NotImplementedError("etwfe: no IV part")
+    if family not in ("gaussian", "poisson"):
+        raise ValueError(f"etwfe: family={family!r}: 'gaussian' or 'poisson'")
+    poisson = family == "poisson"
+    if poisson and f.fes:
+        raise ValueError("etwfe(family='poisson'): no FE part; cohort and period enter as dummies (R's fe = 'none')")
+    if poisson and fit_kw.get("weights"):
+        raise NotImplementedError("etwfe(family='poisson'): no weights (fit_glm takes none)")
     if any(t.cat is not None or len(t.conts) != 1 for t in f.terms):
         raise NotImplementedError("etwfe: covariates are plain variables (no i() terms or products)")
     xs = [t.conts[0] for t in f.terms]
@@ -340,6 +428,8 @@ def etwfe(
     for x in xs:
         terms += [x, f"{x}:i({cohort}, ref={gref})", f"{x}:i({period}, ref={tref})"]
     terms += [f"i({CELL}, ref=0)"] + [f"{x}_dm:i({CELL}, ref=0)" for x in xs]
+    if poisson:
+        terms += [f"i({cohort}, ref={gref})", f"i({period}, ref={tref})"]
     fes = f" | {' + '.join(f.fes)}" if f.fes else ""
     inner = f"{' + '.join(f.depvars)} ~ {' + '.join(terms)}{'' if f.intercept or f.fes else ' + 0'}{fes}"
     if d["cut"] is not None:  # the reference cohort's own periods from its treatment on
@@ -356,8 +446,32 @@ def etwfe(
     log.info("etwfe %s: %s cells of %s cohorts (reference cohort %s, period %s; %s comparison)", label,
              f"{len(index):,}", len({c for c, _ in index}), gref, tref,
              "not-yet-treated" if cgroup == "notyet" else "never-treated")  # fmt: skip
-    r = fit(ds, inner, executor=executor, workdir=str(wd / "fit"), label=label, record=False, subset=full_subset,
-            _factor=fac, **fit_kw)  # fmt: skip
+    if poisson:
+        from .glm import fit_glm
+
+        r = fit_glm(ds, inner, "poisson", executor=executor, workdir=str(wd / "fit"), label=label,
+                    subset=full_subset, _factor=fac, **fit_kw)  # fmt: skip
+    else:
+        r = fit(ds, inner, executor=executor, workdir=str(wd / "fit"), label=label, record=False,
+                subset=full_subset, _factor=fac, **fit_kw)  # fmt: skip
+    effects = None
+    if poisson:  # one pass: each row's effect and its gradient, summed by cohort and period
+        from .estimate import build_plan
+        from .expr import columns as _expr_columns
+
+        plan = build_plan(ds, inner, factor=fac, executor=executor)
+        beta = np.zeros(len(plan.colnames))
+        b_r = dict(zip(r.coefnames, np.asarray(r.coef(), float)))
+        for i, n in enumerate(plan.colnames):
+            beta[i] = b_r.get(n, 0.0)  # collinear: dropped, 0
+        keys = {tuple(k) for k in d["others"] if d["cut"] is None or k[1] < d["cut"]}
+        spec = {"plan": plan, "xs": xs, "beta": beta, "keys": keys, "subset": subset,
+                "sub_cols": sorted(set(_expr_columns(subset)) - {cohort, period, *xs}) if subset else [],
+                "cell_cols": [i for i, n in enumerate(plan.colnames) if n.startswith(f"{CELL}::")]}  # fmt: skip
+        sums_e = _ame_sums(ds, executor, spec)
+        at = [plan.colnames.index(n) for n in r.coefnames]
+        effects = [{"cohort": c, "period": p, "n": n, "effect": s, "gradient": g[at].tolist()}
+                   for (c, p), (n, s, g) in sorted(sums_e.items())]  # fmt: skip
 
     rename = {}
     for (c, p), i in index.items():
@@ -396,9 +510,12 @@ def etwfe(
                     for c, n in sorted(by_cohort.items())],
         "periods": sorted({p for _, p in in_sample}),
         "fit_workdir": r.workdir,
+        "family": family,
+        "effects": effects,
     }  # fmt: skip
     args = [repr(formula.strip()), f"cohort={cohort!r}", f"period={period!r}"]
     args += [f"cgroup={cgroup!r}"] if cgroup != "notyet" else []
+    args += [f"family={family!r}"] if poisson else []
     args += [f"{k}={v!r}" for k, v in (("gref", gref), ("tref", tref))]
     args += [f"subset={subset!r}"] if subset else []
     args += [f"{k}={v!r}" for k, v in fit_kw.items() if k in ("cluster", "vcov", "weights", "drop_singletons")]
@@ -419,7 +536,9 @@ def etwfe(
     cells.save(wd / CELLS_FILE)
     res = _aggregate(cells, agg)
     res.save(wd / "result.json")
-    if record:
+    if record and poisson:
+        log.info("etwfe %s: no estimation record for family='poisson' (fit_glm writes none yet)", label)
+    elif record:
         from . import record as _record
 
         rpath = wd / "result.estrec.json" if record is True else Path(record)

@@ -262,3 +262,120 @@ def test_vs_r_etwfe(panel, spec, tmp_path):
         assert all(ref[n][0] == 0 for n in ref if n not in a.coefnames)
         np.testing.assert_allclose(a.coef(), [ref[n][0] for n in a.coefnames], rtol=1e-8, atol=1e-10)
         np.testing.assert_allclose(np.sqrt(np.diag(a.vcov())), [ref[n][1] for n in a.coefnames], rtol=1e-5)
+
+
+def _poisson_panel(seed=7, n_units=500):
+    rng = np.random.default_rng(seed)
+    unit = np.repeat(np.arange(n_units), len(YEARS))
+    t = np.tile(YEARS, n_units)
+    g = rng.choice([2003, 2006, 2008, NEVER], n_units)
+    G = g[unit]
+    D = (t >= G).astype(float)
+    x = rng.normal(size=len(t)) * 0.5 + 0.2 * (G == 2006)
+    mu = np.exp(0.5 + 0.3 * rng.normal(size=n_units)[unit] + 0.05 * (t - 2000) + 0.2 * x
+                + (0.3 + 0.05 * np.clip(t - G, 0, None) + 0.1 * x) * D)  # fmt: skip
+    df = pl.DataFrame({"unit": unit, "year": t, "g": G, "y": rng.poisson(mu).astype(float), "x": x,
+                       "state": unit % 25})  # fmt: skip
+    return df.filter(pl.Series(rng.uniform(size=df.height) > 0.1))
+
+
+@pytest.fixture(scope="module")
+def ppanel(tmp_path_factory):
+    df = _poisson_panel()
+    return df, _prep(df, tmp_path_factory.mktemp("etwfe_p"))
+
+
+@pytest.mark.parametrize("agg", ["simple", "group", "calendar", "event"])
+def test_poisson_equals_manual(ppanel, executor, agg, tmp_path):
+    """family="poisson": fit_glm with the cohort and period as dummies (no FEs), and each
+    average of exp(eta) - exp(eta0) over the treated rows, with the delta method's variance,
+    computed here from fit_glm on the dummies built by hand."""
+    df, ds = ppanel
+    r = dfeols.etwfe(ds, "y ~ x", cohort="g", period="year", family="poisson", agg=agg, cluster="unit",
+                     executor=executor, workdir=str(tmp_path / "e"), log_every=1e9)  # fmt: skip
+    mdf, cols = _manual(df)
+    ref_ds = _prep(mdf, tmp_path / "manual")
+    terms = ["x", f"x:i(g, ref={NEVER})", "x:i(year, ref=2000)"] + list(cols) + [n + "_x" for n in cols]
+    terms += [f"i(g, ref={NEVER})", "i(year, ref=2000)"]
+    ref = dfeols.fit_glm(ref_ds, f"y ~ {' + '.join(terms)}", "poisson", cluster="unit",
+                         workdir=str(tmp_path / "m"), log_every=1e9)  # fmt: skip
+    b = dict(zip(ref.coefnames, ref.coef()))
+    pos = {n: i for i, n in enumerate(ref.coefnames)}
+    names = list(ref.coefnames)
+    rows = mdf.filter(pl.col("treated"))
+
+    def X(frame, zero_cells):
+        cols_ = []
+        for n in names:
+            if n == "Intercept":
+                cols_.append(np.ones(frame.height))
+            elif n in frame.columns:
+                cols_.append(np.zeros(frame.height) if (zero_cells and n.startswith("d_")) else frame[n].to_numpy())
+            else:  # i() terms
+                lhs, _, lev = n.rpartition("::")
+                var, xv = (lhs, None) if ":" not in lev else (lhs, lev.split(":")[1])
+                lev = lev.split(":")[0]
+                col = (frame[var].cast(pl.Int64) == int(lev)).cast(pl.Float64).to_numpy()
+                cols_.append(col * frame["x"].to_numpy() if n.endswith(":x") else col)
+        return np.column_stack(cols_)
+
+    key = {"simple": pl.lit("ATT"), "group": pl.format("g::{}", "g"), "calendar": pl.format("year::{}", "year"),
+           "event": pl.format("event::{}", pl.col("year") - pl.col("g"))}[agg]  # fmt: skip
+    want = {}
+    beta = np.array([b[n] for n in names])
+    for (k,), grp in rows.with_columns(key=key).group_by("key"):
+        X1, X0 = X(grp, False), X(grp, True)
+        e1, e0 = np.exp(X1 @ beta), np.exp(X0 @ beta)
+        grad = (e1[:, None] * X1 - e0[:, None] * X0).mean(0)
+        if grad.any():
+            want[k] = ((e1 - e0).mean(), grad @ ref.vcov() @ grad)
+    _check(r, want, rtol=1e-7)
+
+
+def test_poisson_errors(ppanel, tmp_path):
+    df, ds = ppanel
+    with pytest.raises(ValueError, match="no FE part"):
+        dfeols.etwfe(ds, "y ~ x | unit + year", cohort="g", period="year", family="poisson", workdir=str(tmp_path))
+    with pytest.raises(NotImplementedError, match="weights"):
+        dfeols.etwfe(ds, "y ~ x", cohort="g", period="year", family="poisson", weights="state", workdir=str(tmp_path))
+
+
+@pytest.mark.skipif(not _has_r(), reason="needs Rscript with etwfe, marginaleffects and jsonlite")
+@pytest.mark.parametrize("formula", ["y ~ x", "y ~ 1"])
+def test_poisson_vs_r_etwfe(ppanel, formula, tmp_path):
+    """R etwfe(family = "poisson") and emfx: coefficients to 1e-8, every average to 1e-8 and
+    its standard error to 1e-5 (marginaleffects differentiates numerically)."""
+    df, ds = ppanel
+    df.write_csv(tmp_path / "p.csv")
+    rf = "y ~ x" if formula == "y ~ x" else "y ~ 0"
+    script = f"""
+    suppressMessages({{library(etwfe); library(jsonlite)}})
+    d <- read.csv("{tmp_path}/p.csv")
+    m <- etwfe({rf}, tvar = year, gvar = g, data = d, family = "poisson", vcov = ~unit)
+    col <- c(simple = NA, group = "g", calendar = "year", event = "event")
+    out <- list()
+    for (ty in names(col)) {{
+      e <- emfx(m, type = ty)
+      out[[ty]] <- list(names = if (ty == "simple") "ATT" else as.character(e[[col[[ty]]]]), b = e$estimate, se = e$std.error)
+    }}
+    ct <- fixest::coeftable(m)
+    out$cells <- list(names = rownames(ct), b = unname(ct[, 1]), se = unname(ct[, 2]))
+    write_json(out, "{tmp_path}/r.json", digits = 15, auto_unbox = TRUE, na = "null")
+    """
+    subprocess.run(["Rscript", "-e", script], check=True, capture_output=True)
+    R = json.loads((tmp_path / "r.json").read_text())
+    r = dfeols.etwfe(ds, formula, cohort="g", period="year", family="poisson", agg=None, cluster="unit",
+                     workdir=str(tmp_path / "e"), log_every=1e9)  # fmt: skip
+    ref = {n.replace("(Intercept)", "Intercept"): (b, s) for n, b, s in zip(R["cells"]["names"], R["cells"]["b"], R["cells"]["se"])}
+    assert sorted(r.coefnames) == sorted(ref)
+    np.testing.assert_allclose(r.coef(), [ref[n][0] for n in r.coefnames], rtol=1e-8, atol=1e-10)
+    np.testing.assert_allclose(np.sqrt(np.diag(r.vcov())), [ref[n][1] for n in r.coefnames], rtol=1e-8)
+    pre = {"simple": "", "group": "g::", "calendar": "year::", "event": "event::"}
+    for agg in pre:
+        a = dfeols.etwfe_aggregate(r, agg)
+        names = R[agg]["names"] if isinstance(R[agg]["names"], list) else [R[agg]["names"]]
+        ref = {("ATT" if agg == "simple" else pre[agg] + n): (b, s)
+               for n, b, s in zip(names, np.atleast_1d(R[agg]["b"]), np.atleast_1d(R[agg]["se"]))}  # fmt: skip
+        assert all(ref[n][0] == 0 for n in ref if n not in a.coefnames)
+        np.testing.assert_allclose(a.coef(), [ref[n][0] for n in a.coefnames], rtol=1e-8, atol=1e-10)
+        np.testing.assert_allclose(np.sqrt(np.diag(a.vcov())), [ref[n][1] for n in a.coefnames], rtol=1e-5)
