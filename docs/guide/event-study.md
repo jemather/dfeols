@@ -9,7 +9,8 @@ made when a shard is read, so every FE path, cluster and weight option of `fit` 
 | An effect per period relative to treatment, two-way FE | `dfeols.eventstudy` | Stata `eventdd` |
 | The same, robust to effects that differ by cohort | `dfeols.sunab` | fixest `sunab()`, Stata `eventstudyinteract` |
 
-[`dfeols.did2s`](did2s.md) is the other robust estimator in dfeols.
+[`dfeols.did2s`](did2s.md) and [`dfeols.did_imputation`](did-imputation.md) are the other
+robust estimators in dfeols.
 
 ```python
 ds = dfeols.prep(src, shard_dir=..., partition="unit", fixed_effects=["unit", "year"],

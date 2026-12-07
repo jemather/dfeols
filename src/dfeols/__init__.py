@@ -11,6 +11,7 @@ from .estimate import build_plan, fit
 from .event import event_tests, eventstudy, sunab, sunab_aggregate
 from .executors import DaskExecutor, SerialExecutor, keep_pool
 from .glm import fit_glm
+from .imputation import did_imputation
 from .lock import LockedError
 from .planner import plan
 from .prep import Dataset, prep
@@ -39,6 +40,7 @@ __all__ = [
     "Session",
     "lpm_dthazard",
     "did2s",
+    "did_imputation",
     "sunab",
     "sunab_aggregate",
     "eventstudy",

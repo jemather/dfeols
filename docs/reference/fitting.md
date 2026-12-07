@@ -12,6 +12,8 @@
 
 ::: dfeols.did2s.did2s
 
+::: dfeols.imputation.did_imputation
+
 ::: dfeols.event.sunab
 
 ::: dfeols.event.sunab_aggregate

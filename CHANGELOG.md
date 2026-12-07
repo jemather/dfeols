@@ -19,6 +19,15 @@ break the API).
   purpose not as fixest: an always-treated cohort's rows are dropped (fixest keeps them as
   controls and drops one unrelated row). Records claim inference/0.1 and did/0.1, method
   `sun_abraham`, with event, simple, group or att_gt rows and the cohorts' sizes.
+- `dfeols.did_imputation(ds, y, cohort, period, first_stage, cluster, horizon=, pretrends=,
+  weights=)`: Borusyak, Jaravel and Spiess's (2024) imputation estimator, as Stata's
+  `did_imputation` and R's `didimputation`. It is did2s's passes with another residual for the
+  treated rows (their effect less their cohort x horizon's average, weights w^2), so every
+  crossing-FE path works; the sums pass returns that small table. Pre-trends are a regression
+  on the untreated rows with a dummy per lead and a joint test. Equal to an exact dense
+  computation to 1e-10, and to R didimputation 0.5.1 without weights (1e-6). With weights the
+  R package's standard errors scale the design by w, not sqrt(w); dfeols follows Theorem 3.
+  Records claim inference/0.1 and did/0.1, method `imputation`.
 - `dfeols.eventstudy(ds, formula, cohort, period, ref_p=-1, window=None)`: the two-way FE
   event study (Stata's `eventdd`), one dummy per relative period shared by the cohorts, ends
   binned with `window=(-5, 5)`.

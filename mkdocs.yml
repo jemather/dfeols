@@ -67,6 +67,7 @@ nav:
       - Poisson and cloglog: guide/glm.md
       - Discrete-time hazard models: guide/hazard.md
       - Two-stage DiD (Gardner): guide/did2s.md
+      - Imputation DiD (Borusyak, Jaravel and Spiess): guide/did-imputation.md
       - Event studies and staggered adoption: guide/event-study.md
   - Reference:
       - reference/index.md

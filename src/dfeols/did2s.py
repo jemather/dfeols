@@ -101,6 +101,7 @@ def did2s(
     redact: bool = False,
     record_level: int | None = None,
     purpose: str | list[str] | None = None,
+    _imputation: dict | None = None,
 ) -> Result:
     """Gardner's (2021) two-stage DiD, as pyfixest's and R's `did2s`.
 
@@ -148,6 +149,7 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
         ds = Dataset.open(ds)
     executor = executor or SerialExecutor()
     t_start, cpu_start = _time.time(), _time.process_time()
+    imp = _imputation  # dfeols.did_imputation: the treatment and stage 2 from cohort and period
     f1_text = f"{yname} {first_stage.strip()}"
     f2_text = f"{yname} {second_stage.strip()}"
     f1, f2 = parse(f1_text), parse(f2_text)
@@ -159,10 +161,11 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
         raise ValueError("did2s: one outcome, no IV part")
     if any(t.slopes or not t.intercept for t in f1.fe_terms):
         raise NotImplementedError("did2s: varying slopes (fe[x]) in the first stage")
-    if treatment not in ds.columns:
+    if not imp and treatment not in ds.columns:
         raise KeyError(f"did2s: treatment {treatment!r} not in the dataset")
     fes = " + ".join(t.label for t in f1.fe_terms)
-    subset = f"{treatment} == 0"
+    # untreated: before the cohort's period, or a cohort of 0 or less (never treated)
+    subset = f"({imp['period']} < {imp['cohort']}) | ({imp['cohort']} <= 0)" if imp else f"{treatment} == 0"
     fit_kw = dict(cluster=cluster, weights=weights, max_dummy_levels=max_dummy_levels,
                   drop_singletons=drop_singletons, crossing_fe=crossing_fe)  # fmt: skip
 
@@ -176,13 +179,13 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
     unit, time_ = _unit_time(p1, unit, time)
     # stage 2's columns: its terms with no intercept, i() levels over every row
     p2 = build_plan(ds, f"{f2_text} | {fes}", cluster=cluster, weights=weights, executor=executor)
-    x2_names = list(p2.colnames)
+    x2_names = list(imp["names"]) if imp else list(p2.colnames)
     if not x2_names:
         raise ValueError("did2s: the second stage has no regressors")
     k2 = len(x2_names)
 
     spec_key = hashlib.sha1(
-        repr((f1_text, f2_text, treatment, cluster, weights, drop_singletons)).encode()
+        repr((f1_text, f2_text, treatment, cluster, weights, drop_singletons, imp)).encode()
     ).hexdigest()[:12]
     label = label or f"did2s-{spec_key}"
     wd = Path(workdir) if workdir else ds.root / "runs" / f"did2s-{spec_key}"
@@ -191,8 +194,9 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
     rows = {s["id"]: max(s["rows"], 1) for s in ds.shards}
     prog = Progress(wd, label=label, every=log_every)
     base = {
+        "imputation": imp,
         "x2_terms": f2.terms,
-        "x2_vars": sorted(f2.variables - {yname}),
+        "x2_vars": [imp["cohort"], imp["period"]] if imp else sorted(f2.variables - {yname}),
         "x2_cat_levels": p2.cat_levels,
         "k2": k2,
         "treatment": treatment,
@@ -291,8 +295,8 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
             g_const = gamma[k_tot - 1]
 
     # ---------------- pass C: scores ----------------
-    out = _run_pass(executor, prog, ds, rows, spec, "scores", (beta2, g_x, g_lev, g_const), "did2s_scores",
-                    "did2s scores", cluster_local=plan1.cluster_local)  # fmt: skip
+    out = _run_pass(executor, prog, ds, rows, spec, "scores", (beta2, g_x, g_lev, g_const, acc.get("tau")),
+                    "did2s_scores", "did2s scores", cluster_local=plan1.cluster_local)  # fmt: skip
     meat, G = out["meat"], out["G"]
     V = bread @ meat[np.ix_(k2i, k2i)] @ bread
     tss = acc["sum_y2"] - acc["sum_y"] ** 2 / acc["sumw2"] if acc["sumw2"] else float("nan")
@@ -375,7 +379,9 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
             **({"iter_tol": iter_tol, "iter_maxiter": iter_maxiter} if iterate else {}),
             "vcov": [VCOV],
         },  # fmt: skip
-        terms=[t for t in _record.term_rows(f2, p2.cat_levels, has_fe=True) if t["term"] in x2_names],
+        terms=[{"term": n_, "canonical": {"name": n_, "factors": [{"variable": imp["period"]}]}} for n_ in x2_names]
+        if imp
+        else [t for t in _record.term_rows(f2, p2.cat_levels, has_fe=True) if t["term"] in x2_names],
         run=run,
     )
     res.save(wd / "result.json")
@@ -456,6 +462,9 @@ def _run_pass(executor, prog, ds, rows, spec, mode, state, stage, title, cluster
         for c, (nu_, nr_) in r.pop("cohorts", {}).items():
             cs = acc.setdefault("cohorts", {})
             cs[c] = tuple(a + b for a, b in zip(cs.get(c, (0, 0)), (nu_, nr_)))
+        for c, (a_, b_, n_) in r.pop("tau", {}).items():
+            ts = acc.setdefault("tau", {})
+            ts[c] = tuple(x + y for x, y in zip(ts.get(c, (0.0, 0.0, 0)), (a_, b_, n_)))
         for c, x in r.pop("counts", {}).items():
             cs = acc["counts"]
             if isinstance(x, (int, np.integer)):
@@ -484,7 +493,21 @@ def _run_pass(executor, prog, ds, rows, spec, mode, state, stage, title, cluster
     return acc
 
 
+def _treated(imp: dict, df: pl.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """did_imputation: (treated, cohort, relative period) of each row: treated from the
+    cohort's period on, for a cohort above 0."""
+    g = df[imp["cohort"]].cast(pl.Float64).to_numpy()
+    t = df[imp["period"]].cast(pl.Float64).to_numpy()
+    return (t >= g) & (g > 0), g, t - g
+
+
 def _x2_columns(spec: dict, df: pl.DataFrame) -> np.ndarray:
+    imp = spec.get("imputation")
+    if imp:  # the treated rows, or one column per horizon of them
+        d, _, rel = _treated(imp, df)
+        if imp["horizons"] is None:
+            return d.astype(np.float64)[:, None]
+        return np.column_stack([d & (rel == h) for h in imp["horizons"]]).astype(np.float64)
     cols: list = []
     for term in spec["x2_terms"]:
         cols.extend(_term_columns(term, df, spec["x2_cat_levels"]))
@@ -518,11 +541,17 @@ def shard_did2s(spec: dict, shard_id: int, files: list[str], mode: str, state) -
     offs = _global_layout(plan)[0]
     k2 = spec["k2"]
     D_col = spec["treatment"]
+    imp = spec.get("imputation")
     tc = spec.get("cohort_time")
-    df = _load(plan, files, extra=(*spec["x2_vars"], D_col, ROW, *([tc] if tc else [])), shard_id=shard_id)
-    df = df.filter(pl.col(D_col).is_not_null())
+    need = (*spec["x2_vars"], ROW, *([tc] if tc else [])) + (() if imp else (D_col,))
+    df = _load(plan, files, extra=need, shard_id=shard_id)
+    if imp:
+        df = df.filter(pl.col(imp["cohort"]).is_not_null() & pl.col(imp["period"]).is_not_null())
+        Dv = _treated(imp, df)[0].astype(np.float64)
+    else:
+        df = df.filter(pl.col(D_col).is_not_null())
+        Dv = df[D_col].cast(pl.Float64).to_numpy()
     n = df.height
-    Dv = df[D_col].cast(pl.Float64).to_numpy()
     bad = ~((Dv == 0) | (Dv == 1))
     if bad.any():
         raise ValueError(f"did2s: treatment {D_col!r} takes values other than 0 and 1 (e.g. {Dv[bad][0]!r})")
@@ -646,12 +675,22 @@ def shard_did2s(spec: dict, shard_id: int, files: list[str], mode: str, state) -
             )
             by = first.group_by("cohort").agg(n_units=pl.len(), n_rows=pl.col("n").sum())
             out["cohorts"] = {c["cohort"]: (c["n_units"], c["n_rows"]) for c in by.to_dicts()}
+        if imp:  # each cohort x horizon's sums of w^2 tau and w^2 over its treated rows
+            out["tau"] = _tau_sums(imp, df, st2, w, yt2)
         if spec.get("want_c"):
             out.update(c_parts())
         return out
 
-    beta2, g_x, g_lev, g_const = state  # scores
+    beta2, g_x, g_lev, g_const, tau = state  # scores
     e2 = np.where(st2, yt2 - X2 @ beta2, 0.0)
+    if imp:
+        # Borusyak, Jaravel and Spiess: a treated row's residual is its effect less its cohort x
+        # horizon's average effect (weights w^2), not less the estimate; untreated rows have none
+        d, g, rel = _treated(imp, df)
+        on = st2 & d
+        avg = np.array([tau[k][0] / tau[k][1] for k in zip(g[on].tolist(), rel[on].tolist())])
+        e2 = np.zeros(n)
+        e2[on] = yt2[on] - avg
     zg = (X1 @ g_x if k_rep else np.zeros((n, k2))) + g_const
     for g in gcodes:
         zg = zg + g_lev[g]
@@ -672,6 +711,20 @@ def shard_did2s(spec: dict, shard_id: int, files: list[str], mode: str, state) -
     else:
         out.update(codes=uq, scores=S)
     return out
+
+
+def _tau_sums(imp: dict, df: pl.DataFrame, st2: np.ndarray, w: np.ndarray, tau: np.ndarray) -> dict:
+    """{(cohort, horizon): (sum of w^2 tau, sum of w^2, rows)} over the shard's treated stage-2 rows."""
+    d, g, rel = _treated(imp, df)
+    on = st2 & d
+    if not on.any():
+        return {}
+    by = (
+        pl.DataFrame({"g": g[on], "r": rel[on], "a": w[on] ** 2 * tau[on], "b": w[on] ** 2})
+        .group_by("g", "r")
+        .agg(pl.col("a").sum(), pl.col("b").sum(), n=pl.len())
+    )
+    return {(r_["g"], r_["r"]): (r_["a"], r_["b"], r_["n"]) for r_ in by.to_dicts()}
 
 
 def _shard_forest(s1, u, nu, gcodes, P) -> dict:

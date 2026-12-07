@@ -660,7 +660,7 @@ def to_estimation(
     adds history and the core digest, spills large structures and can redact."""
     from . import __version__
 
-    if (result.options or {}).get("estimator") == "did2s":
+    if (result.options or {}).get("estimator") in ("did2s", "did_imputation"):
         return _did2s_estimation(result, y, publication=publication, title=title, tags=tags, notes=notes,
                                  provenance=provenance)  # fmt: skip
     r = result
@@ -1231,8 +1231,44 @@ def _did2s_estimation(r, y, *, publication=None, title=None, tags=None, notes=No
         ext["timing"] = r.timing
     src = dfeols_source() if provenance else {}
     ext["replay"] = {"call": call, **({"commit": src["commit"]} if src.get("commit") else {})}
+    if run.get("did_imputation"):
+        _imputation_overlay(record, r, ext)
     record["extensions"] = {"dfeols": ef.to_json(ext)}
     return record
+
+
+def _imputation_overlay(record: dict, r, ext: dict) -> None:
+    """A `dfeols.did_imputation` record (Borusyak, Jaravel and Spiess): the two-stage
+    record with method imputation, the design by cohort and period, each row's effect, and
+    the variance named for what it is."""
+    info = r.run["did_imputation"]
+    record["meta"]["estimator"] = {"family": "did", "method": "imputation"}
+    record["meta"]["profiles"] = ["inference/0.1", "did/0.1"]
+    design = dict(record["specification"]["did"])
+    design.pop("treatment", None)
+    design.update(time=info["period"], cohort=info["cohort"], never_treated_code=0)
+    record["specification"]["did"] = design
+    record["specification"]["call"] = ext["replay"]["call"] = info["call"]
+    record["specification"]["sample"]["restriction"] = (
+        f"stage 1 on untreated rows: {info['period']} before {info['cohort']}, or {info['cohort']} 0 or less"
+    )
+    opts = record["specification"]["options"]
+    opts.pop("second_stage", None)
+    opts.update(horizon=info["horizons"], pretrends=info.get("leads"))
+    for row in record["parameters"]:
+        h = info["terms"].get(row["term"])
+        row["did"] = {"type": "simple"} if h is None else {"type": "event", "event_time": h}
+    v = record["structures"]["vcov"][0]
+    v["type"] = "influence_function"
+    v["ssc"]["K_counts"] = (
+        "none applied, as did_imputation (Stata) and didimputation (R); each cluster's sum of "
+        "v * residual, squared, with treated rows' residuals taken from their cohort x horizon's "
+        "average effect (Borusyak, Jaravel and Spiess 2024, Theorem 3); t on N - K"
+    )
+    if info.get("pretrends"):
+        record["tests"] = [*record.get("tests", []), *info["pretrends"]["tests"]]
+    ext.pop("did2s", None)
+    ext["did_imputation"] = {**info, "stages": r.run.get("did2s")}
 
 
 def record_paths(result, path: str | os.PathLike) -> dict[str, Path]:
