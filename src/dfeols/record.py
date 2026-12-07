@@ -668,7 +668,8 @@ def to_estimation(
     o = r.outcomes[y]
     opts = r.options or {}
     run = r.run or {}
-    k = len(r.coefnames)
+    # the regression's coefficients: more than the reported rows after an aggregation (sunab)
+    k = int(run.get("n_regressors") or len(r.coefnames))
     nested_cl = list(run.get("fe_nested_in_cluster") or [])
     fe_terms = [split_fe(n) for n in r.fe]
     fe_shape = (
@@ -1000,8 +1001,51 @@ def to_estimation(
         ext["timing"] = r.timing
     src = dfeols_source() if provenance else {}
     ext["replay"] = {"call": spec["call"], **({"commit": src["commit"]} if src.get("commit") else {})}
+    if run.get("sunab"):
+        _sunab_overlay(record, r, ext)
+    elif run.get("eventstudy"):
+        ext["eventstudy"] = run["eventstudy"]
     record["extensions"] = {"dfeols": ext}
     return record
+
+
+def _sunab_overlay(record: dict, r, ext: dict) -> None:
+    """A `dfeols.sunab` record: the regression's record (its vcov, FEs, sample and numerics)
+    as inference/0.1 and did/0.1, method sun_abraham. Each aggregated row says which effect
+    it is; the cells and their shares go in extensions.dfeols.sunab."""
+    info = r.run["sunab"]
+    agg = info.get("agg")
+    record["meta"]["estimator"] = {"family": "did", "method": "sun_abraham"}
+    record["meta"]["profiles"] = ["inference/0.1", "did/0.1"] + [
+        p for p in record["meta"]["profiles"] if p not in ("inference/0.1", "linear-fe/0.1")
+    ]
+    others = [f for f in r.fe if f != info["period"]]
+    design = {
+        "time": info["period"],
+        "unit": others[0] if len(others) == 1 and len(r.fe) == 2 else None,
+        "cohort": info["cohort"],
+        "panel": True,
+        "comparison": "never_treated",
+    }
+    record["specification"]["did"] = {k_: v for k_, v in design.items() if v is not None}
+    cells = {c["term"]: c for c in info["cells"]}
+    rel = {f"{info['period']}::{e}": e for e in {c["event_time"] for c in info["cells"]}}
+    for row in record["parameters"]:
+        t = row["term"]
+        if agg is None and t in cells:
+            c = cells[t]
+            row["did"] = {"type": "att_gt", "cohort": c["cohort"], "period": c["cohort"] + c["event_time"],
+                          "event_time": c["event_time"]}  # fmt: skip
+        elif agg == "period" and t in rel:
+            row["did"] = {"type": "event", "event_time": rel[t]}
+        elif agg == "att" and t == "ATT":
+            row["did"] = {"type": "simple"}
+        elif agg == "cohort" and t.startswith("cohort::"):
+            row["did"] = {"type": "group", "cohort": int(t.split("::")[1])}
+    record["metrics"]["n_cohorts"] = len({c["cohort"] for c in info["cells"]})
+    record["metrics"]["n_periods"] = len(info["periods"])
+    record["structures"]["did"] = {"kind": "object", "cohorts": info["cohorts"], "periods": info["periods"]}
+    ext["sunab"] = info
 
 
 DID2S_PROFILES = ["inference/0.1", "did/0.1", "did2s/0.1"]

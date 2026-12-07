@@ -45,6 +45,8 @@ when a lead's |t| is 1.96 or more), fit did2s with event-time terms on the same 
 staggered adoption, TWFE uses already-treated units as controls, which can produce leads on its
 own; did2s's first stage never does. Leads that shrink here came from TWFE; leads that stay are
 a pre-trend. See [the Part D example](inference.md#negative-controls-and-calibration).
+[`dfeols.sunab`](event-study.md) is the other robust estimator here, and
+`dfeols.eventstudy` the two-way FE event study to compare with.
 
 ## How it runs
 

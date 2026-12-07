@@ -9,6 +9,23 @@ break the API).
 
 ### Added
 
+- `dfeols.sunab(ds, formula, cohort, period, ref_p=-1, ref_c=None, agg="period")`: Sun and
+  Abraham's (2021) event study, as fixest's `sunab()`. One `fit` with a dummy per cohort and
+  relative period, made when a shard is read (`Plan.factor`, so every FE path, cluster and
+  weight option applies; one pass before it lists the data's cohort x period pairs), then
+  averages weighted by each cell's rows in the sample, which round 1 already sums. `agg` is
+  `"period"`, `"att"`, `"cohort"` or None (the cells); `dfeols.sunab_aggregate` gives another
+  without refitting. Equal to fixest 0.14.2 to 1e-8 (coefficients, SEs, names; weights). On
+  purpose not as fixest: an always-treated cohort's rows are dropped (fixest keeps them as
+  controls and drops one unrelated row). Records claim inference/0.1 and did/0.1, method
+  `sun_abraham`, with event, simple, group or att_gt rows and the cohorts' sizes.
+- `dfeols.eventstudy(ds, formula, cohort, period, ref_p=-1, window=None)`: the two-way FE
+  event study (Stata's `eventdd`), one dummy per relative period shared by the cohorts, ends
+  binned with `window=(-5, 5)`.
+- `Result.wald(R, r=None)`: a joint test of coefficients (names, weight rows or a matrix), as
+  `Suest.wald` and fixest's `wald()`; `dfeols.event_tests(r)` tests the leads and the lags of
+  an event study.
+- Guide page "Event studies and staggered adoption", with the `xtdidregress` equivalent.
 - `fit(keep_checkpoints=True)` leaves the restart checkpoints (singleton masks, round 1's sums,
   the crossing-FE CG solution) in `workdir` after a finished fit instead of deleting them, so a
   later fit of the same spec there starts at CG (D11 H L3 lost ~17 h of singletons and round 1

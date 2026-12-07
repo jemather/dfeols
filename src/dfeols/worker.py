@@ -179,6 +179,12 @@ class Plan:
     # fit(scores=True): round 2 returns the per-cluster score sums even when the cluster is
     # nested in the partition, for the coefficients' influence (dfeols.influence)
     keep_scores: bool = False
+    # event-time dummies (dfeols.sunab, dfeols.eventstudy): {"name", "cohort", "period",
+    # "cells", "n", "drop"}. Each row gets the integer column `name`: the dummy (1..n) that
+    # `cells`, a list of (cohort, period - cohort, dummy), gives its cohort and relative
+    # period, 0 when it has none, so `i(name, ref=0)` is one column per dummy. Rows whose
+    # cohort is in `drop` (always treated) leave the sample.
+    factor: dict | None = None
 
     @property
     def k_x(self) -> int:
@@ -293,6 +299,10 @@ def _load(
     placebo = set(plan.placebo["names"]) if plan.placebo else set()
     sample = set(plan.filter_vars) if plan.filter_vars is not None else set(f.variables)
     cols = sample | (set(f.variables) - set(created) - placebo)
+    fac = plan.factor
+    if fac:  # the cell column is made below; its cohort and period are read (and must not be null)
+        sample = (sample - {fac["name"]}) | {fac["cohort"], fac["period"]}
+        cols = (cols - {fac["name"]}) | {fac["cohort"], fac["period"]}
     cols.update(c for _, c in plan.local_fes)
     cols.update(c for _, c, _ in plan.global_fes)
     if plan.cluster:
@@ -361,6 +371,8 @@ def _load(
         )
         if plan.subset:
             dropped["subset"] = n_read - n[0]
+    if fac:
+        df = _factor_column(df, fac, dropped)
     if created:
         from .expr import compile as _expr
 
@@ -373,6 +385,28 @@ def _load(
             dropped["created_missing"] = {name: int(df[name].is_null().sum()) for name in created}
         df = df.with_columns([pl.col(name).fill_null(0.0) for name in created])
     return df
+
+
+def _factor_column(df: pl.DataFrame, fac: dict, dropped: dict | None = None) -> pl.DataFrame:
+    """Plan.factor's cell column on a shard's rows, in their order; always-treated cohorts'
+    rows are removed first (counted in dropped["always_treated"])."""
+    co, pe = pl.col(fac["cohort"]).cast(pl.Int64), pl.col(fac["period"]).cast(pl.Int64)
+    if fac["drop"]:
+        n = df.height
+        df = df.filter(~co.is_in(list(fac["drop"])))
+        if dropped is not None:
+            dropped["always_treated"] = n - df.height
+    cells = fac["cells"]
+    table = pl.DataFrame(
+        {"__fc": [c for c, _, _ in cells], "__fr": [r for _, r, _ in cells], fac["name"]: [i for _, _, i in cells]},
+        schema={"__fc": pl.Int64, "__fr": pl.Int64, fac["name"]: pl.Int64},
+    )
+    return (
+        df.with_columns(co.alias("__fc"), (pe - co).alias("__fr"))
+        .join(table, on=["__fc", "__fr"], how="left", maintain_order="left")
+        .with_columns(pl.col(fac["name"]).fill_null(0))
+        .drop("__fc", "__fr")
+    )
 
 
 def _outcome_block(plan: Plan, df, n: int) -> np.ndarray:

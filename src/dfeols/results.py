@@ -159,6 +159,40 @@ class Result:
             index=pd.Index(self.coefnames, name="Coefficient"),
         )
 
+    def wald(self, R, r=None, y: str | None = None, type: str | None = None) -> dict:
+        """Joint test of R b = r: `R` a list of coefficient names (each = 0, or = r), a list of
+        {coefficient: weight} rows, or a q x K matrix. F = W/q against F(q, df) with the vcov's
+        t degrees of freedom, and the chi-squared p-value of W (as `Suest.wald`)."""
+        from scipy import stats
+
+        y = y or next(iter(self.outcomes))
+        b = np.asarray(self.outcomes[y]["coef"], np.float64)
+        V, df = self.outcomes[y]["vcov"][type or self.vcov_default]
+        pos = {n: i for i, n in enumerate(self.coefnames)}
+
+        def row(w):
+            if not isinstance(w, dict):
+                return np.asarray(w, np.float64)
+            miss = [n for n in w if n not in pos]
+            if miss:
+                raise KeyError(f"no coefficient {miss}; have {self.coefnames}")
+            out = np.zeros(len(b))
+            for n, v in w.items():
+                out[pos[n]] = v
+            return out
+
+        if isinstance(R, (list, tuple)) and R and isinstance(R[0], str):
+            R = [{n: 1.0} for n in R]
+        if isinstance(R, (list, tuple)):
+            R = np.vstack([row(w) for w in R])
+        R = np.atleast_2d(np.asarray(R, np.float64))
+        q = R.shape[0]
+        r = np.zeros(q) if r is None else np.broadcast_to(np.asarray(r, np.float64), (q,))
+        d = R @ b - r
+        W = float(d @ np.linalg.solve(R @ np.asarray(V) @ R.T, d))
+        return {"wald": W, "F": W / q, "q": q, "df": df, "p": float(stats.f.sf(W / q, q, df)),
+                "p_chi2": float(stats.chi2.sf(W, q))}  # fmt: skip
+
     def summary(self, type: str | None = None) -> str:
         """Printable summary: formula, FEs, sample, and the coefficient table per outcome."""
         lines = []

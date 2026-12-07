@@ -172,6 +172,7 @@ def build_plan(
     executor=None,
     extra_columns: tuple[str, ...] = (),
     subset: str | None = None,
+    factor: dict | None = None,
 ) -> Plan:
     """Resolve a specification against a dataset into the plan `fit` runs.
 
@@ -186,6 +187,8 @@ def build_plan(
         Columns supplied per shard at load time (GLM sidecars), not in `ds`.
     subset : str, optional
         `fit`'s row condition (`i()` levels are the subset's).
+    factor : dict, optional
+        A cell column made at load time (`Plan.factor`; `dfeols.sunab`).
 
     Returns
     -------
@@ -250,12 +253,18 @@ def build_plan(
         if v == "CRV1" and not cluster:
             raise ValueError("CRV1 needs cluster=")
 
-    cats = sorted({t.cat for t in (*f.terms, *f.endog, *f.instruments) if t.cat})
+    made = {factor["name"]} if factor else set()  # its levels are the cells, 0 for no cell
+    cats = sorted({t.cat for t in (*f.terms, *f.endog, *f.instruments) if t.cat} - made)
     missing_cats = set(cats) - set(ds.columns)
     if missing_cats:
         raise KeyError(f"Variables not in the prepared data: {sorted(missing_cats)}")
     cat_levels = category_levels(ds, cats, executor, subset=subset)
-    missing = (f.variables | ({weights} if weights else set())) - set(ds.columns) - set(extra_columns)
+    if factor:
+        cat_levels[factor["name"]] = list(range(int(factor["n"]) + 1))
+    needed = (f.variables - made) | ({weights} if weights else set())
+    if factor:
+        needed |= {factor["cohort"], factor["period"]}
+    missing = needed - set(ds.columns) - set(extra_columns)
     if missing:
         raise KeyError(f"Variables not in the prepared data: {sorted(missing)}")
 
@@ -263,7 +272,7 @@ def build_plan(
     # keeps it as a reported regressor, as fixest does
     colnames = plan_columns(f, cat_levels, has_fe=any(t.intercept for t in f.fe_terms))
     # the spec's raw columns (FE and cluster components, not their codes) identify its rows
-    key = set(f.variables) | ({weights} if weights else set())
+    key = needed
     for name in [*(t.base for t in f.fe_terms), *names_cl]:
         key.update(fe_components(name))
     row_key_cols = tuple(sorted(c for c in key if c in ds.columns))
@@ -274,6 +283,7 @@ def build_plan(
     spec_id = f.fingerprint(
         cluster=cluster_key(cluster), weights=weights, singletons=drop_singletons,
         **({"subset": _expr.canonical(subset)} if subset is not None else {}),
+        **({"factor": repr(sorted(factor.items()))} if factor else {}),
     )  # fmt: skip
     return Plan(
         formula=f,
@@ -299,6 +309,7 @@ def build_plan(
         endog_names=term_names(f.endog, cat_levels),
         inst_names=term_names(f.instruments, cat_levels),
         slopes=slopes,
+        factor=factor,
     )
 
 
@@ -539,7 +550,7 @@ _ROUND1_FIELDS = (
     "spec_id", "local_fes", "global_fes", "cluster", "cluster_local", "cluster2", "cluster2_local",
     "weights", "cat_levels", "colnames", "n_dummy", "drop_singletons", "fe_tol", "fe_maxiter",
     "fe_method", "sparse_global", "crossing_iterate", "level_nnz", "xtab", "row_key_cols",
-    "endog_names", "inst_names", "filter_vars", "created", "slopes", "subset",
+    "endog_names", "inst_names", "filter_vars", "created", "slopes", "subset", "factor",
 )
 
 
@@ -1730,6 +1741,7 @@ def fit(
     _sidecar: dict | None = None,
     _internals: dict | None = None,
     _cg_rhs=None,
+    _factor: dict | None = None,
 ) -> Result:
     """Estimate an HDFE OLS or IV model on a prepared, sharded dataset.
 
@@ -1914,6 +1926,7 @@ def fit(
     spec_id = probe.fingerprint(
         cluster=cluster_key(cluster), weights=weights, singletons=drop_singletons, **iv_opts,
         **({"subset": _expr.canonical(subset)} if subset is not None else {}),
+        **({"factor": repr(sorted(_factor.items()))} if _factor else {}),
     )
     wd = Path(workdir) if workdir else ds.root / "runs" / spec_id
     wd.mkdir(parents=True, exist_ok=True)
@@ -1932,6 +1945,7 @@ def fit(
         executor=executor,
         extra_columns=tuple(_glm["cols"]) if _glm else tuple(_sidecar["cols"]) if _sidecar else (),
         subset=subset,
+        factor=_factor,
     )
     if _sidecar:  # fixef with IV or cells: the residual, fitted on the FEs alone (dfeols.fixef)
         plan = dataclasses.replace(plan, sidecar_dir=str(_sidecar["read"]), sidecar_cols=tuple(_sidecar["cols"]))
@@ -2355,7 +2369,8 @@ def fit(
         if _internals is not None:  # did2s: stage 1's Gram and layout, for its GMM variance
             _internals.update(plan=plan, ZtZ=acc.get("ZtZ"), lin=sol.lin, coefnames=list(sol.coefnames),
                               coef=np.asarray(sol.coef), Gamma=acc.get("Gamma"), DR=acc.get("DR"),
-                              Gamma_extra=acc.get("Gamma_extra"), cg=acc.get("cg"))
+                              Gamma_extra=acc.get("Gamma_extra"), cg=acc.get("cg"),
+                              raw_s1=acc.get("raw_s1"), load=dict(acc.get("load") or {}))
 
         # ---------------- round 2 ----------------
         acc2: dict = {}

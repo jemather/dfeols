@@ -12,6 +12,14 @@
 
 ::: dfeols.did2s.did2s
 
+::: dfeols.event.sunab
+
+::: dfeols.event.sunab_aggregate
+
+::: dfeols.event.eventstudy
+
+::: dfeols.event.event_tests
+
 ::: dfeols.results.Result
 
 ::: dfeols.suest.suest

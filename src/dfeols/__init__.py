@@ -8,6 +8,7 @@ from .cluster import executor
 from .did2s import did2s
 from .dthazard import lpm_dthazard
 from .estimate import build_plan, fit
+from .event import event_tests, eventstudy, sunab, sunab_aggregate
 from .executors import DaskExecutor, SerialExecutor, keep_pool
 from .glm import fit_glm
 from .lock import LockedError
@@ -38,6 +39,10 @@ __all__ = [
     "Session",
     "lpm_dthazard",
     "did2s",
+    "sunab",
+    "sunab_aggregate",
+    "eventstudy",
+    "event_tests",
     "stack",
     "Equation",
     "Stacked",
