@@ -9,6 +9,11 @@ break the API).
 
 ### Added
 
+- `fit(keep_checkpoints=True)` leaves the restart checkpoints (singleton masks, round 1's sums,
+  the crossing-FE CG solution) in `workdir` after a finished fit instead of deleting them, so a
+  later fit of the same spec there starts at CG (D11 H L3 lost ~17 h of singletons and round 1
+  when it finished). A kept CG solution is the converged one; delete `cg_checkpoint.npz` to
+  time CG steps again.
 - Durable CG step sums, opt-in with `DFEOLS_DURABLE_CG=1`: in a crossing-FE solve with a pass
   over the shards per CG step, each worker keeps a running sum of the shards it ran and writes
   it to the fit's workdir at the end of the step (and every `DFEOLS_DURABLE_FLUSH_S` seconds,

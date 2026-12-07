@@ -1700,6 +1700,7 @@ def fit(
     workdir: str | None = None,
     cache: bool | str = "auto",
     keep_cache: bool = False,
+    keep_checkpoints: bool = False,
     max_dummy_levels: int = 2000,
     drop_singletons: bool = True,
     fe_tol: float = 1e-10,
@@ -1769,6 +1770,14 @@ def fit(
         re-reading the arrays.
     keep_cache : bool, default False
         Leave the demeaned cache in `workdir` after the fit (it is deleted by default).
+    keep_checkpoints : bool, default False
+        Leave the restart checkpoints in `workdir` after the fit: the singleton masks
+        (`singletons/`), round 1's sums (`round1_checkpoint.pkl`) and the crossing-FE CG
+        solution (`cg_checkpoint.npz`). They are deleted by default once the result is saved.
+        A later fit of the same spec on the same shards in the same `workdir` then starts
+        where they end; a kept CG solution is the converged one, so that fit's CG takes no
+        steps (delete `cg_checkpoint.npz` to time CG steps again). A dfeols version that
+        changes a checkpoint's format recomputes it.
     max_dummy_levels : int, default 2000
         Largest crossing FE (one that crosses the partition) absorbed as dense dummy columns.
         Larger crossing FEs take the sparse or iterative path (`crossing_fe`).
@@ -2552,7 +2561,7 @@ def fit(
 
     if cache and not keep_cache:
         shutil.rmtree(wd / "cache", ignore_errors=True)
-    if plan.keep_dir:
+    if plan.keep_dir and not keep_checkpoints:
         shutil.rmtree(plan.keep_dir, ignore_errors=True)
 
     from . import record as _record
@@ -2683,9 +2692,12 @@ def fit(
         _save_influence(wd, ds, plan, sol, scores.get(""), list(f.depvars), N, G,
                         _df_k(k, fe_levels, nested, *fe_shape), label)  # fmt: skip
     res.save(wd / "result.json")
-    if acc.get("cg_checkpoint") is not None:  # kept through round 2 (_crossing_cg)
-        acc.pop("cg_checkpoint").remove()
-    (wd / ROUND1_CHECKPOINT).unlink(missing_ok=True)  # kept, like CG's, until the result is saved
+    if keep_checkpoints:
+        log.info("fit %s: restart checkpoints kept in %s (keep_checkpoints)", label, wd)
+    else:
+        if acc.get("cg_checkpoint") is not None:  # kept through round 2 (_crossing_cg)
+            acc.pop("cg_checkpoint").remove()
+        (wd / ROUND1_CHECKPOINT).unlink(missing_ok=True)  # kept, like CG's, until the result is saved
     _record_timing(res, plan, ds, executor, acc, sing, cells, f)
     if record:
         rpath = wd / "result.estrec.json" if record is True else Path(record)

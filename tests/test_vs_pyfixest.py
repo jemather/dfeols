@@ -1075,6 +1075,34 @@ def test_round1_checkpoint_resumes_a_failed_fit(ds_cw, tmp_path, monkeypatch):
     assert not r2.timing["round1_reused"]
 
 
+def test_keep_checkpoints_leaves_them_for_the_next_fit(ds_cw, tmp_path):
+    # keep_checkpoints (Ted 2026-12-07; D11 H L3 deleted 17 h of singletons and round 1 when it
+    # finished): the singleton masks, round 1 and the CG solution stay after a finished fit, the
+    # next fit in that workdir starts from them with the same result, and one without the
+    # option removes them as before
+    import dfeols.estimate as est
+    from dfeols.crossing import SlowConvergenceWarning
+
+    _, ds = ds_cw
+    f = "eng ~ feat + posts | spell + fw + cw"
+    kw = dict(cluster="id_a", crossing_fe="iterate", level_space_gb=0, log_every=1e9)
+    wd = tmp_path / "wd"
+    with pytest.warns(SlowConvergenceWarning):
+        a = dfeols.fit(ds, f, **kw, workdir=str(wd), keep_checkpoints=True)
+    assert (wd / "singletons" / est.SINGLETONS_DONE).exists()
+    assert (wd / est.ROUND1_CHECKPOINT).exists()
+    assert (wd / "cg_checkpoint.npz").exists()
+    with pytest.warns(SlowConvergenceWarning):
+        b = dfeols.fit(ds, f, **kw, workdir=str(wd))
+    assert b.timing["singletons_reused"] and b.timing["round1_reused"]
+    assert b.N == a.N
+    np.testing.assert_allclose(b.coef(), a.coef(), rtol=1e-10)
+    np.testing.assert_allclose(b.vcov(), a.vcov(), rtol=1e-8)
+    assert not (wd / "singletons").exists()
+    assert not (wd / est.ROUND1_CHECKPOINT).exists()
+    assert not (wd / "cg_checkpoint.npz").exists()
+
+
 @pytest.mark.parametrize("dask", [False, True])
 def test_reduce_trees_give_the_same_fit(ds_cw, monkeypatch, dask):
     # round 1's per-level sums and cross-tab, and each CG step's sums, in level-range trees
