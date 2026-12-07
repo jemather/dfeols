@@ -36,7 +36,7 @@ with no covariates. A treated row's effect is `exp(eta) - exp(eta0)`, with `eta0
 predictor without its cell's terms (emfx's `.Dtreat = FALSE`); the averages are of that, and
 their variance is the delta method's with the exact gradient. One pass after the fit returns
 each cohort and period's rows, summed effects and summed gradients, so `etwfe_aggregate` needs
-no refit. No weights, and no estimation record yet for `family="poisson"`.
+no refit. No weights.
 
 **Comparison rows.** `cgroup="notyet"` (default) uses not-yet-treated rows: dummies from each
 cohort's treatment on. `cgroup="never"` uses the never treated only: a dummy for every period
@@ -62,6 +62,11 @@ the record.
 `specification.did` has the time, cohort, covariates and `comparison` (`not_yet_treated` or
 `never_treated`); rows are `simple`, `group`, `calendar`, `event` or `att_gt`;
 `structures.did` has the cohorts' rows, the periods and each treated cell's rows.
+
+With `family="poisson"` it also claims `glm/0.1`: `meta.estimator` adds `distribution`
+`poisson` and `link` `log`. Deviance, log-likelihood and the IRLS convergence come from
+`fit_glm`'s record and describe the model; the rows are the averaged effects on the
+outcome's scale, as above.
 
 ## Limits (for now)
 

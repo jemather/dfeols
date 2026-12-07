@@ -1077,7 +1077,11 @@ def _glm_overlay(record: dict, r, ext: dict) -> None:
     g = dict(r.options["glm"])
     dist, link = GLM_DISTRIBUTION[g["family"]]
     meta = record["meta"]
-    meta["estimator"] = {"family": "glm", "distribution": dist, "link": link, "method": "irls"}
+    est = meta.get("estimator") or {}
+    if est.get("family") == "did":  # etwfe(family="poisson"): a DiD estimator fitted as a GLM
+        meta["estimator"] = {**est, "distribution": dist, "link": link}
+    else:
+        meta["estimator"] = {"family": "glm", "distribution": dist, "link": link, "method": "irls"}
     meta["profiles"] = ["inference/0.1", "glm/0.1"] + [
         p for p in meta["profiles"] if p not in ("inference/0.1", "linear-fe/0.1")
     ]

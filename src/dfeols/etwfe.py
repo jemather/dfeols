@@ -536,9 +536,7 @@ def etwfe(
     cells.save(wd / CELLS_FILE)
     res = _aggregate(cells, agg)
     res.save(wd / "result.json")
-    if record and poisson:
-        log.info("etwfe %s: no estimation record for family='poisson' (fit_glm writes none yet)", label)
-    elif record:
+    if record:
         from . import record as _record
 
         rpath = wd / "result.estrec.json" if record is True else Path(record)

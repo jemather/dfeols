@@ -63,7 +63,9 @@ break the API).
 - `etwfe(family="poisson")`: Poisson extended TWFE as R's `etwfe(family = "poisson")`, fitted
   by `fit_glm` with cohort and period dummies (no absorbed FEs, as R), and emfx's averages of
   exp(eta) - exp(eta0) with the delta method from one pass of per-cell effects and gradients.
-  Equal to R etwfe and emfx (1e-13; SEs 1e-7). No estimation record yet.
+  Equal to R etwfe and emfx (1e-13; SEs 1e-7). Its record claims did/0.1 and glm/0.1:
+  estimator `did` / `extended_twfe` with distribution `poisson` and link `log`, fit_glm's
+  deviance, log-likelihood and IRLS convergence, and the averaged effects as rows.
 - `sunab(share_variance=True)` (and `sunab_aggregate(..., share_variance=)`): adds the cohort
   shares' sampling variance to each aggregate's variance, as Stata's `eventstudyinteract`; equal
   to it to 1e-8, with and without weights. Round 1 also sums each cell's w^2 (`Plan.factor`), so

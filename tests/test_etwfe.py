@@ -332,6 +332,32 @@ def test_poisson_equals_manual(ppanel, executor, agg, tmp_path):
     _check(r, want, rtol=1e-7)
 
 
+def test_poisson_record(ppanel, tmp_path):
+    """family="poisson" writes a record claiming did/0.1 and glm/0.1, with fit_glm's
+    deviance and log-likelihood and the averaged effects as rows."""
+    import estrec
+
+    df, ds = ppanel
+    r = dfeols.etwfe(ds, "y ~ x", cohort="g", period="year", family="poisson", agg="event", cluster="unit",
+                     workdir=str(tmp_path / "e"), log_every=1e9)  # fmt: skip
+    rec = json.loads((tmp_path / "e" / "result.estrec.json").read_text())
+    assert not [m for m in estrec.validate(rec, base_dir=tmp_path / "e") if m.level in ("error", "warning")]
+    assert rec["meta"]["estimator"] == {"family": "did", "method": "extended_twfe", "distribution": "poisson",
+                                        "link": "log"}  # fmt: skip
+    assert {"inference/0.1", "did/0.1", "glm/0.1"} <= set(rec["meta"]["profiles"])
+    assert "linear-fe/0.1" not in rec["meta"]["profiles"]
+    g = r.options["glm"]
+    assert rec["metrics"]["deviance"] == pytest.approx(g["deviance"])
+    assert rec["metrics"]["log_lik"] == pytest.approx(g["log_lik"])
+    assert "r2" not in rec["metrics"] and "rss" not in rec["metrics"]
+    assert rec["structures"]["numerics"]["converged"] is True
+    assert [p["term"] for p in rec["parameters"]] == list(r.coefnames)
+    assert {p["did"]["type"] for p in rec["parameters"]} == {"event"}
+    assert np.allclose([p["estimate"] for p in rec["parameters"]], r.coef(), rtol=1e-12)
+    assert rec["specification"]["call"].startswith("dfeols.etwfe(ds, 'y ~ x', cohort='g', period='year', "
+                                                   "family='poisson'")  # fmt: skip
+
+
 def test_poisson_errors(ppanel, tmp_path):
     df, ds = ppanel
     with pytest.raises(ValueError, match="no FE part"):
