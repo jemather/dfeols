@@ -58,6 +58,16 @@ summed weights, with `weights=`). The shares are taken as fixed, so an aggregate
 refitting. The formula's other regressors are reported as they are, and the result's vcov is
 the joint one, so `r.wald(...)` can test aggregates against each other.
 
+**Share variance.** By default the shares are taken as fixed, as in fixest. With
+`share_variance=True` each aggregate's variance also includes the shares' own sampling
+variance, as Stata's `eventstudyinteract` (Sun's own implementation) computes it: `d' Cov(s) d`,
+with `d` the group's cohort coefficients and `Cov(s)` the heteroskedasticity-robust covariance
+of the shares, estimated as a regression of cohort dummies on the group's rows. Different
+aggregates share no rows, so no covariance between them is added. It needs no extra pass:
+round 1 also sums each cell's `w^2`. `sunab_aggregate(r, agg, share_variance=)` switches it
+without refitting. The shares' rows are the estimation sample's; Stata's are the rows before
+reghdfe drops singletons, so the two differ only where singletons are dropped.
+
 The workdir holds the regression (`fit/`), its result under the cells' names (`cells.json`),
 `result.json` and the record. `run["sunab"]` lists each cell with its weight, the shares
 behind each aggregate, and the never- and always-treated cohorts.
@@ -142,5 +152,5 @@ the names, for every aggregation, with and without weights, and `Result.wald` eq
 its rows as controls and drops one unrelated row instead. dfeols drops the cohort, as Sun and
 Abraham say to. Stata's `eventstudyinteract` (Sun's own), run on the sample without that
 cohort, gives dfeols's estimates (2e-6, reghdfe's tolerance) on the same rows. Its standard
-errors are up to 2% larger: it adds the cohort shares' sampling variance, which fixest and
-dfeols take as fixed.
+errors are up to 2% larger, because it adds the cohort shares' sampling variance. With
+`share_variance=True` dfeols's standard errors equal its own to 1e-8, with and without weights.

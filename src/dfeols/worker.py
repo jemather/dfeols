@@ -1037,6 +1037,9 @@ def _round1(plan: Plan, shard_id: int, files: list[str], write_cache: bool):
         "global_present": gpresent,
         "converged": converged,
     }
+    if plan.factor:  # each dummy's sum of w^2 on the sample (dfeols.sunab's share variance)
+        out["factor_w2"] = np.bincount(df[plan.factor["name"]].to_numpy().astype(np.int64), weights=w * w,
+                                       minlength=int(plan.factor["n"]) + 1)  # fmt: skip
     if aux is not None:
         out["crossing"] = aux
         # whether this worker kept the state: DaskExecutor.run's affinity map follows it

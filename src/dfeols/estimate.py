@@ -2181,6 +2181,8 @@ def fit(
             if r.get("row_key"):
                 acc["row_key"].append(r["row_key"])
             acc["sumw"] += r["sumw"]
+            if "factor_w2" in r:
+                acc["factor_w2"] = acc["factor_w2"] + r["factor_w2"] if "factor_w2" in acc else r["factor_w2"].copy()
             if "crossing" in r:
                 cr = r["crossing"]
                 if "DR" in cr:  # else summed on the workers (reduce below)
@@ -2371,7 +2373,8 @@ def fit(
             _internals.update(plan=plan, ZtZ=acc.get("ZtZ"), lin=sol.lin, coefnames=list(sol.coefnames),
                               coef=np.asarray(sol.coef), Gamma=acc.get("Gamma"), DR=acc.get("DR"),
                               Gamma_extra=acc.get("Gamma_extra"), cg=acc.get("cg"),
-                              raw_s1=acc.get("raw_s1"), load=dict(acc.get("load") or {}))
+                              raw_s1=acc.get("raw_s1"), load=dict(acc.get("load") or {}),
+                              factor_w2=acc.get("factor_w2"))
 
         # ---------------- round 2 ----------------
         acc2: dict = {}

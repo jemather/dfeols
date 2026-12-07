@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import warnings
+from pathlib import Path
 
 import numpy as np
 import polars as pl
@@ -16,6 +17,7 @@ from dfeols.event import design
 
 warnings.filterwarnings("ignore")
 
+STATA = "/usr/local/stata18/stata-mp"
 NEVER, LATE, ALWAYS = 9999, 2012, 2000  # never treated; treated after the data end; from its start
 YEARS = list(range(2000, 2012))
 
@@ -314,3 +316,84 @@ def test_vs_fixest(weights, tmp_path):
         assert r.N == fx["N"] and r.coefnames == ref["names"]
         np.testing.assert_allclose(r.coef(), ref["b"], rtol=1e-8, atol=1e-10)
         np.testing.assert_allclose(np.sqrt(np.diag(r.vcov())), ref["se"], rtol=1e-8)
+
+
+def test_share_variance(panel, tmp_path):
+    """share_variance=True: each aggregate's variance gains d' Cov(s) d, with Cov(s) the
+    shares' robust covariance from a regression of cohort dummies on the group's rows."""
+    df, ds = panel
+    for weights in (None, "w"):
+        kw = dict(cohort="g", period="year", cluster="unit", weights=weights, log_every=1e9)
+        r = dfeols.sunab(ds, "y ~ x | unit + year", share_variance=True, workdir=str(tmp_path / f"s{weights}"), **kw)
+        f = dfeols.sunab_aggregate(r, "period", share_variance=False)
+        assert r.coefnames == f.coefnames and np.allclose(r.coef(), f.coef(), rtol=1e-14)
+        cells = dfeols.sunab_aggregate(r, None)
+        mdf, cols = _manual(df)
+        # the share regression done directly, on the sample's rows of treated cohorts
+        rows = mdf.filter(pl.col("g").is_in([c for _, c in cols.values()]))
+        w = rows[weights].to_numpy() if weights else np.ones(rows.height)
+        extra = {}
+        for rel in sorted({r_ for r_, _ in cols.values()}):
+            names = [n for n, (r_, _) in cols.items() if r_ == rel]
+            at = rows.select(pl.any_horizontal([pl.col(n) == 1 for n in names])).to_series().to_numpy()
+            D = rows.filter(pl.Series(at)).select(names).to_numpy()
+            wa = w[at]
+            s = (wa @ D) / wa.sum()
+            E = D - s
+            C = (E * wa[:, None] ** 2).T @ E / wa.sum() ** 2
+            d = np.array([cells.coef()[cells.coefnames.index(f"year::{rel}:cohort::{cols[n][1]}")] for n in names])
+            extra[f"year::{rel}"] = d @ C @ d
+        i = [r.coefnames.index(n) for n in extra]
+        np.testing.assert_allclose(np.diag(r.vcov())[i] - np.diag(f.vcov())[i], list(extra.values()), rtol=1e-9, atol=1e-20)
+        off = r.vcov() - f.vcov()
+        np.fill_diagonal(off, 0)
+        assert np.abs(off).max() == 0  # groups share no rows: no covariance added
+        assert r.run["sunab"]["share_variance"] and "share_variance=True" in r.run["call"]
+        rec = json.loads((tmp_path / f"s{weights}" / "result.estrec.json").read_text())
+        assert any(m["code"] == "share_variance" for m in rec["meta"]["messages"])
+
+
+def _has_stata() -> bool:
+    return Path(STATA).exists() and Path("/usr/local/ado/e/eventstudyinteract.ado").exists()
+
+
+@pytest.mark.skipif(not _has_stata(), reason="needs Stata 18 with eventstudyinteract and avar")
+@pytest.mark.parametrize("weights", [None, "w"])
+def test_vs_eventstudyinteract(panel, weights, tmp_path):
+    """Stata's eventstudyinteract (Sun's own), on the sample without the always-treated cohort
+    as Sun and Abraham say: N equal; estimates to 1e-5 (reghdfe's tolerance); standard errors
+    to 1e-6 with share_variance=True."""
+    df, ds = panel
+    df.write_csv(tmp_path / "p.csv")
+    leads, lags = range(8, 1, -1), range(0, 9)
+    dums = [f"g_m{k}" for k in leads] + [f"g_{k}" for k in lags]
+    aw = " [aw=w]" if weights else ""
+    gen = "\n".join([f"gen g_m{k} = rel == -{k}" for k in leads] + [f"gen g_{k} = rel == {k}" for k in lags])
+    do = f"""
+    import delimited using "{tmp_path}/p.csv", clear
+    drop if g == 2000
+    gen ctrl = (g == 9999 | g == 2012)
+    gen first = g if !ctrl
+    gen rel = year - first
+    {gen}
+    eventstudyinteract y {' '.join(dums)}{aw}, absorb(unit year) cohort(first) control_cohort(ctrl) covariates(x) vce(cluster unit)
+    matrix b = e(b_iw)
+    matrix V = e(V_iw)
+    file open fh using "{tmp_path}/s.csv", write replace
+    forvalues j = 1/`=colsof(b)' {{
+        file write fh %21.15g (b[1,`j']) "," %21.15g (sqrt(V[`j',`j'])) _n
+    }}
+    file write fh (e(N)) ",0" _n
+    file close fh
+    """
+    (tmp_path / "s.do").write_text(do)
+    subprocess.run([STATA, "-q", "-b", "do", "s.do"], cwd=tmp_path, check=True, capture_output=True)
+    rows = [[float(v) for v in line.split(",")] for line in (tmp_path / "s.csv").read_text().splitlines() if line.strip()]
+    *est, (N, _) = rows
+    r = dfeols.sunab(ds, "y ~ x | unit + year", cohort="g", period="year", cluster="unit", weights=weights,
+                     share_variance=True, workdir=str(tmp_path / "d"), log_every=1e9)  # fmt: skip
+    names = [f"year::-{k}" for k in leads] + [f"year::{k}" for k in lags]
+    i = [r.coefnames.index(n) for n in names]
+    assert r.N == N
+    np.testing.assert_allclose(r.coef()[i], [b for b, _ in est], rtol=1e-5)
+    np.testing.assert_allclose(np.sqrt(np.diag(r.vcov()))[i], [s for _, s in est], rtol=1e-6)

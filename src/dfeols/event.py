@@ -233,6 +233,7 @@ def _event_fit(kind, ds, formula, cohort, period, *, ref_p, ref_c, window, execu
     plan = internals["plan"]
     s1 = np.asarray(internals["raw_s1"])[: len(plan.colnames)]
     weight = dict(zip(plan.colnames, s1.tolist()))
+    w2 = np.asarray(internals["factor_w2"], np.float64)  # each dummy's sum of w^2
     refs_p = d["reference"]["periods"]
     rename, rows = {}, {}
     for i, (rel, c) in enumerate(d["labels"], start=1):
@@ -258,7 +259,7 @@ def _event_fit(kind, ds, formula, cohort, period, *, ref_p, ref_c, window, execu
         # per dummy: its name, relative period, cohort and weighted rows in the sample
         "cells": [
             {"term": rename[f"{CELL}::{i}"], "event_time": rel, **({"cohort": c} if c is not None else {}),
-             "weight": weight[f"{CELL}::{i}"]}
+             "weight": weight[f"{CELL}::{i}"], "weight2": float(w2[i])}
             for i, (rel, c) in enumerate(d["labels"], start=1)
         ],  # fmt: skip
         "fit_workdir": r.workdir,
@@ -290,7 +291,19 @@ def _event_fit(kind, ds, formula, cohort, period, *, ref_p, ref_c, window, execu
     return cells
 
 
-def _aggregate(cells: Result, agg) -> Result:
+def _share_cov(group: list) -> np.ndarray:
+    """The covariance of a group's cell shares s_c = W_c / W, estimated as the coefficients of a
+    regression of cohort dummies on the group's rows (eventstudyinteract's share regression,
+    heteroskedasticity-robust): (Q_c [c = c'] - s_c Q_c' - s_c' Q_c + s_c s_c' Q) / W^2, with W_c
+    and Q_c a cell's sums of w and w^2 and W, Q the group's. Unweighted: (diag(s) - s s') / n."""
+    W = np.array([c["weight"] for c in group], float)
+    Q = np.array([c["weight2"] for c in group], float)
+    s = W / W.sum()
+    C = np.diag(Q) - np.outer(s, Q) - np.outer(Q, s) + np.outer(s, s) * Q.sum()
+    return C / W.sum() ** 2
+
+
+def _aggregate(cells: Result, agg, share_variance: bool = False) -> Result:
     """The cohort x period result aggregated: 'period' (each relative period), 'att' (every
     period from 0 on) or 'cohort' (each cohort, over its periods from 0 on)."""
     info = cells.run["sunab"]
@@ -337,8 +350,14 @@ def _aggregate(cells: Result, agg) -> Result:
         A[len(before) + j, [pos[c["term"]] for c in groups[g]]] = s
     out = {}
     for y, o in cells.outcomes.items():
-        out[y] = {**o, "coef": A @ np.asarray(o["coef"]),
-                  "vcov": {t: (A @ np.asarray(V) @ A.T, df) for t, (V, df) in o["vcov"].items()}}  # fmt: skip
+        b = np.asarray(o["coef"])
+        extra = np.zeros((len(names), len(names)))
+        if share_variance:  # the shares' own sampling variance; groups share no rows, so no covariance
+            for j, g in enumerate(order):
+                d = b[[pos[c["term"]] for c in groups[g]]]
+                extra[len(before) + j, len(before) + j] = d @ _share_cov(groups[g]) @ d
+        out[y] = {**o, "coef": A @ b,
+                  "vcov": {t: (A @ np.asarray(V) @ A.T + extra, df) for t, (V, df) in o["vcov"].items()}}  # fmt: skip
     keep_terms = {t["term"]: t for t in cells.terms}
     refs_p = info["ref_p"]
     terms = []
@@ -358,20 +377,23 @@ def _aggregate(cells: Result, agg) -> Result:
         coefnames=names,
         outcomes=out,
         terms=terms,
-        options={**cells.options, "agg": agg},
-        run={**cells.run, "call": f"dfeols.sunab(ds, {', '.join(cells.run['call_args'] + [f'agg={agg!r}'])})",
-             "sunab": {**info, "agg": agg, "shares": shares, "cells_result": str(Path(cells.workdir) / CELLS_FILE)}},
+        options={**cells.options, "agg": agg, "share_variance": share_variance},
+        run={**cells.run, "call": f"dfeols.sunab(ds, {', '.join(cells.run['call_args'] + [f'agg={agg!r}'] + (['share_variance=True'] if share_variance else []))})",
+             "sunab": {**info, "agg": agg, "share_variance": share_variance, "shares": shares,
+                       "cells_result": str(Path(cells.workdir) / CELLS_FILE)}},
     )  # fmt: skip
 
 
-def sunab_aggregate(result: Result, agg="period") -> Result:
+def sunab_aggregate(result: Result, agg="period", share_variance: bool | None = None) -> Result:
     """Another aggregation of a `dfeols.sunab` result, without refitting: 'period', 'att',
     'cohort', or None for the cohort x period coefficients. Reads the fit kept in the
-    result's workdir (`cells.json`)."""
+    result's workdir (`cells.json`). `share_variance`: as `sunab`; default the result's own."""
     info = (result.run or {}).get("sunab")
     if not info:
         raise ValueError("not a dfeols.sunab result")
-    return _aggregate(Result.load(Path(result.workdir) / CELLS_FILE), agg)
+    if share_variance is None:
+        share_variance = bool(info.get("share_variance"))
+    return _aggregate(Result.load(Path(result.workdir) / CELLS_FILE), agg, share_variance)
 
 
 def event_tests(result: Result, y: str | None = None, type: str | None = None) -> dict:
@@ -415,6 +437,7 @@ def sunab(
     ref_p=-1,
     ref_c=None,
     agg: str | None = "period",
+    share_variance: bool = False,
     executor=None,
     workdir: str | None = None,
     label: str | None = None,
@@ -449,6 +472,12 @@ def sunab(
         What is reported: each relative period's effect (the default); one ATT, the average
         over the periods from 0 on; each cohort's ATT; or None for every cohort x period
         coefficient. `dfeols.sunab_aggregate` gives another one without refitting.
+    share_variance : bool, default False
+        Add the cohort shares' sampling variance to each aggregate's variance, as Stata's
+        `eventstudyinteract` (Sun's own) does: d' Cov(s) d with d the group's cell coefficients
+        and Cov(s) the shares' heteroskedasticity-robust covariance. Default False: the shares
+        are taken as fixed, as fixest. The rows behind the shares are the estimation sample's
+        (Stata's are before reghdfe drops singletons).
     executor, workdir, label
         As `fit`. The workdir holds the regression (`fit/`), its result under the cells'
         names (`cells.json`), `result.json` and the record.
@@ -471,7 +500,7 @@ def sunab(
     cells = _event_fit("sunab", ds, formula, cohort, period, ref_p=ref_p, ref_c=ref_c, window=None,
                        executor=executor, workdir=workdir, label=label, record=record, record_kw=record_kw,
                        fit_kw=fit_kw)  # fmt: skip
-    return _finish(_aggregate(cells, agg), "sunab", record, record_kw, executor or SerialExecutor())
+    return _finish(_aggregate(cells, agg, share_variance), "sunab", record, record_kw, executor or SerialExecutor())
 
 
 def eventstudy(

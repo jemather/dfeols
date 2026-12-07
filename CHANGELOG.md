@@ -37,6 +37,10 @@ break the API).
   `"event"` or None; `dfeols.etwfe_aggregate` gives another without refitting. Equal to R
   etwfe 0.6.2 and marginaleffects 1.0.0 (coefficients and averages 1e-8). Records claim
   inference/0.1 and did/0.1, method `extended_twfe`.
+- `sunab(share_variance=True)` (and `sunab_aggregate(..., share_variance=)`): adds the cohort
+  shares' sampling variance to each aggregate's variance, as Stata's `eventstudyinteract`; equal
+  to it to 1e-8, with and without weights. Round 1 also sums each cell's w^2 (`Plan.factor`), so
+  no extra pass. Default off, as fixest.
 - `dfeols.eventstudy(ds, formula, cohort, period, ref_p=-1, window=None)`: the two-way FE
   event study (Stata's `eventdd`), one dummy per relative period shared by the cohorts, ends
   binned with `window=(-5, 5)`.

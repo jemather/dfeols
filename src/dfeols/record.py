@@ -1086,6 +1086,12 @@ def _sunab_overlay(record: dict, r, ext: dict) -> None:
     record["metrics"]["n_cohorts"] = len({c["cohort"] for c in info["cells"]})
     record["metrics"]["n_periods"] = len(info["periods"])
     record["structures"]["did"] = {"kind": "object", "cohorts": info["cohorts"], "periods": info["periods"]}
+    if info.get("share_variance"):
+        record["meta"].setdefault("messages", []).append({
+            "level": "info", "code": "share_variance", "source": "dfeols",
+            "message": "the aggregates' variance adds the cohort shares' sampling variance (heteroskedasticity-"
+                       "robust, as eventstudyinteract); the regression's vcov is as stated",
+        })  # fmt: skip
     ext["sunab"] = info
 
 
