@@ -139,7 +139,7 @@ def variant(src: Path, out: Path, pairs: str) -> dict:
 
 
 def fit(out: Path, names: list[str], workers: int, cores: int, memory: str, reprep: bool,
-        cluster: str = "pair") -> None:  # fmt: skip
+        cluster: str = "pair", separation: str = "groups", tag: str = "") -> None:  # fmt: skip
     import dfeols
 
     res_path = out / "fits.json"
@@ -157,9 +157,10 @@ def fit(out: Path, names: list[str], workers: int, cores: int, memory: str, repr
     for name in names:
         f, fam = FITS[name]
         t1 = time.time()
-        wd = str(out / "runs" / name)
+        wd = str(out / "runs" / f"{name}{tag}")
         if fam == "poisson":
             r = dfeols.fit_glm(ds, f"{f} | {FE}", family="poisson", cluster=cluster, executor=ex, workdir=wd,
+                               separation="lp" if separation == "lp" else True,
                                tol=1e-8, fe_tol=1e-6)  # fmt: skip
         else:
             r = dfeols.fit(ds, f"{f} | {FE}", cluster=cluster, executor=ex, workdir=wd, label=f"jb {name}")
@@ -170,8 +171,9 @@ def fit(out: Path, names: list[str], workers: int, cores: int, memory: str, repr
                "clusters": r.G, "sec": round(time.time() - t1, 1)}  # fmt: skip
         g = r.options.get("glm")
         if g:
-            rec.update(converged=g["converged"], iterations=g["iterations"], deviance=g["deviance"])
-        res["fits"][name if cluster == "pair" else f"{name}_{cluster}"] = rec
+            rec.update(converged=g["converged"], iterations=g["iterations"], deviance=g["deviance"],
+                       stopped_by=g.get("stopped_by"), lp_separated_rows=g.get("lp_separated_rows"))
+        res["fits"][(name if cluster == "pair" else f"{name}_{cluster}") + tag] = rec
         res_path.write_text(json.dumps(res, indent=1, default=str))
         print(name, json.dumps(rec), flush=True)
 
@@ -192,6 +194,8 @@ def main() -> None:
     f.add_argument("--memory", default="12GB")
     f.add_argument("--reprep", action="store_true")
     f.add_argument("--cluster", default="pair", choices=["pair", "ijc"])
+    f.add_argument("--separation", default="groups", choices=["groups", "lp"])
+    f.add_argument("--tag", default="", help="suffix for the fits' keys and run folders")
     v = sub.add_parser("variant")
     v.add_argument("--src", type=Path, required=True)
     v.add_argument("--out", type=Path, required=True)
@@ -202,7 +206,7 @@ def main() -> None:
     elif a.cmd == "variant":
         print(json.dumps(variant(a.src, a.out, a.pairs), indent=1, default=str))
     else:
-        fit(a.out, a.fits, a.workers, a.cores, a.memory, a.reprep, a.cluster)
+        fit(a.out, a.fits, a.workers, a.cores, a.memory, a.reprep, a.cluster, a.separation, a.tag)
 
 
 if __name__ == "__main__":
