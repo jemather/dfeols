@@ -549,6 +549,38 @@ class _AMG:
         return np.column_stack([self.M @ r[:, j] for j in range(r.shape[1])])
 
 
+def _small_blocks(B, lab, cnt, order, starts, small: int):
+    """The dense blocks of B on its connected components of at most `small` levels, stacked by
+    size: [(I, blocks)], I (m, s) the levels of the m components of s levels (in order of
+    `lab`'s sorted order) and blocks (m, s, s) B[I[j]][:, I[j]]. B's nonzeros are scattered
+    into place in one pass; slicing B once a component cost 0.3 ms, 3 min 08 s on NFIP's
+    563,527 one-level components of county^month (bench 35880152)."""
+    comps = np.flatnonzero(cnt <= small)
+    if not comps.size:
+        return []
+    P = len(lab)
+    pos = np.empty(P, np.int64)  # each level's place in its component
+    pos[order] = np.arange(P) - starts[lab[order]]
+    out, gidx = [], np.full(len(cnt), -1, np.int64)
+    sizes = cnt[comps]
+    for sz in np.unique(sizes):
+        cs = comps[sizes == sz]
+        gidx[cs] = np.arange(len(cs))
+        out.append((int(sz), order[starts[cs][:, None] + np.arange(sz)], np.zeros((len(cs), sz, sz))))
+    A = B.tocoo()
+    cr = lab[A.row]
+    keep = cnt[cr] <= small  # a nonzero joins two levels of one component
+    r, c, v, cr = A.row[keep], A.col[keep], A.data[keep], cr[keep]
+    esz = cnt[cr]
+    o = np.argsort(esz, kind="stable")
+    r, c, v, cr, esz = r[o], c[o], v[o], cr[o], esz[o]
+    bounds = np.searchsorted(esz, [sz for sz, *_ in out] + [np.iinfo(np.int64).max])
+    for i, (sz, I, blocks) in enumerate(out):
+        a, b = bounds[i], bounds[i + 1]
+        np.add.at(blocks, (gidx[cr[a:b]], pos[r[a:b]], pos[c[a:b]]), v[a:b])
+    return [(I, blocks) for _, I, blocks in out]
+
+
 class BlockSolve:
     """Approximate or exact pseudo-inverse of one crossing FE's own block B = A_kk.
 
@@ -583,7 +615,6 @@ class BlockSolve:
         d = B.diagonal()
         self.diag_idx: list[np.ndarray] = []
         self.dinv = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 0.0)
-        by_size: dict[int, list] = {}
         self.large: list[tuple] = []
         kinds = {"exact": 0, "amg": 0, "diag": 0}
         try:
@@ -592,12 +623,10 @@ class BlockSolve:
             have_amg = True
         except ImportError:
             have_amg = False
-        for c in range(ncomp):
+        small = cnt <= self.SMALL
+        kinds["exact"] += int(cnt[small].sum())
+        for c in np.flatnonzero(~small):
             full = order[starts[c] : starts[c + 1]]
-            if len(full) <= self.SMALL:
-                by_size.setdefault(len(full), []).append(full)
-                kinds["exact"] += len(full)
-                continue
             idx = full[1:] if singular else full  # pinned: the first level
             Bc = B[idx][:, idx]
             if len(idx) <= self.DENSE_MAX and Bc.nnz > 0.1 * len(idx) ** 2:
@@ -619,10 +648,7 @@ class BlockSolve:
             else:
                 self.diag_idx.append(full)
                 kinds["diag"] += len(full)
-        self.small = []
-        for idxs in by_size.values():
-            I = np.array(idxs)
-            self.small.append((I, _pinv(np.stack([B[i][:, i].toarray() for i in I]))))
+        self.small = [(I, _pinv(blocks)) for I, blocks in _small_blocks(B, lab, cnt, order, starts, self.SMALL)]
         self.diag_idx = np.concatenate(self.diag_idx) if self.diag_idx else np.zeros(0, np.int64)
         used = [k for k, v in kinds.items() if v]
         self.kind = used[0] if len(used) == 1 else ("mixed" if used else "exact")

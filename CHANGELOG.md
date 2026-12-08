@@ -265,6 +265,25 @@ break the API).
 
 ### Fixed
 
+- A regressor or outcome whose mean is large next to its spread no longer loses its
+  centered sum of squares: `x + 1e9` with `x` 0/1 was dropped as collinear in `fit` and in
+  sessions, and R2's total sum of squares (and IV first stages') lost digits the same way.
+  Shards now return each column's sum of squares about their own mean, merged on the
+  coordinator by the pairwise update of Chan, Golub and LeVeque (`linalg.merge_centered`);
+  before, the scale came from raw sums, `s2 - s1^2/W`. Round-1 checkpoints written before the
+  fix still resume, with the old arithmetic. Reported by an external code review of 0.9.0.
+- `fit` locks its run folder (`<workdir>.lock`, `lock.DirLock`). Two fits of the same model at
+  once (the default folder `runs/<spec id>` leaves out `vcov`, among others) shared
+  checkpoints, singleton masks and `result.json`, and the first to finish deleted the
+  other's checkpoints. A fit whose default folder is in use now runs in
+  `runs/<spec id>.<8 hex>`; a `workdir` given explicitly and in use raises `LockedError`
+  after waiting up to 2 min for it. A lock without a heartbeat for 90 s is taken over,
+  so a job requeued after its node died still resumes in its folder.
+- Level-space CG setup: the preconditioner's dense blocks of the small components of a
+  crossing FE are built in one scatter, not by slicing the sparse block once a component.
+  On NFIP Flood B (county x month, 563,527 one-level components) that step took 3 min 08 s
+  of the 210 s fit; it now takes 0.2 s.
+
 - IV estimation records grew with the cube of the regressor count: every first stage's full
   k x k vcov sat in `extensions.dfeols.first_stage`, so an `lpm_dthazard` fit with ~88 binned
   terms wrote a 19.7-25.9 MB record, over estrec's 16 MB limit, and got none. The extension now

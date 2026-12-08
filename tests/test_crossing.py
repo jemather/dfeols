@@ -622,3 +622,44 @@ def test_xtab_combine_counts_worker_memory():
     up = cx.level_sums_combine(((np.arange(3), np.ones((3, 3))), skip), small, P=50, worker_bytes=10**12)
     assert up[1]["reason"] == small[1]["reason"]
     assert cx.xtab_combine(skip, None) is skip
+
+
+def test_small_blocks_match_slicing():
+    """_small_blocks scatters B's nonzeros into each small component's dense block: the same
+    blocks as slicing B once a component (3 min 08 s on NFIP's 563,527 one-level components)."""
+    from scipy.sparse.csgraph import connected_components
+
+    rng = np.random.default_rng(3)
+    sizes = [1] * 50 + [2] * 20 + [3] * 7 + [5] * 4 + [12] * 2 + [30]
+    perm = rng.permutation(sum(sizes))
+    blocks, at = [], 0
+    for s_ in sizes:
+        M = rng.normal(size=(s_, s_))
+        blocks.append(M @ M.T + (0.5 if s_ > 1 else 1.0) * np.eye(s_))
+    B = sp.block_diag(blocks).tocsr()[perm][:, perm]  # components scattered over the levels
+    B = sp.csr_matrix(B)
+    ncomp, lab = connected_components(B, directed=False)
+    cnt = np.bincount(lab, minlength=ncomp)
+    order = np.argsort(lab, kind="stable")
+    starts = np.r_[0, np.cumsum(cnt)]
+    got = cx._small_blocks(B, lab, cnt, order, starts, small=12)
+    assert sorted(I.shape[1] for I, _ in got) == [1, 2, 3, 5, 12]
+    assert sum(len(I) for I, _ in got) == len(sizes) - 1  # the 30-level one is not small
+    for I, bl in got:
+        for i, b in zip(I, bl):
+            np.testing.assert_array_equal(b, B[i][:, i].toarray())
+    s = cx.BlockSolve(B, singular=False)
+    r = rng.normal(size=(B.shape[0], 2))
+    np.testing.assert_allclose(B @ s.solve(r), r, rtol=1e-8, atol=1e-8)
+
+
+def test_many_one_level_components_fast():
+    import time
+
+    P = 500_000
+    B = sp.diags(np.random.default_rng(0).uniform(1, 2, P)).tocsr()
+    t = time.time()
+    s = cx.BlockSolve(B, singular=False)
+    assert time.time() - t < 10  # was ~150 s
+    r = np.ones((P, 1))
+    np.testing.assert_allclose(B @ s.solve(r), r)
