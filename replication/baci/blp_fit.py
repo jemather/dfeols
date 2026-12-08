@@ -23,6 +23,10 @@ MFN), drop MFN-terms rows of pairs in an agreement (no_rta_mfn, Larch), and both
 Window: t+h <= --last (2018 for BLP's 1995-2018). Partition hs4: every FE and the cluster are
 nested in it, so each shard is solved on its own.
 
+--fe-level chain (D13 B1(a), Ted 2026-12-04): the FEs at HS6 (the product chain) instead of BLP's
+HS4, i^chain^t + j^chain^t + i^j^chain, partition chain (27 chains change HS4 across editions, so
+i^j^chain is not nested in hs4). The cluster ijc (pair x chain) is nested in either.
+
     cd /srv/dfeols && .venv/bin/python -I repo/replication/baci/blp_fit.py \
         --data 'build/baci/tariff/blp/*.parquet' --work build/baci/tariff/blp_fit \
         --out build/baci/tariff/blp_fit.json --workers 6 [--h 1 10] [--specs base alltar]
@@ -37,8 +41,13 @@ from pathlib import Path
 
 import dfeols
 
-FE = "i^hs4^t + j^hs4^t + i^j^hs4"
-FES = ["i^hs4^t", "j^hs4^t", "i^j^hs4"]
+
+def fes(level: str = "hs4") -> list[str]:
+    return [f"i^{level}^t", f"j^{level}^t", f"i^j^{level}"]
+
+
+FES = fes()
+FE = " + ".join(FES)
 # BLP Figure 2 (and Table 3 col 1 for h = 0, 1, 3, 5, 7, 10)
 BLP = {"base": [-0.26, -0.76, -0.85, -1.02, -1.02, -1.24, -1.30, -2.06, -1.90, -1.93, -2.12],
        "alltar": [-0.20, -0.46, -0.48, -0.51, -0.68, -0.67, -0.75, -0.77, -0.63, -0.69, -0.62]}  # fmt: skip
@@ -58,20 +67,21 @@ def _js(o):
         return str(o)
 
 
-def spec(name: str, h: int, last: int, extra: str | None = None) -> tuple[str, str]:
-    f, sub = _spec(name, h, last)
+def spec(name: str, h: int, last: int, extra: str | None = None, level: str = "hs4") -> tuple[str, str]:
+    f, sub = _spec(name, h, last, " + ".join(fes(level)))
     return f, (f"{sub} & ({extra})" if extra else sub)
 
 
-def _spec(name: str, h: int, last: int) -> tuple[str, str]:
+def _spec(name: str, h: int, last: int, fe: str = FE) -> tuple[str, str]:
     win = f"t <= {last - h}"
     if name == "alltar":
         # at h = 0 the impulse instruments itself: OLS
-        return (f"y0 ~ x0 + dlv_l + dlt_l | {FE}" if h == 0 else f"y{h} ~ dlv_l + dlt_l | {FE} | x{h} ~ x0"), win
+        f0 = f"y0 ~ x0 + dlv_l + dlt_l | {fe}"
+        return (f0 if h == 0 else f"y{h} ~ dlv_l + dlt_l | {fe} | x{h} ~ x0"), win
     sub = f"major == 0 & {win}"
     if name in CHECKS:
         sub += " & " + CHECKS[name].format(h=h)
-    return f"y{h} ~ dlv_l | {FE} | x{h} + dlt_l ~ z + z_l", sub
+    return f"y{h} ~ dlv_l | {fe} | x{h} + dlt_l ~ z + z_l", sub
 
 
 def main() -> None:
@@ -88,21 +98,25 @@ def main() -> None:
     ap.add_argument("--reprep", action="store_true")
     ap.add_argument("--subset", help="an extra row condition, ANDed to every spec's")
     ap.add_argument("--tag", default="", help="suffix for the fit names (with --subset)")
+    ap.add_argument("--fe-level", default="hs4", choices=["hs4", "chain"], help="FE product level")
     a = ap.parse_args()
+    level = a.fe_level
     out = json.loads(a.out.read_text()) if a.out.exists() else {"fits": {}}
-    out.update(dfeols_version=dfeols.__version__, data=a.data, last=a.last, fe=FE, cluster="ijc")
+    fe = " + ".join(fes(level))
+    out.update(dfeols_version=dfeols.__version__, data=a.data, last=a.last, fe=fe, cluster="ijc")
+    out["partition"] = level
     ex = dfeols.executor("local", cores=a.cores, max_workers=a.workers, min_workers=a.workers, memory=a.memory)
     shards = a.work / "shards"
     t0 = time.time()
     if a.reprep or not (shards / "dfeols_meta.json").exists():
-        ds = dfeols.prep(a.data, shard_dir=shards, partition="hs4", fixed_effects=FES, clusters=["ijc"],
+        ds = dfeols.prep(a.data, shard_dir=shards, partition=level, fixed_effects=fes(level), clusters=["ijc"],
                          target_rows=2_000_000, overwrite=True)  # fmt: skip
         print(f"prep {time.time() - t0:.0f} s", flush=True)
     else:
         ds = dfeols.Dataset.open(str(shards))
     for name in a.specs:
         for h in a.h:
-            f, sub = spec(name, h, a.last, a.subset)
+            f, sub = spec(name, h, a.last, a.subset, level)
             t1 = time.time()
             r = dfeols.fit(ds, f, cluster="ijc", subset=sub, executor=ex, workdir=str(a.work / "runs" / f"{name}{a.tag}_h{h}"),
                            label=f"blp {name}{a.tag} h={h}")  # fmt: skip
