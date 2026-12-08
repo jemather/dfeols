@@ -413,6 +413,12 @@ break the API).
 
 ### Changed
 
+- `prep`'s source checksum no longer reads every file on the coordinator, one at a time,
+  before the work starts (H's 901 files: 4.1 h, longer than its distributed scan; ZTF's 125:
+  ~7 min). With an executor, the scan tasks hash their own files on the workers. And each
+  file's sha256 is cached by resolved path, size and modification time
+  (`$DFEOLS_HASH_CACHE`, default `~/.cache/dfeols/sha256`; `off` disables it), so re-prepping
+  an unchanged source reads nothing for it. The checksum itself is unchanged.
 - pyfixest is no longer a dependency, only the `compare` extra (also in `test`). dfeols
   never needed it to fit: demeaning is its own (one-way, exact two-way, and fixest's
   algorithm in `demean_fx`); pyfixest served `dfeols bench`'s baseline, which now skips

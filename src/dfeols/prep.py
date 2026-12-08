@@ -180,11 +180,74 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def source_info(source, checksum: bool = True) -> dict:
+def hash_cache_dir() -> Path | None:
+    """Where source files' sha256 are kept between preps: DFEOLS_HASH_CACHE (a folder, or
+    "off"), else $XDG_CACHE_HOME/dfeols/sha256, else ~/.cache/dfeols/sha256."""
+    v = os.environ.get("DFEOLS_HASH_CACHE")
+    if v:
+        return None if v.strip().lower() in ("off", "0", "none", "false") else Path(v)
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return Path(base) / "dfeols" / "sha256"
+
+
+def _hash_cache_entry(path: str) -> tuple[Path | None, dict]:
+    """The cache file for `path` and the file's identity (resolved path, size, mtime_ns)."""
+    p = Path(path).resolve()
+    st = p.stat()
+    ident = {"path": str(p), "bytes": st.st_size, "mtime_ns": st.st_mtime_ns}
+    d = hash_cache_dir()
+    if d is None:
+        return None, ident
+    return d / (hashlib.sha256(str(p).encode()).hexdigest()[:32] + ".json"), ident
+
+
+def cached_sha256(path: str) -> str | None:
+    """The file's sha256 from the cache if its path, size and modification time are those it
+    was hashed at, else None."""
+    f, ident = _hash_cache_entry(path)
+    if f is None:
+        return None
+    try:
+        e = json.loads(f.read_text())
+    except (OSError, ValueError):
+        return None
+    if all(e.get(k) == v for k, v in ident.items()) and isinstance(e.get("sha256"), str):
+        return e["sha256"]
+    return None
+
+
+def file_sha256(path: str) -> str:
+    """The file's sha256, from the cache (cached_sha256) or read whole and then cached. A
+    cache that can't be written is skipped: the hash is still returned."""
+    h = cached_sha256(path)
+    if h is not None:
+        return h
+    f, before = _hash_cache_entry(path)
+    h = _sha256_file(path)
+    if f is None:
+        return h
+    _, after = _hash_cache_entry(path)
+    if after != before:  # changed while it was read: don't cache that hash
+        return h
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(f"{f.name}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(json.dumps({**before, "sha256": h}))
+        os.replace(tmp, f)
+    except OSError as e:
+        log.debug("prep: sha256 cache not written for %s: %s", path, e)
+    return h
+
+
+def source_info(source, checksum: bool = True, hashes: dict | None = None) -> dict:
     """What prep read, for dfeols_meta.json and the records' provenance.data: the files
     (name, path, bytes, sha256, Parquet row count) and one checksum: the file's sha256,
     for several files the sha256 of their `sha256sum` lines (sorted by name), or, for an
-    in-memory frame, a dfeols-rowset-v1 content hash. A LazyFrame gets no checksum."""
+    in-memory frame, a dfeols-rowset-v1 content hash. A LazyFrame gets no checksum.
+
+    Each file's sha256 comes from `hashes` (resolved path -> sha256: the distributed prep's
+    scan tasks hash the files on the workers), else from file_sha256 here, one file at a
+    time (cached between preps: H's 901 files took 4.1 h on the coordinator)."""
     if isinstance(source, pl.LazyFrame):
         return {"kind": "lazyframe"}
     if isinstance(source, pl.DataFrame) or hasattr(source, "to_numpy"):
@@ -215,11 +278,19 @@ def source_info(source, checksum: bool = True) -> dict:
         files = [str(source)]
     t0 = time.time()
     entries = []
+    hashes = hashes or {}
+    n_cached = n_given = 0
     for f in files:
         p = Path(f).resolve()
         e: dict = {"name": p.name, "path": str(p), "bytes": p.stat().st_size}
         if checksum:
-            e["sha256"] = _sha256_file(str(p))
+            if str(p) in hashes:
+                e["sha256"] = hashes[str(p)]
+                n_given += 1
+            else:
+                h = cached_sha256(str(p))
+                n_cached += h is not None
+                e["sha256"] = h if h is not None else file_sha256(str(p))
         if p.suffix == ".parquet":
             import pyarrow.parquet as pq
 
@@ -240,7 +311,13 @@ def source_info(source, checksum: bool = True) -> dict:
                 "method": "sha256 of the files' sha256sum lines (hash, two spaces, base name), "
                 "sorted by name",
             }
-        log.info("prep: sha256 of %d source file(s) in %.0fs", len(entries), time.time() - t0)
+        src = [f"{n_cached} from the cache"] if n_cached else []
+        if n_given:
+            src.append(f"{n_given} hashed on the workers")
+        log.info(
+            "prep: sha256 of %d source file(s) in %.0fs%s",
+            len(entries), time.time() - t0, f" ({', '.join(src)})" if src else "",
+        )  # fmt: skip
     return info
 
 
@@ -296,7 +373,10 @@ def prep(
         data too large to stream on the coordinator; the output has the same structure.
     checksum : bool, default True
         Record the source's sha256 (files) or content hash (frames) in `dfeols_meta.json`;
-        estimation records carry it.
+        estimation records carry it. With an executor, the scan tasks hash the files on the
+        workers. Each file's sha256 is kept by path, size and modification time in
+        `$DFEOLS_HASH_CACHE` (default `~/.cache/dfeols/sha256`; `off` to disable), so a
+        prep of an unchanged source doesn't read it again.
     **dist_options
         Tuning for the distributed path (`executor`): `rows_per_task`, `max_pieces`.
 
@@ -397,7 +477,7 @@ def _prep(
             target_rows=target_rows,
             overwrite=overwrite,
             executor=executor,
-            source_meta=source_info(source, checksum),
+            checksum=checksum,
             **dist_options,
         )
     t_start = time.time()

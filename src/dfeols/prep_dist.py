@@ -132,7 +132,7 @@ def _write_codes(paths: list[str], comps: list[str], col: str, out: Path) -> int
 
 
 # ------------------------------------------------------------------ tasks
-def _scan_task(files, cols, key_cols, specs, partition, checks, out_dir):
+def _scan_task(files, cols, key_cols, specs, partition, checks, out_dir, hash_files=()):
     """Scan a batch of input files. Level sets and nesting checks are reduced
     over the whole batch here, on the worker: per file, each would repeat the
     same tables (at 1e10 rows, 5,000 copies of 500k group x time rows shipped
@@ -142,8 +142,15 @@ def _scan_task(files, cols, key_cols, specs, partition, checks, out_dir):
     The level and nesting frames go to Parquet files in `out_dir` (L<spec>/,
     C<check>/, one file per task attempt); the result names them with their row
     counts. The coordinator reduces them in streaming passes and never holds
-    them (D6 v2: 424M type x region x day levels, ~16 GB of frames)."""
+    them (D6 v2: 424M type x region x day levels, ~16 GB of frames).
+
+    `hash_files` (those of `files` not in the sha256 cache) are hashed here, for the
+    source's checksum: on the coordinator, one at a time, H's 901 files took 4.1 h."""
+    from .prep import file_sha256
+
     t = time.perf_counter()
+    sha = {str(Path(f).resolve()): file_sha256(f) for f in hash_files}
+    t_hash = time.perf_counter() - t
     token = _attempt_token()
     lf = (
         pl.scan_parquet(files, include_file_paths="__path")
@@ -176,7 +183,8 @@ def _scan_task(files, cols, key_cols, specs, partition, checks, out_dir):
         "n_by_file": {f: int(n_by_file.get(f, 0)) for f in files},
         "frames": out,  # P (partition-group rows per file) only
         "written": written,  # key -> (path, rows)
-        "timing": {"total": time.perf_counter() - t},
+        "sha256": sha,  # resolved path -> sha256 of hash_files
+        "timing": {"total": time.perf_counter() - t, "sha256": t_hash},
     }
 
 
@@ -514,7 +522,7 @@ def prep_distributed(
     range_groups: float = 5e6,
     max_files: float = 5e4,
     max_open: int = 128,
-    source_meta: dict | None = None,
+    checksum: bool = True,
 ):
     """rows_per_task  rows per encode task (default: ~4 tasks per worker, 1M-10M
                    rows each, so the last wave of tasks is short)
@@ -537,7 +545,7 @@ def prep_distributed(
                    5.8 GB and 32 buckets 4.3 GB, and no slower"""
     from . import __version__
     from .executors import SerialExecutor
-    from .prep import META, Dataset, _lpt_bins, clear_incomplete, remove_dir
+    from .prep import META, Dataset, _lpt_bins, cached_sha256, clear_incomplete, remove_dir, source_info
     from .progress import Progress
 
     t_start = time.time()
@@ -589,7 +597,9 @@ def prep_distributed(
 
     # ---------------- scan ----------------
     scan_dir = (root / "_scan").absolute()  # the tasks' level and nesting frames
-    acc = {"n": 0, "P": [], "paths": {}, "rows": {}}
+    acc = {"n": 0, "P": [], "paths": {}, "rows": {}, "sha256": {}, "hash_s": 0.0}
+    # the source checksum: files not in the sha256 cache are hashed by the scan tasks
+    to_hash = {f for f in files if cached_sha256(f) is None} if checksum else set()
 
     scanned: set = set()
     scan_n: dict[int, int] = {}  # rows per input file after dropping null keys
@@ -598,6 +608,8 @@ def prep_distributed(
         if tid in scanned:  # a second result for the same task: keep the first
             return
         scanned.add(tid)
+        acc["sha256"].update(r.get("sha256", {}))
+        acc["hash_s"] += r.get("timing", {}).get("sha256", 0.0)
         for f, n_f in r["n_by_file"].items():
             scan_n[file_idx[f]] = n_f
             acc["n"] += n_f
@@ -621,7 +633,16 @@ def prep_distributed(
         (
             b,
             sum(rows_in[i] for i in idx),
-            ([files[i] for i in idx], cols, key_cols, specs, partition, checks, str(scan_dir)),
+            (
+                [files[i] for i in idx],
+                cols,
+                key_cols,
+                specs,
+                partition,
+                checks,
+                str(scan_dir),
+                [files[i] for i in idx if files[i] in to_hash],
+            ),
         )
         for b, idx in enumerate(scan_batches)
     ]
@@ -629,6 +650,12 @@ def prep_distributed(
     executor.run(_scan_task, scan_tasks, on_scan, prog, "scan", local_help=True)
     prog.finish("scan")
     n_rows = acc["n"]
+    if to_hash:
+        log.info(
+            "prep: %d source file(s) hashed in the scan tasks (%.0f s of task time)",
+            len(acc["sha256"]), acc["hash_s"],
+        )  # fmt: skip
+    source_meta = source_info(source, checksum, hashes=acc["sha256"])
 
     # ---------------- reduce ----------------
     # streaming passes over the frames the scan tasks wrote (only the accepted

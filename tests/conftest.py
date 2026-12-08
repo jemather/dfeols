@@ -21,6 +21,8 @@ from pathlib import Path
 for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_v, "1")
 os.environ.setdefault("POLARS_MAX_THREADS", "2" if "PYTEST_XDIST_WORKER" in os.environ else "4")
+# prep's sha256 cache (prep.hash_cache_dir): a fresh folder per run, not ~/.cache
+os.environ.setdefault("DFEOLS_HASH_CACHE", __import__("tempfile").mkdtemp(prefix="dfeols-sha256-"))
 
 import pytest
 
