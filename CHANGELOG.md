@@ -43,10 +43,13 @@ break the API).
   row. `options["glm"]["lp_separated_rows"]` counts them. On the D13 RTA-pairs sample (8.35M
   rows, 837 chains) a standalone version dropped 23,574 rows in 10.5 min on 6 processes; the
   refit converged by the deviance rule and equalled fixest on the same rows (rel 2e-7).
-  It is the default: `separation="auto"` runs it wherever it applies and the group check
-  otherwise (Ted 2026-12-08: results as close to the MLE as possible). In dfeols at 6 workers
-  it took 13 min on that sample (the group check 3 s); `options["glm"]["separation"]` is the
-  mode used. This changes N (not b) of nested Poisson fits with such rows.
+  In dfeols at 6 workers it took 13 min on that sample (the group check 3 s). Opt-in:
+  `separation="lp"`, or `"auto"` for the LP wherever it applies and the group check otherwise;
+  `options["glm"]["separation"]` is the mode used. It changes N (not b) of fits with such rows.
+  The LP's time grows about as rows^2.5 per component (BACI products: 19k rows 21 s, 50k rows
+  400 s), so it doesn't scale to product-level panels (BYZ: ~158k rows a product). The default
+  stays `separation=True`, the group check (Ted 2026-12-08: it was "auto" from a9441f8 until
+  this was measured).
 - `dfeols.sunab(ds, formula, cohort, period, ref_p=-1, ref_c=None, agg="period")`: Sun and
   Abraham's (2021) event study, as fixest's `sunab()`. One `fit` with a dummy per cohort and
   relative period, made when a shard is read (`Plan.factor`, so every FE path, cluster and

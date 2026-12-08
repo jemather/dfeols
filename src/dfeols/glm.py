@@ -618,7 +618,7 @@ def fit_glm(
     tol: float = 1e-8,
     maxiter: int = 50,
     beta_tol: float | None = 1e-5,
-    separation: bool | str = "auto",
+    separation: bool | str = True,
     keep_sidecars: bool = False,
     halving: str = "auto",
     fixef: bool | str | os.PathLike = False,
@@ -665,14 +665,16 @@ def fit_glm(
         demeaning's: with fe_tol 1e-6, a converged fit's coefficients still move by 1e-6 to 1e-5
         a step (BACI, 2026-12-07). `options["glm"]["stopped_by"]` is "deviance" or
         "coefficients". None: the deviance rule only.
-    separation : {"auto", True, "lp", False}, default "auto"
+    separation : {True, "lp", "auto", False}, default True
         True: drop FE groups whose outcome never varies (and singleton groups) before fitting,
         as fixest and pyfixest do. "lp" (Poisson, every FE nested in the partition) also drops
         rows separated by a combination of FEs, which no single group shows, by an exact linear
         program per connected component of the FE graph (Correia, Guimaraes & Zylkin 2019), so N
         and the deviance are those of the MLE; b is the same. It costs one pass with an LP per
-        component (BACI RTA pairs, 8.35M rows: 13 min at 6 workers). "auto": "lp" where it
-        applies, else True. False: no check. `options["glm"]["separation"]` is the mode used and
+        component, and its time grows about as rows^2.5 per component (BACI products: 19k rows
+        21 s, 50k rows 400 s), so it suits small components (BACI RTA pairs, 8.35M rows in 837
+        chains: 13 min at 6 workers), not product-level panels. "auto": "lp" where it applies,
+        else True. False: no check. `options["glm"]["separation"]` is the mode used and
         `["lp_separated_rows"]` counts the LP's rows.
     keep_sidecars : bool, default False
         Keep the per-shard working-column files after the fit.
@@ -1081,7 +1083,7 @@ def _glm_call(formula, family, cluster, vcov, tol, maxiter, beta_tol, separation
     args = [repr(formula), repr(family)]
     for k, v, default in (("cluster", cluster, None), ("vcov", vcov, None), ("tol", tol, 1e-8),
                           ("maxiter", maxiter, 50), ("beta_tol", beta_tol, 1e-5),
-                          ("separation", separation, "auto"), ("halving", halving, "auto"),
+                          ("separation", separation, True), ("halving", halving, "auto"),
                           ("fixef", fixef, False)):  # fmt: skip
         if v != default:
             args.append(f"{k}={v!r}" if k != "fixef" or isinstance(v, bool) else "fixef=<path>")

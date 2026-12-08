@@ -544,32 +544,38 @@ def test_separation_lp_drops_fe_combination_rows(tmp_path):
 
 
 def test_separation_auto_is_lp_where_it_applies(tmp_path, caplog):
-    """The default separation="auto" runs the exact check for Poisson with every FE nested in
-    the partition (same fit as "lp"), and the group check otherwise. A coefficient-rule stop
-    after the exact check is logged as information, not as a warning."""
+    """separation="auto" runs the exact check for Poisson with every FE nested in the
+    partition (same fit as "lp"), and the group check otherwise; the default is the group
+    check. A coefficient-rule stop after the exact check is logged as information, not as a
+    warning."""
     df = _fe_separated_panel()
     ds = dfeols.prep(df, shard_dir=tmp_path / "sh", partition="p", fixed_effects=["pi", "pj"],
                      target_rows=2000)  # fmt: skip
-    r = dfeols.fit_glm(ds, "y ~ x | pi + pj", "poisson", workdir=tmp_path / "w", log_every=1e9)
+    r0 = dfeols.fit_glm(ds, "y ~ x | pi + pj", "poisson", workdir=tmp_path / "w0", log_every=1e9)
+    assert r0.options["glm"]["separation"] is True and r0.options["glm"]["lp_separated_rows"] is None
+    r = dfeols.fit_glm(ds, "y ~ x | pi + pj", "poisson", workdir=tmp_path / "w", log_every=1e9,
+                       separation="auto")  # fmt: skip
     g = r.options["glm"]
     assert g["separation"] == "lp" and g["lp_separated_rows"] == int(df["sep"].sum())
     assert r.N == len(df) - int(df["sep"].sum())
     with caplog.at_level("WARNING", logger="dfeols"):
         r1 = dfeols.fit_glm(ds, "y ~ x | pi + pj", "poisson", workdir=tmp_path / "w1", log_every=1e9,
-                            tol=1e-15, maxiter=40)  # fmt: skip
+                            tol=1e-15, maxiter=40, separation="auto")  # fmt: skip
     if r1.options["glm"]["stopped_by"] == "coefficients":
         assert "coefficient rule" not in caplog.text
     np.testing.assert_allclose(r1.coef(), r.coef(), rtol=1e-6)
     # an FE not nested in the partition: the group check only
     ds2 = dfeols.prep(df, shard_dir=tmp_path / "sh2", partition="p", fixed_effects=["pi", "t"],
                       target_rows=2000)  # fmt: skip
-    r2 = dfeols.fit_glm(ds2, "y ~ x | pi + t", "poisson", workdir=tmp_path / "w2", log_every=1e9)
+    r2 = dfeols.fit_glm(ds2, "y ~ x | pi + t", "poisson", workdir=tmp_path / "w2", log_every=1e9,
+                        separation="auto")  # fmt: skip
     assert r2.options["glm"]["separation"] is True and r2.options["glm"]["lp_separated_rows"] is None
     # the cloglog family: the group check only
     df3 = df.with_columns(yb=(pl.col("y") > 1).cast(pl.Float64))
     ds3 = dfeols.prep(df3, shard_dir=tmp_path / "sh3", partition="p", fixed_effects=["pi", "pj"],
                       target_rows=2000)  # fmt: skip
-    r3 = dfeols.fit_glm(ds3, "yb ~ x | pi + pj", "cloglog", workdir=tmp_path / "w3", log_every=1e9)
+    r3 = dfeols.fit_glm(ds3, "yb ~ x | pi + pj", "cloglog", workdir=tmp_path / "w3", log_every=1e9,
+                        separation="auto")  # fmt: skip
     assert r3.options["glm"]["separation"] is True
 
 
