@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import shutil
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -24,7 +25,15 @@ from . import iv as _iv
 from . import rowhash
 from .executors import Reduce, SerialExecutor, holds_pool
 from .formula import fe_components, parse
-from .linalg import absorbed, collinear_keep, reference_ss, solve_spd
+from .linalg import (
+    absorbed,
+    centered_ss,
+    centered_y,
+    collinear_keep,
+    merge_centered,
+    reference_ss,
+    solve_spd,
+)
 from .prep import Dataset
 from .progress import Progress, fmt_td, plural, warn_logged
 from .results import Result
@@ -740,8 +749,14 @@ def _references(plan: Plan, acc: dict) -> None:
         acc["ref"] = np.asarray(acc["raw_s2"], np.float64)
         acc["ref_y"] = np.asarray(acc["sum_wy2"], np.float64)
         return
+    if "ss_z" in acc:  # merged centered sums (linalg.merge_centered)
+        acc["ref"] = centered_ss(acc["ss_z"], len(acc["raw_s1"]))
+        acc["ref_y"] = centered_ss(acc["ss_y"], len(acc["sum_wy"]))
+        return
+    # a round-1 checkpoint from before the centered sums: the raw ones
     acc["ref"] = reference_ss(acc["raw_s1"], acc["raw_s2"], acc["sumw"])
     acc["ref_y"] = reference_ss(acc["sum_wy"], acc["sum_wy2"], acc["sumw"])
+
 
 
 def _zero_absorbed(plan: Plan, acc: dict, collin_tol: float) -> None:
@@ -979,7 +994,7 @@ def _tss(plan: Plan, acc: dict, m: int, collin_tol: float, cols=None) -> np.ndar
     (default the first m) picks other outcome-block columns: IV's endogenous regressors."""
     cols = np.arange(m) if cols is None else np.asarray(cols, np.int64)
     if not (plan.local_fes or plan.global_fes):
-        return acc["sum_wy2"][cols] - acc["sum_wy"][cols] ** 2 / acc["sumw"]
+        return centered_y(acc, cols)
     yy = np.diag(acc["YtY"])[cols].copy()
     # cells: Y~ is net of every FE; with slope-only local FEs the dummy block may be only the
     # hidden constant
@@ -1700,6 +1715,84 @@ def _save_influence(wd: Path, ds: Dataset, plan, sol, S, ys: list, N: int, G, df
                     str(ds.root), factor=c, N=N, G=G)  # fmt: skip
 
 
+# per thread: the run folders its fits hold (resolved paths; a fit inside a fit, as glm and
+# fixef make, may use its caller's folder) and one list of locks per fit call in progress
+_RUNS = threading.local()
+
+
+def _runs() -> tuple[set, list]:
+    if not hasattr(_RUNS, "held"):
+        _RUNS.held, _RUNS.stack = set(), []
+    return _RUNS.held, _RUNS.stack
+
+
+def _releases_run_locks(fn):
+    """Release the run-folder locks (_lock_run) a fit took, however it ends."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        held, stack = _runs()
+        mine: list = []
+        stack.append(mine)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            stack.pop()
+            for lk, key in reversed(mine):
+                held.discard(key)
+                lk.release()
+
+    return wrapper
+
+
+def _lock_run(wd: Path, explicit: bool, label: str) -> Path:
+    """Lock the fit's run folder for the rest of the call (lock.DirLock), so two fits never
+    share checkpoints, singleton masks or result.json, nor delete each other's. The default
+    folder (runs/<spec id>) leaves out options such as vcov, so a second fit of the same
+    model running at once gets a folder of its own (and cannot resume the first's round 1).
+
+    A holder refreshes its lock every RUN_LOCK_BEAT seconds and is taken for dead after
+    RUN_LOCK_STALE without one, so a job requeued after its node died resumes in its folder:
+    a lock that has missed a beat, or any lock on a `workdir` given explicitly, is waited on
+    until it is free or stale; an explicit workdir still held then raises LockedError."""
+    from .lock import DirLock, LockedError
+
+    held, stack = _runs()
+    key = str(wd.resolve())
+    if key in held:
+        return wd
+    lockfile = wd.parent / f"{wd.name}.lock"
+    deadline = time.time() + RUN_LOCK_STALE + RUN_LOCK_BEAT
+    while True:
+        lk = DirLock(wd, heartbeat=RUN_LOCK_BEAT, stale=RUN_LOCK_STALE, what="fit run folder")
+        try:
+            lk.acquire()
+            break
+        except LockedError:
+            try:
+                age = time.time() - lockfile.stat().st_mtime
+            except FileNotFoundError:
+                continue  # released just now
+            if (explicit or age > 1.5 * RUN_LOCK_BEAT) and time.time() < deadline:
+                time.sleep(min(RUN_LOCK_BEAT / 3, max(deadline - time.time(), 0.1)))
+                continue
+            if explicit:
+                raise
+            alt = wd.with_name(f"{wd.name}.{uuid.uuid4().hex[:8]}")
+            log.info("fit %s: %s is in use by another fit; this one runs in %s", label, wd, alt)
+            wd, explicit = alt, True  # a fresh folder: nobody else's to wait for
+            wd.mkdir(parents=True, exist_ok=True)
+            lockfile = wd.parent / f"{wd.name}.lock"
+            key = str(wd.resolve())
+    held.add(key)
+    stack[-1].append((lk, key))
+    return wd
+
+
+RUN_LOCK_BEAT, RUN_LOCK_STALE = 30.0, 90.0
+
+
+@_releases_run_locks
 def fit(
     ds: Dataset | str,
     formula: str,
@@ -1931,6 +2024,7 @@ def fit(
     )
     wd = Path(workdir) if workdir else ds.root / "runs" / spec_id
     wd.mkdir(parents=True, exist_ok=True)
+    wd = _lock_run(wd, bool(workdir), label or spec_id)
     plan = build_plan(
         ds,
         formula,
@@ -2125,6 +2219,8 @@ def fit(
             "sum_wy2": np.zeros(mY),
             "raw_s1": np.zeros(k_tot),
             "raw_s2": np.zeros(k_tot),
+            "ss_z": None,  # merged centered sums (linalg.merge_centered)
+            "ss_y": None,
             "n": 0,
             "rows_in": 0,
             "sumw": 0.0,
@@ -2174,6 +2270,8 @@ def fit(
                 acc["ZtZ"] += g
             for key in ("ZtY", "YtY", "sum_wy", "sum_wy2", "raw_s1", "raw_s2"):
                 acc[key] += r[key]
+            acc["ss_z"] = merge_centered(acc["ss_z"], r["sumw"], r["raw_s1"], r["raw_m2"])
+            acc["ss_y"] = merge_centered(acc["ss_y"], r["sumw"], r["sum_wy"], r["m2_wy"])
             acc["n"] += r["n"]
             acc["rows_in"] += r["rows_in"]
             for key, v in r.get("load", {}).items():

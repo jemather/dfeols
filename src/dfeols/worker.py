@@ -48,6 +48,7 @@ from numba import njit
 from .crossing import FAN_IN, sorted_unique
 from .demean import demean, densify, drop_singletons
 from .formula import Formula, Term
+from .linalg import shard_centered_ss
 from .rowhash import rowset
 
 # Sparse path: above this many crossing-FE levels a shard returns its Gram matrix sparse
@@ -829,6 +830,7 @@ def _round1_sparse(
     T["build"] = time.perf_counter() - t
     if raw is not None:
         raw["s1"], raw["s2"] = w @ X, w @ (X * X)
+        raw["m2"] = shard_centered_ss(w, X, raw["s1"])  # merge_centered: the stable scale
 
     t = time.perf_counter()
     m = Y.shape[1]
@@ -942,10 +944,12 @@ def _round1_sparse(
     zp = zpos[sel]
     if raw is not None:  # a 0/1 dummy's sum and sum of squares are both its weight
         sw = np.asarray(Dm.T @ w).ravel()
-        for key in ("s1", "s2"):
+        tw = float(w.sum())
+        dm2 = sw - sw * sw / tw if tw > 0 else np.zeros_like(sw)  # about the dummy's mean
+        for key, dv in (("s1", sw), ("s2", sw), ("m2", dm2)):
             v = np.zeros(k_tot)
             v[:k] = raw[key]
-            v[zp] = sw[sel]
+            v[zp] = dv[sel]
             raw[key] = v
     if sparse_out:
         # a dense k_tot^2 Gram per shard is too much to ship (450 MB at 7,500 levels);
@@ -1030,9 +1034,11 @@ def _round1(plan: Plan, shard_id: int, files: list[str], write_cache: bool):
         # raw sums for R2 when there are no fixed effects
         "sum_wy": (Y * w[:, None]).sum(0),
         "sum_wy2": (Y * Y * w[:, None]).sum(0),
+        "m2_wy": shard_centered_ss(w, Y, w @ Y),  # merge_centered: stable TSS and scale
         # each Z column's sums before the FEs: the collinearity test's scale
         "raw_s1": raw["s1"],
         "raw_s2": raw["s2"],
+        "raw_m2": raw["m2"],
         "fe_levels": [int(c.max()) + 1 if len(c) else 0 for c in local_codes],
         "global_present": gpresent,
         "converged": converged,
@@ -1078,6 +1084,7 @@ def _round1_dense(
     T["build"] = time.perf_counter() - t
     if raw is not None:  # before the FEs: the collinearity test's scale (_round1_sparse)
         raw["s1"], raw["s2"] = w @ Z, w @ (Z * Z)
+        raw["m2"] = shard_centered_ss(w, Z, raw["s1"])
 
     t = time.perf_counter()
     YZ0 = YZ = np.hstack([Y, Z])

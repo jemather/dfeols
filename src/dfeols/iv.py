@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy import linalg, stats
 
-from .linalg import collinear_keep, solve_spd
+from .linalg import centered_y, collinear_keep, solve_spd
 from .vcov import df_k, vcov_crv1, vcov_hetero, vcov_iid
 
 ESTIMATORS = ("2sls", "liml")
@@ -293,7 +293,7 @@ def first_stage(
             if "fs_tss" in acc
             else acc["YtY"][m + l, m + l]
             if plan.local_fes or acc.get("all_absorbed")
-            else acc["sum_wy2"][m + l] - acc["sum_wy"][m + l] ** 2 / acc["sumw"]
+            else centered_y(acc, [m + l])[0]
         )
         # Exact fit: the instruments span the endogenous regressor (e.g. time dummies by their
         # own differences in lpm_dthazard). Its residual variance is zero, so the F statistics

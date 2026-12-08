@@ -58,7 +58,7 @@ from . import influence as _influence
 from .crossing import sorted_unique
 from .executors import SerialExecutor
 from .formula import Formula, fe_components, parse
-from .linalg import absorbed, collinear_keep, reference_ss, solve_spd
+from .linalg import absorbed, centered_ss, collinear_keep, merge_centered, shard_centered_ss, solve_spd
 from .lock import DirLock, LockedError
 from .prep import Dataset
 from .progress import Progress, fmt_td
@@ -437,8 +437,9 @@ def demean_round1(
         "y_s2": w @ (Y * Y),
         "y_net": w @ (Yt * Yt),
     }
+    r["y_m2"] = shard_centered_ss(w, Y, r["y_s1"])  # linalg.merge_centered
     if raw:  # the dense dummy block's, likewise
-        r["z_s1"], r["z_s2"] = raw["s1"], raw["s2"]
+        r["z_s1"], r["z_s2"], r["z_m2"] = raw["s1"], raw["s2"], raw["m2"]
     cls = {}
     for c in clusters:
         codes = df[c["column"]].to_numpy().astype(np.int64)
@@ -1010,6 +1011,9 @@ def demean_once(
         for k in ("z_s1", "z_s2"):  # the dense dummy block, when there is one
             if k in acc:
                 acc[k] += r[k]
+        acc["ss_y"] = merge_centered(acc.get("ss_y"), r["sumw"], r["y_s1"], r["y_m2"])
+        if "z_s1" in acc:
+            acc["ss_z"] = merge_centered(acc.get("ss_z"), r["sumw"], r["z_s1"], r["z_m2"])
         for k, v in r["load"].items():
             if k == "created_missing":
                 for nm, c_ in v.items():
@@ -1086,7 +1090,7 @@ def demean_once(
     # each variable's centered sum of squares before the FEs (linalg.reference_ss): the scale
     # fit_model tests a column of the Gram against, so one the FEs absorb is dropped
     has_fe = bool(plan.local_fes or plan.global_fes)
-    ref_y = reference_ss(acc["y_s1"], acc["y_s2"], acc["sumw"]) if has_fe else None
+    ref_y = centered_ss(acc.get("ss_y"), len(names)) if has_fe else None
     if plan.crossing_iterate:
         if plan.local_fes:  # absorbed by the local FEs: rounding noise, zero CG column
             gone = absorbed(acc["y_net"], ref_y)
@@ -1124,7 +1128,7 @@ def demean_once(
 
         iter_cache_drop(plan.iter_token)  # this process's (serial)
     elif plan.global_fes:
-        zref = reference_ss(acc["z_s1"], acc["z_s2"], acc["sumw"]) if plan.local_fes else None
+        zref = centered_ss(acc.get("ss_z"), k_tot) if plan.local_fes else None
         keep = collinear_keep(acc["ZtZ"], 1e-9, ref_diag=zref)
         gamma, _ = solve_spd(acc["ZtZ"][np.ix_(keep, keep)], acc["ZtY"][keep])
         crossing = {"method": "dense", "dummies": int(k_tot), "kept": int(keep.sum())}

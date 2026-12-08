@@ -69,7 +69,7 @@ Small-sample corrections follow fixest/pyfixest (`vcov.py`).
 | FEs nested in the partition key ("local") | demeaned inside shards (`demean.py`) |
 | one local FE | exact, one pass |
 | two local FEs | exact Schur-complement solve per connected component (dense Cholesky, LAPACK); 37× faster than alternating projections on the influencer `shape` spec |
-| three or more local FEs | iterated (pyfixest's compiled alternating projections; NumPy fallback) |
+| three or more local FEs (or two whose exact solve falls back) | iterated: fixest's algorithm in coefficient space (`demean_fx.py`, the default since 0.9.0). `DFEOLS_DEMEAN=pyfixest` selects the earlier row-space alternating projections (pyfixest's compiled core; NumPy fallback), kept for comparison |
 | crossing FEs | dummies. With exactly one local FE they never materialize: cross-products come from per-level sums (`D'W Q D = D'WD − C'diag(1/W_a)C`), and the vcov uses Frisch–Waugh–Lovell on the reported coefficients. This makes T=1000 feasible, and takes FEs of any size the coordinator can solve densely (above `SPARSE_GRAM_LEVELS`=2000 levels shards return their Gram matrix sparse). Without one local FE, dense dummy columns, up to `max_dummy_levels` (2000) |
 
 ### Robustness
@@ -154,7 +154,8 @@ Small-sample corrections follow fixest/pyfixest (`vcov.py`).
 | `synth/` | DGPs and the chunked generator |
 | `site.py` | TOML site profiles |
 | `formula.py` | parser, pyfixest translation |
-| `demean.py` | one-way exact, two-way Schur, alternating-projections fallback |
+| `demean.py` | one-way exact, two-way Schur; dispatch to the iterated demeaners |
+| `demean_fx.py` | fixest's coefficient-space iteration (default for three or more local FEs) |
 | `executors.py` | Serial and Dask executors |
 | `results.py`, `vcov.py`, `linalg.py`, `validate.py` | results object, small-sample rules, collinearity, recovery checks |
 

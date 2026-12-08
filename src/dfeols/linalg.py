@@ -129,6 +129,49 @@ def reference_ss(s1: np.ndarray, s2: np.ndarray, sumw: float) -> np.ndarray:
     return np.maximum(s2 - s1 * s1 / sumw, 0.0)
 
 
+def shard_centered_ss(w: np.ndarray, X: np.ndarray, s1: np.ndarray) -> np.ndarray:
+    """Each column of X's weighted sum of squares about its weighted mean on this shard (two
+    passes: the mean first), for merge_centered. s1 = w @ X."""
+    sw = float(w.sum())
+    if not sw > 0 or X.shape[1] == 0:
+        return np.zeros(X.shape[1])
+    return w @ ((X - np.asarray(s1, np.float64) / sw) ** 2)
+
+
+def merge_centered(state: dict | None, sumw: float, s1: np.ndarray, m2: np.ndarray) -> dict | None:
+    """Merge one shard's weight, weighted sums s1 and centered sums of squares m2 (as
+    shard_centered_ss) into `state` ({"w", "mean", "m2"}; None to start), by the pairwise
+    update of Chan, Golub and LeVeque: the shard's mean's distance from the running mean
+    enters as a difference of means, so no large raw moments are subtracted. reference_ss
+    from raw sums loses every digit of a column whose mean is large next to its spread
+    (x + 1e9 with x 0/1 came out constant and was dropped as collinear)."""
+    if not sumw > 0:
+        return state
+    s1 = np.asarray(s1, np.float64)
+    mean_b = s1 / sumw
+    m2 = np.asarray(m2, np.float64)
+    if state is None:
+        return {"w": float(sumw), "mean": mean_b.copy(), "m2": m2.copy()}
+    wa = state["w"]
+    tot = wa + sumw
+    d = mean_b - state["mean"]
+    return {"w": tot, "mean": state["mean"] + d * (sumw / tot), "m2": state["m2"] + m2 + d * d * (wa * sumw / tot)}
+
+
+def centered_ss(state: dict | None, k: int) -> np.ndarray:
+    """The merged centered sums of squares (merge_centered) as reference_ss returns them."""
+    return np.zeros(k) if state is None else np.maximum(state["m2"], 0.0)
+
+
+def centered_y(acc: dict, cols) -> np.ndarray:
+    """A fit accumulator's outcome-block columns' weighted sums of squares about their means,
+    before any FE: the merged centered sums (acc["ss_y"], merge_centered), else (a round-1
+    checkpoint from before them) from the raw sums."""
+    if "ss_y" in acc:
+        return centered_ss(acc["ss_y"], len(acc["sum_wy"]))[cols]
+    return acc["sum_wy2"][cols] - acc["sum_wy"][cols] ** 2 / acc["sumw"]
+
+
 def absorbed(net_ss: np.ndarray, ref: np.ndarray, tol: float = 1e-9) -> np.ndarray:
     """Columns whose sum of squares net of the FEs (net_ss) is at most tol of their centered
     sum of squares before them (ref): absorbed by the FEs, as collinear_keep tests them."""
