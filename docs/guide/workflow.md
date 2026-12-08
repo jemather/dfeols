@@ -21,9 +21,11 @@ Edit the profile in that file:
 - `scratch`: a shared filesystem every node can see
 - `[worker]` cores, memory, walltime and `max_workers`
 
-Smaller, shorter worker jobs start sooner on a busy queue. Workers are released only after
-`idle_minutes` (default 15) with nothing to do, so a pause between fits doesn't hand back
-workers that waited in the queue. While `fit`, `fit_glm`, `lpm_dthazard` or `prep` runs, the
+Smaller, shorter worker jobs start sooner on a busy queue. An idle worker is released only
+after about as long as a replacement would wait in the queue: 1.25 x the queue waits seen,
+at least `idle_minutes` (default 15) and at most `keep_cap_minutes` (default 60), so a pause
+between fits doesn't hand back workers that waited in the queue. While a fit runs, a worker
+job still waiting in the queue is never withdrawn (`keep_with_queue`, default on). While `fit`, `fit_glm`, `lpm_dthazard` or `prep` runs, the
 pool keeps the size its busiest pass wanted, however long one pass's last shards take: idle
 workers are released only `idle_minutes` after the call returns. Around several calls in a
 row, `with ex.keep_pool():` does the same, and counts the work as lasting, so workers about to

@@ -9,6 +9,15 @@ break the API).
 
 ### Added
 
+- Worker pool: idle workers are kept about as long as a replacement would wait in the queue,
+  1.25 x the measured queue wait (replace-ahead's), between `idle_minutes` and
+  `keep_cap_minutes` (default 60), instead of a fixed `idle_minutes`; and while a fit holds the
+  pool, a worker job still waiting in the queue is never withdrawn, only connected idle workers
+  are released (`cluster._pool_keep`, `[worker] keep_with_queue`, default on). Dask withdraws
+  queued jobs first whenever its target falls below the plan: on OSCER on 2026-12-07 ~480
+  queued workers were withdrawn mid-fit after 15-145 min in the queue (median 44) as
+  replace-ahead's extra rose and fell, and asked for again. OSCER bills CPUs only and a user
+  far over their share gains no priority by releasing an idle worker (Ted, 2026-12-08).
 - `fit_glm(record=True)`: an estimation record, as `fit` writes (`<workdir>/result.estrec.json`;
   `publication`, `redact`, `record_level`, `purpose` as in `fit`). Profiles glm/0.1 and
   inference/0.1: distribution and link, deviance, log-likelihood (Poisson: the saturated

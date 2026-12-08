@@ -396,6 +396,10 @@ def executor(
                            quick_wait=60 * float(w.get("quick_wait_minutes", 3)))
         if w.get("io_ceiling", True):
             _pool_ceiling(cl, w)
+        if w.get("keep_with_queue", True):
+            _pool_keep(cl, interval, floor=60 * float(w.get("idle_minutes", 15)),
+                       cap=60 * float(w.get("keep_cap_minutes", 60)),
+                       prior_wait=60 * float(w.get("queue_wait_minutes", 30)))
     client = Client(cl)
     if p.scheduler == "slurm":
         _replace_lost_jobs(cl, w["max_workers"])
@@ -925,6 +929,83 @@ def _pool_hold(cl) -> PoolHold | None:
     ad.safe_target = safe_target
     cl.dfeols_pool_hold = hold
     return hold
+
+
+def keep_seconds(waits: list[float], prior: float, pending: float, floor: float, cap: float) -> float:
+    """How long an idle worker is kept before adaptive scaling releases it: 1.25 x the queue
+    wait a replacement would face (`queue_wait`), at least `floor` (idle_minutes) and at most
+    `cap` (keep_cap_minutes). Ted 2026-12-08: on OSCER only CPUs are billed and a user far over
+    their share gains no priority from handing back an idle worker, while its replacement
+    waits 45 min or more, so keep it about as long as a new one would take to come."""
+    return max(floor, min(1.25 * queue_wait(waits, prior, pending), cap))
+
+
+def _pool_keep(cl, interval: float, floor: float, cap: float, prior_wait: float,
+               clock=time.time) -> dict | None:
+    """Wrap adaptive scaling's scale-down (`recommendations`) so that
+
+    - an idle worker is released only after `keep_seconds` (its wait_count follows the
+      measured queue waits, which replace-ahead records), and
+    - while a fit holds the pool (PoolHold active), a worker job still waiting in the queue is
+      never withdrawn: only connected idle workers are released.
+
+    Dask withdraws queued jobs first when its target falls below the plan (OSCER 2026-12-07:
+    ~480 queued workers withdrawn mid-fit after 15-145 min in the queue, then asked for again,
+    as replace-ahead's extra rose and fell). A queued job costs no usage; one that starts
+    when no longer needed is idle and released after the keep time like any other."""
+    ad = getattr(cl, "_adaptive", None)
+    if ad is None or not hasattr(ad, "recommendations"):
+        return None
+    orig = ad.recommendations
+    st = {"keep": floor, "said": None}
+
+    def keep_now() -> float:
+        ra = getattr(cl, "dfeols_replace_ahead", None)
+        if not ra:
+            return floor
+        now = clock()
+        waiting = [now - t for x, t in ra.get("planned", {}).items() if x not in ra.get("seen", {})]
+        return keep_seconds(ra.get("waits", []), prior_wait, max(waiting, default=0.0), floor, cap)
+
+    async def recommendations(target: int) -> dict:
+        try:
+            keep = keep_now()
+            ad.wait_count = max(int(math.ceil(keep / interval)), 1)
+            if st["said"] is None or abs(keep - st["said"]) >= 300:
+                (log.info if st["said"] is None or keep > st["said"] else log.debug)(
+                    "cluster: idle workers are kept %.0f min (1.25 x the queue wait, %.0f-%.0f min)",
+                    keep / 60, floor / 60, cap / 60)
+                st["said"] = keep
+            st["keep"] = keep
+            hold = getattr(cl, "dfeols_pool_hold", None)
+            if hold is None or not hold.active or target >= len(ad.plan):
+                return await orig(target)
+            if len(ad.plan) != len(ad.requested) and getattr(ad, "cluster", None) is not None:
+                await ad.cluster  # as Adaptive.recommendations: plan and requested in sync first
+            plan, observed = ad.plan, ad.observed
+            if target >= len(plan):
+                return await orig(target)
+            # target < plan while a fit runs: close connected idle workers only, never queued jobs
+            n = len(plan) - target
+            connected = set(observed) & set(plan)
+            to_close = set(await ad.workers_to_close(target=max(len(connected) - n, 0))) if connected else set()
+            to_close &= connected
+            firm = set()
+            for x in to_close:
+                ad.close_counts[x] += 1
+                if ad.close_counts[x] >= ad.wait_count:
+                    firm.add(x)
+            for k in list(ad.close_counts):
+                if k in firm or k not in to_close:
+                    del ad.close_counts[k]
+            return {"status": "down", "workers": list(firm)} if firm else {"status": "same"}
+        except Exception as e:  # noqa: BLE001 (never stop adaptive scaling)
+            log.warning("cluster: keeping queued and idle workers failed: %r", e)
+            return await orig(target)
+
+    ad.recommendations = recommendations
+    cl.dfeols_pool_keep = st
+    return st
 
 
 def _progress_passes() -> dict | None:

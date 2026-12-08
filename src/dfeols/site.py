@@ -103,6 +103,12 @@ DEFAULTS = {
         # and slow connections and failed H L2 (OSCER, 2026-11-20)
         "allowed_failures": None,
         "queue_wait_minutes": 30,  # the queue wait assumed until a worker job's own wait is seen
+        # keep an idle worker 1.25 x the queue wait a replacement faces, between idle_minutes and
+        # keep_cap_minutes, and while a fit runs never withdraw a worker job still in the queue
+        # (cluster._pool_keep). OSCER bills CPUs only and a user far over their share gains no
+        # priority by releasing; replacements wait 45+ min (Ted, 2026-12-08)
+        "keep_with_queue": True,
+        "keep_cap_minutes": 60,
         # a soft ceiling on the pool once more workers stop adding rows/s (cluster.PoolCeiling):
         # when a pool at least io_ceiling_larger bigger gained under io_ceiling_gain rows/s in the
         # same pass type, workers retiring above the smaller pool aren't replaced. D11 H on OSCER:
@@ -179,6 +185,8 @@ idle_minutes = 15              # release a worker only after this long with noth
 start_minutes = 10             # a worker job's Dask process may take this long to reach the scheduler
 replace_ahead = true           # ask for replacements before workers retire, by the queue waits seen
 queue_wait_minutes = 30        # the queue wait assumed until one is seen
+keep_with_queue = true         # keep idle workers 1.25 x the queue wait (idle_minutes to keep_cap_minutes); never withdraw queued ones mid-fit
+keep_cap_minutes = 60          # the longest an idle worker is kept
 # replace_ahead_max = 4        # most replacements asked for ahead at once (default 10% of max_workers, at least 1)
 quick_wait_minutes = 3         # none asked for ahead while the last 2 queue waits were within this
 # retire_spread_minutes = 60    # workers retire over this x 2 before their lifetime (default 10% of it)
