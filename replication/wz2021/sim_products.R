@@ -14,6 +14,8 @@
 # Per replication: pooled FE-PPML b with CRV1 SEs by pair-product and by pair, and the
 # split-panel jackknife (W&Z eq. 14 / their sim code: 2 b - mean of the 4 fits on exporter half x
 # importer half, halves i <= N/2 and j <= N/2), and their analytical correction (wz_analytic).
+# With --analytic 1 also W&Z's bias-corrected variance (eq. 13, wz_var.R, exporter i^k, importer
+# j^k, cluster pair-product): se_corr, reported with b, the jackknife and the analytical b.
 # Variant B (--xcommon 1 --zshare s): x_ijt the same for every product, driven by country-year
 # parts shared by the products' FEs; share s of the error's variance a pair part common to all
 # products.
@@ -25,6 +27,7 @@ suppressPackageStartupMessages({
   library(fixest)
   library(jsonlite)
 })
+source(file.path(dirname(sub("--file=", "", grep("--file=", commandArgs(FALSE), value = TRUE))), "wz_var.R"))
 
 args <- commandArgs(trailingOnly = TRUE)
 opt <- list(dgp = "2", N = "50", T = "5", P = "1", reps = "100", seed = "1", out = "", threads = "4",
@@ -176,10 +179,17 @@ for (r in seq_len(reps)) {
         bj <- 2 * b - mean(sub)
       }
       ba <- if (an) b - wz_analytic(d, f, N) else NA_real_
+      sc <- NA_real_
+      if (an) {
+        xt <- demean(d$x, d[, .(ikt = paste(i, k, t), jkt = paste(j, k, t), ijk = paste(i, j, k))],
+                     weights = fitted(f), tol = 1e-10)[, 1]
+        sc <- wz_var(d$y, fitted(f), xt, ((d$k - 1) * N + d$i) * N + d$j, (d$k - 1) * N + d$i,
+                     (d$k - 1) * N + d$j, d$t, group = d$k, ginv = ginv_chol)$se
+      }
       rows[[length(rows) + 1]] <- list(rep = r, dgp = dgp, N = N, T = TT, P = P, n = nobs(f),
                                        xcommon = xcommon, zshare = zshare,
                                        b = b, se_pairprod = se_pp, se_pair = se_p, b_jack = bj,
-                                       b_analytic = ba,
+                                       b_analytic = ba, se_corr = sc,
                                        iter = f$iterations)
     }
   }
@@ -200,7 +210,12 @@ summ <- res[, {
        an_bias100 = 100 * mean(b_analytic - 1, na.rm = TRUE),
        an_se_sd = mean(se_pairprod) / sd(b_analytic, na.rm = TRUE),
        an_cover = mean(abs(b_analytic - 1) <= 1.96 * se_pairprod, na.rm = TRUE),
-       an_cover_pair = mean(abs(b_analytic - 1) <= 1.96 * se_pair, na.rm = TRUE))
+       an_cover_pair = mean(abs(b_analytic - 1) <= 1.96 * se_pair, na.rm = TRUE),
+       cse_sd = mean(se_corr) / sd_b,
+       cover_cse = mean(abs(b - 1) <= 1.96 * se_corr),
+       jack_cover_cse = mean(abs(b_jack - 1) <= 1.96 * se_corr, na.rm = TRUE),
+       an_cse_sd = mean(se_corr) / sd(b_analytic, na.rm = TRUE),
+       an_cover_cse = mean(abs(b_analytic - 1) <= 1.96 * se_corr, na.rm = TRUE))
 }, by = .(dgp, N, T, P, xcommon, zshare)]
 print(summ, digits = 3)
 if (nzchar(opt$out)) {
