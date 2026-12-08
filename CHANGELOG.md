@@ -22,8 +22,10 @@ break the API).
   the deviance changes by less than max(100 * tol, 1e-6). Rows separated by a combination of
   FEs (which no all-zero group shows) make the deviance creep down for ever while b is settled:
   the D13 RTA-pairs PPML fits stopped unconverged at 50 iterations with the deviance falling
-  ~2e-8 a step, and their b equalled the fit without those rows to 4 digits. A warning names
-  the case; `options["glm"]["stopped_by"]` is "deviance" or "coefficients", `coef_changes`
+  ~2e-8 a step, and their b equalled the fit without those rows to 4 digits. It also ends
+  fits that merely converge slowly (BACI all pairs at 18 iterations instead of 21, b within
+  1e-6 relative). A warning names separation="lp" as the check (information only when that
+  check ran); `options["glm"]["stopped_by"]` is "deviance" or "coefficients", `coef_changes`
   the per-iteration moves. `beta_tol=None`: the deviance rule only.
 - `fit_glm(separation="lp")` (Poisson, every FE nested in the partition): also drops the rows
   separated by a combination of FEs, by an exact LP per connected component of the FE graph in
@@ -32,6 +34,10 @@ break the API).
   row. `options["glm"]["lp_separated_rows"]` counts them. On the D13 RTA-pairs sample (8.35M
   rows, 837 chains) a standalone version dropped 23,574 rows in 10.5 min on 6 processes; the
   refit converged by the deviance rule and equalled fixest on the same rows (rel 2e-7).
+  It is the default: `separation="auto"` runs it wherever it applies and the group check
+  otherwise (Ted 2026-12-08: results as close to the MLE as possible). In dfeols at 6 workers
+  it took 13 min on that sample (the group check 3 s); `options["glm"]["separation"]` is the
+  mode used. This changes N (not b) of nested Poisson fits with such rows.
 - `dfeols.sunab(ds, formula, cohort, period, ref_p=-1, ref_c=None, agg="period")`: Sun and
   Abraham's (2021) event study, as fixest's `sunab()`. One `fit` with a dummy per cohort and
   relative period, made when a shard is read (`Plan.factor`, so every FE path, cluster and

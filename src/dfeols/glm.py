@@ -618,7 +618,7 @@ def fit_glm(
     tol: float = 1e-8,
     maxiter: int = 50,
     beta_tol: float | None = 1e-5,
-    separation: bool | str = True,
+    separation: bool | str = "auto",
     keep_sidecars: bool = False,
     halving: str = "auto",
     fixef: bool | str | os.PathLike = False,
@@ -657,18 +657,23 @@ def fit_glm(
     beta_tol : float or None, default 1e-5
         Also converged when, for 3 full IRLS steps in a row, no coefficient moves by more than
         beta_tol * (1 + |b|) and the deviance changes by less than max(100 * tol, 1e-6). This
-        ends fits whose deviance keeps creeping down because some rows are separated by a
-        combination of FEs that the all-zero-group check misses (their FEs run to -inf; b
-        settles; separation="lp" drops them instead). A warning names the case. The scale is the
+        ends fits whose deviance keeps creeping down while b has settled: slow convergence of the
+        FE part, or rows separated by a combination of FEs that the all-zero-group check misses
+        (their FEs run to -inf; separation="lp" drops them). On BACI the stopped b was within
+        1e-6 (relative) of the deviance-converged one. Logged as information after the exact
+        check, as a warning naming that check otherwise. The scale is the
         demeaning's: with fe_tol 1e-6, a converged fit's coefficients still move by 1e-6 to 1e-5
         a step (BACI, 2026-12-07). `options["glm"]["stopped_by"]` is "deviance" or
         "coefficients". None: the deviance rule only.
-    separation : bool or "lp", default True
-        Drop FE groups whose outcome never varies before fitting. "lp" (Poisson, every FE nested
-        in the partition) also drops rows separated by a combination of FEs, which no single
-        group shows, by an exact linear program per connected component of the FE graph
-        (Correia, Guimaraes & Zylkin 2019): without it such fits converge only by the
-        coefficient rule (beta_tol). `options["glm"]["lp_separated_rows"]` counts them.
+    separation : {"auto", True, "lp", False}, default "auto"
+        True: drop FE groups whose outcome never varies (and singleton groups) before fitting,
+        as fixest and pyfixest do. "lp" (Poisson, every FE nested in the partition) also drops
+        rows separated by a combination of FEs, which no single group shows, by an exact linear
+        program per connected component of the FE graph (Correia, Guimaraes & Zylkin 2019), so N
+        and the deviance are those of the MLE; b is the same. It costs one pass with an LP per
+        component (BACI RTA pairs, 8.35M rows: 13 min at 6 workers). "auto": "lp" where it
+        applies, else True. False: no check. `options["glm"]["separation"]` is the mode used and
+        `["lp_separated_rows"]` counts the LP's rows.
     keep_sidecars : bool, default False
         Keep the per-shard working-column files after the fit.
     halving : {"auto", "block", "global"}, default "auto"
@@ -768,8 +773,11 @@ def fit_glm(
     local = [ds.fes[t.base]["column"] for t in f.fe_terms if ds.fes[t.base].get("nested_in_partition")]
     local = list(dict.fromkeys(local)) if separation and _LOCAL_SEPARATION else []
     glob = [c for c in dict.fromkeys(fes) if c not in local]
-    if separation not in (True, False, "lp"):
-        raise ValueError(f"separation must be True, False or 'lp', got {separation!r}")
+    if separation not in ("auto", True, False, "lp"):
+        raise ValueError(f"separation must be 'auto', True, False or 'lp', got {separation!r}")
+    separation_arg = separation
+    if separation == "auto":  # the exact check wherever it applies
+        separation = "lp" if family == "poisson" and local and not glob else True
     lp_dir = None
     if separation == "lp":
         if family != "poisson":
@@ -929,12 +937,15 @@ def fit_glm(
             break
         if b_streak >= _BETA_STREAK:
             converged, stopped_by = True, "coefficients"
-            log.warning(
-                "fit_glm %s: stopped at iteration %d: the coefficients moved by at most %.1e (beta_tol "
-                "%g) for %d steps while the deviance still changes by %.1e (tol %g). Usually rows "
-                "separated by a combination of FEs, which the all-zero-group check does not drop: "
-                "their fitted means head to 0 and their FEs to -inf, the coefficients do not move. "
-                "N counts those rows.", label, it, db, beta_tol, _BETA_STREAK, rel, tol)  # fmt: skip
+            msg = (f"fit_glm {label}: stopped at iteration {it} by the coefficient rule: the coefficients "
+                   f"moved by at most {db:.1e} (beta_tol {beta_tol:g}) for {_BETA_STREAK} steps; the deviance "
+                   f"still changes by {rel:.1e} a step (tol {tol:g})")  # fmt: skip
+            if lp_dir:  # separation by FE combinations was ruled out: just slow convergence
+                log.info("%s.", msg)
+            else:
+                log.warning("%s. The deviance is still changing; separation='lp' (Poisson, every FE nested "
+                            "in the partition) checks for rows separated by a combination of FEs, which "
+                            "can cause this and which N then counts.", msg)  # fmt: skip
             break
         dev_prev = dev
     if not converged:
@@ -986,7 +997,7 @@ def fit_glm(
         "separation_passes": passes,
         "seconds": round(time.time() - t0, 2),
     }
-    call = _glm_call(formula, family, cluster, vcov, tol, maxiter, beta_tol, separation, halving, fixef,
+    call = _glm_call(formula, family, cluster, vcov, tol, maxiter, beta_tol, separation_arg, halving, fixef,
                      fit_kw)  # fmt: skip
     r.run = dict(r.run or {}, call=call)
     if record:
@@ -1070,7 +1081,7 @@ def _glm_call(formula, family, cluster, vcov, tol, maxiter, beta_tol, separation
     args = [repr(formula), repr(family)]
     for k, v, default in (("cluster", cluster, None), ("vcov", vcov, None), ("tol", tol, 1e-8),
                           ("maxiter", maxiter, 50), ("beta_tol", beta_tol, 1e-5),
-                          ("separation", separation, True), ("halving", halving, "auto"),
+                          ("separation", separation, "auto"), ("halving", halving, "auto"),
                           ("fixef", fixef, False)):  # fmt: skip
         if v != default:
             args.append(f"{k}={v!r}" if k != "fixef" or isinstance(v, bool) else "fixef=<path>")
