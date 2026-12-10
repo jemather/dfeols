@@ -2453,6 +2453,7 @@ class Manager:
         raise ValueError(f"unknown request type {t!r}")
 
     def fit(self, req: dict) -> dict:
+        from estrec import read as ef_read
         from estrec import write as ef_write
 
         n = len(self.models) + 1
@@ -2502,12 +2503,13 @@ class Manager:
         for y in res.outcomes:
             rec = session_record(res, y)
             name = "result.estrec.json" if len(res.outcomes) == 1 else f"result.{y}.estrec.json"
-            rec = ef_write(
+            ef_write(
                 rec,
                 wd / name,
                 by={"name": "dfeols", "version": _version()},
                 level=_record_level(None, self.executor),
             )
+            rec = ef_read(wd / name, nonfinite="string")  # estrec 0.2's write returns None
             recs[y] = {"id": rec["meta"]["id"], "path": str((wd / name).relative_to(self.dir))}
         entry = {
             "n": n,
@@ -3183,7 +3185,8 @@ def _write_session_collection(
         producer={"name": "dfeols", "version": _version()},
         level=level,
     )
-    return ef.write_collection(coll, path, by={"name": "dfeols", "version": _version()})
+    ef.write_collection(coll, path, by={"name": "dfeols", "version": _version()})
+    return ef.read_collection(path, nonfinite="string")  # estrec 0.2's write returns None
 
 
 def _rewrite_collection(sdir: Path, state: dict, status: str) -> None:

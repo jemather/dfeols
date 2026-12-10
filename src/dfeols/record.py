@@ -1504,7 +1504,9 @@ def write_estimation(
     first_error = None
     while True:
         try:
-            return ef.write(
+            # estrec's write returns None from 0.2 (0.1 returned the record): read the file
+            # back, so this returns the record as written with either
+            ef.write(
                 rec,
                 path,
                 digest=digest,
@@ -1514,6 +1516,7 @@ def write_estimation(
                 level=record_level(level),
                 purpose=purpose,
             )
+            return ef.read(path, nonfinite="string")
         except ef.EstimationError as e:
             if "byte limit" not in str(e) or (step := _trim_record(rec, spill_large)) is None:
                 raise
@@ -1786,4 +1789,5 @@ def write_collection(
     if redact and (session is not None or provenance is not None):
         shell = ef.redact_collection({**coll, "members": []}, by=by)
         coll = {**shell, "members": coll["members"]}
-    return ef.write_collection(coll, path, members=members, by=by)
+    ef.write_collection(coll, path, members=members, by=by)
+    return ef.read_collection(path, nonfinite="string")  # estrec 0.2's write returns None
