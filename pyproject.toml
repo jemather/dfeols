@@ -45,8 +45,9 @@ dependencies = [
   "numba>=0.58",
   "psutil>=5.9",
   # estimation records (reader, writer, validator, schemas). Capped below the next minor
-  # version: estrec is pre-1.0, so a minor release may change the format.
-  "estrec>=0.1,<0.2",
+  # version but one: estrec is pre-1.0, so a minor release may change the format; dfeols
+  # works with 0.1 and 0.2 (0.2's write returns None, and dfeols reads back what it wrote).
+  "estrec>=0.1,<0.3",
   "tomli>=2.0; python_version < '3.11'",
 ]
 
