@@ -150,6 +150,18 @@ def _memory_bytes(mem: str) -> int:
     return int(parse_bytes(mem))
 
 
+def local_worker_env(cores, memory: str) -> dict[str, str]:
+    """Environment of a local cluster's worker processes: the thread counts and Polars memory
+    budget a batch-system worker gets from _env_lines. Set in each worker (Nanny env), not
+    inherited from the coordinator's: on one 256 GB node (36695563) 16 local workers took the job's
+    POLARS_MAX_THREADS=64 and the node's RAM as their Polars budget, and D5 price's prep encode
+    (one ~32M-row file a task) went over their 15.6 GB in a minute. A Polars partitioned sink
+    of 15M rows peaked at 0.5 GB on 4 threads, 2.0 GB on 64 (valiant, 2026-12-13)."""
+    env = {v: "1" if v in TASK_THREAD_VARS else str(int(cores)) for v in THREAD_VARS}
+    env["POLARS_OVERRIDE_TOTAL_MEMORY_MB"] = str(int(_memory_bytes(memory) * 0.9 / 2**20))
+    return env
+
+
 def _env_lines(p: Profile, cores: int, memory: str | None = None, worker: bool = False) -> list[str]:
     # a worker runs several tasks at once, a thread each: BLAS and OpenMP get one thread per
     # task (no oversubscription); Polars and Rayon share one pool of the job's cores
@@ -258,14 +270,13 @@ def make_cluster(p: Profile, log_directory: str | None = None):
     if p.scheduler == "local":
         from distributed import LocalCluster
 
-        for v in THREAD_VARS:  # workers inherit the parent's environment
-            os.environ.setdefault(v, "1" if v in TASK_THREAD_VARS else str(w["cores"]))
         return LocalCluster(
             n_workers=0,
             threads_per_worker=int(w["cores"]),
             processes=True,
             dashboard_address=None,
             resources={"MEMORY": _memory_bytes(w["memory"])},
+            env=local_worker_env(w["cores"], w["memory"]),
         )
 
     import dask_jobqueue
