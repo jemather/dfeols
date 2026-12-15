@@ -227,3 +227,30 @@ def test_fit_pcg_equals_iterate(tmp_path):
     b = dfeols.fit(ds, "y ~ x | worker + firm + year", vcov="hetero", fe_method="iterate")
     np.testing.assert_allclose(a.coef(), b.coef(), rtol=1e-10)
     np.testing.assert_allclose(np.diag(a.vcov()), np.diag(b.vcov()), rtol=1e-8)
+
+
+def test_schur_pcg_nearly_absorbed_column():
+    """A column the FEs nearly absorb (its Schur right-hand side all cancellation) converges at
+    the rounding level, as crossing CG does, instead of stalling and falling back to
+    alternating projections. The rectifier's columns (glm._ir_separation) are such: weights 1
+    and 1e4, and after two deferred corrections u is almost in the FEs' span. Without the
+    scale, the second correction's PCG stalled on every seed (relative residual 2e-11 to 0.2)."""
+    for seed in range(3):
+        rng = np.random.default_rng(seed)
+        n, L = 3000, 200
+        fes = [rng.integers(0, L, n), rng.integers(0, L, n), rng.integers(0, L + 30, n)]
+        dense = [dm.densify(c) for c in fes]
+        zero = rng.uniform(size=n) < 0.5
+        x = rng.normal(size=n)
+        w = np.where(zero, 1.0, 1e4)
+        u = np.where(zero, -1.0, 0.0)
+        for _ in range(3):
+            Z = np.column_stack([u, x])
+            sc = np.sqrt((w @ (Z * Z)) / w.sum())
+            info = {}
+            out, ok = dm.schur_pcg(Z / sc, dense, w, 1e-12, info=info)
+            assert ok and info["steps"] < dm.PCG_STALL, (seed, info)
+            assert dm.accuracy_check(out, Z / sc, dense, w).max() < dm.CHECK_TOL
+            ut, xt = out[:, 0] * sc[0], out[:, 1] * sc[1]
+            uh = u - (ut - xt * ((xt * w) @ ut / ((xt * w) @ xt)))
+            u = np.where(zero, u, u - uh)  # a deferred correction on the weighted rows

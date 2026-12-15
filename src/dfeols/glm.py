@@ -76,7 +76,14 @@ Z, W, ETA, XB = "_glm_z", "_glm_w", "_glm_eta", "_glm_xb"
 # 1e-6-1e-8; plain large K (no correction) went wrong silently at 87k rows (K 1e12: none found)
 IR_UC, IR_UR, IR_W = "_ir_uc", "_ir_ur", "_ir_w"
 IR_K = 1e4
-IR_EPS = 1e-7
+# eps drives the iteration only; rows are classified by tau, and a step ends the run once every
+# y = 0 row is decided (|u^| < delta or u^ < -tau) with the separated count unchanged. On BACI
+# (D13 jb_rta chains 0-2) non-separated rows settle at 1-2.4 x eps, not at 0, and separated
+# ones at 0.4 and below (u starts at -1): eps 1e-7 as the classifier flagged 3 rows a chain that
+# an exact LP (and each row's own LP) shows are not separated
+IR_EPS = 1e-8
+IR_TAU = 1e-4
+IR_DELTA = 1e-6
 IR_MARGIN = 1e-2
 IR_MAXCORR = 50  # deferred corrections in a row before giving up
 IR_MAXSTEPS = 500
@@ -581,7 +588,7 @@ def _ir_separation(ds, executor, prog, spec_of, base_spec, zf_rhs, y, wd, label,
          prog, "ir_init", "rectifier: working columns")  # fmt: skip
     kw = {k: v for k, v in fit_kw.items() if k not in ("fe_tol", "iter_tol")}
     hush = _IterationLines(label)
-    cur, corr = IR_UC, 0
+    cur, corr, prev_sep = IR_UC, 0, None
     for step in range(1, IR_MAXSTEPS + 1):
         read, write = dirs[(step - 1) % 2], dirs[step % 2]
         for old in list(write.glob("glm-*.json")) + list(write.glob("ir-*.npy")):
@@ -591,13 +598,14 @@ def _ir_separation(ds, executor, prog, spec_of, base_spec, zf_rhs, y, wd, label,
                 ds, f"{cur} ~{zf_rhs}", weights=IR_W, executor=executor, workdir=wd / "irfit", record=False,
                 predict=wd / "irpred", predict_keep=[y], label=f"{label}:itir{step}", fe_tol=1e-12, iter_tol=1e-11,
                 _glm={"cols": (cur, IR_W), "read": read, "write": write, "family": "ir", "y": y, "warm": False,
-                      "plan": step == 1, "ir": {"eps": IR_EPS}}, **kw,
+                      "plan": step == 1, "ir": {"eps": IR_EPS, "tau": IR_TAU, "delta": IR_DELTA}}, **kw,
             )  # fmt: skip
         st = [json.loads(p.read_text()) for p in write.glob("glm-*.json")]
         leak = max((x["leak"] for x in st), default=0.0)
         n_pos, n_sep = sum(x["n_pos"] for x in st), sum(x["n_sep"] for x in st)
-        log.debug("fit_glm %s: rectifier step %d: leak %.1e, %d rows u^ > 0, %d u^ < 0",
-                  label, step, leak, n_pos, n_sep)  # fmt: skip
+        n_und, fix = sum(x["n_und"] for x in st), max((x["fix"] for x in st), default=0.0)
+        log.debug("fit_glm %s: rectifier step %d: leak %.1e, %d rows separated, %d undecided, %d positive",
+                  label, step, leak, n_sep, n_und, n_pos)  # fmt: skip
         if leak > IR_MARGIN * IR_EPS:
             corr += 1
             if corr > IR_MAXCORR:
@@ -608,12 +616,18 @@ def _ir_separation(ds, executor, prog, spec_of, base_spec, zf_rhs, y, wd, label,
             cur = IR_UC
             continue
         corr = 0
-        if n_pos == 0:
+        decided = n_pos == 0 and n_und == 0 and n_sep == prev_sep
+        prev_sep = n_sep
+        if decided or fix < IR_EPS:
             found = {int(p.stem.split("-")[1]): np.load(p) for p in write.glob("ir-*.npy")}
             shutil.rmtree(wd / "irpred", ignore_errors=True)
             return found, step
         cur = IR_UR
-    raise RuntimeError(f"fit_glm {label}: separation='ir' did not converge in {IR_MAXSTEPS} steps")
+    raise RuntimeError(
+        f"fit_glm {label}: separation='ir' did not settle in {IR_MAXSTEPS} steps ({n_sep:,} rows separated, "
+        f"{n_und + n_pos:,} undecided); the rectifier converges slowly on some data (BACI chain 3: "
+        "still undecided after 400 steps), so use separation='lp' where every FE is nested"
+    )
 
 
 def _run(executor, fn, ds, args_of, prog, name, title, *, more=False, note=None):
@@ -769,8 +783,10 @@ def fit_glm(
         (Correia, Guimaraes & Zylkin, arXiv:1903.01633; ppmlhdfe's `sep(ir)`) finds every row
         separated by any combination of the regressors and FEs, a regressor that is nonzero
         only on some y = 0 rows included, which neither the group check nor the LP sees. Each
-        step is one weighted dfeols fit (two passes), usually a handful in all; the group check
-        then runs again on what is left. False: no check. `options["glm"]["separation"]` is
+        step is one weighted dfeols fit (two passes). It can need hundreds of steps, and on
+        some data many more (BACI chain 3, 6k rows: not settled after 400), when it raises
+        rather than return a partial answer; with every FE nested, "lp" is the faster exact
+        check. The group check runs again on what is left. False: no check. `options["glm"]["separation"]` is
         the mode used; `["lp_separated_rows"]` and `["ir_separated_rows"]` count their rows.
     keep_sidecars : bool, default False
         Keep the per-shard working-column files after the fit.

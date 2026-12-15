@@ -445,8 +445,13 @@ break the API).
   fit, so it works with crossing FEs and at any size. The paper's weighting method needs a
   weight K > N0 / eps^2 on y > 0 rows, which leaves the y = 0 rows solved only to sqrt(K) x the
   FE tolerance (in memory at 87k rows, K = 1e12 found none of 10 separated rows); dfeols keeps
-  K = 1e4 and removes the leak by deferred correction. Against an exact LP in memory: identical
-  rows on 80 random cases and two 87k-row ones. `options["glm"]["ir_separated_rows"]`. Opt-in.
+  K = 1e4 and removes the leak by deferred correction. Rows are classified by a threshold
+  tau = 1e-4 apart from the iteration's eps = 1e-8: on real data (D13 BACI) non-separated rows
+  settle at 1-2.4 x eps rather than 0, and eps as the classifier flagged 3 rows a chain that an
+  exact LP shows are not separated. On BACI chains 0-2 the fit then equals separation="lp" (N and
+  b), but took 346-424 rectifier steps (31-70 s against 1-2 s), and on chain 3 it had not settled
+  after 400; it raises at IR_MAXSTEPS rather than return a partial answer. Where every FE is
+  nested, "lp" is the faster exact check. `options["glm"]["ir_separated_rows"]`. Opt-in.
 - `fit_glm(adaptive_tol="auto")`: the early IRLS steps solve the FEs loosely, as ppmlhdfe and
   fereg do: a step's `fe_tol` and `iter_tol` are max(target, min(1e-4, 1e-4 x the last relative
   deviance change)). Only a step solved at the targets, whose weights came from another such
@@ -456,6 +461,9 @@ break the API).
   steps cost more (63 -> 73 s, 19 -> 25 s). "auto" solves the first step loosely and stays on
   only if that step's CG ran with a pass per step; `True` and `False` force it.
   `options["glm"]["inner_tols"]` lists each step's tolerances.
+- Schur PCG: a column the FEs nearly absorb converges at the rounding level of its sums, as
+  crossing CG does (crossing.pcg's `scale`), instead of stalling and falling back to alternating
+  projections (40x slower, failing the accuracy check). Found on the rectifier's columns.
 - Within-shard demeaning with two or more FEs (`fe_method="auto"`) eliminates the FE with
   the most levels and solves for the others by block-preconditioned conjugate gradient
   (`demean.schur_pcg`; the route of the fereg paper, Schmieder 2026, section 5.4), with

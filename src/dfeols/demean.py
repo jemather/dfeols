@@ -366,11 +366,13 @@ def schur_pcg(x, dense, w, tol: float = 1e-10, maxiter: int = PCG_MAXITER, info:
     def matvec(V):
         return DrTw @ Qa(Dr @ V)
 
-    blocks = []
+    blocks, dmax = [], 0.0
     for g, L in rest:
         C = sp.csr_matrix((w, (ga, g)), shape=(La, L))
         Nq = np.bincount(g, weights=w, minlength=L)
-        blocks.append(BlockSolve((sp.diags(Nq) - C.T @ sp.diags(iNa) @ C).tocsr(), singular=True, quiet=True))
+        Sq = (sp.diags(Nq) - C.T @ sp.diags(iNa) @ C).tocsr()
+        dmax = max(dmax, float(Sq.diagonal().max(initial=0.0)))
+        blocks.append(BlockSolve(Sq, singular=True, quiet=True))
 
     def precond(R):
         out = np.empty_like(R)
@@ -380,8 +382,14 @@ def schur_pcg(x, dense, w, tol: float = 1e-10, maxiter: int = PCG_MAXITER, info:
 
     Xa = Qa(X)
     R = DrTw @ Xa
+    # each column's R without cancellation, as for crossing FEs (estimate._cg_scale): a column
+    # the FEs nearly absorb has R at the rounding level of the sums that formed it, and is
+    # converged there (crossing.pcg's ROUND_REL), not driven to tol relative to its own noise;
+    # without it such a column stalled the PCG (the rectifier's corrected u, BACI chain 3) and
+    # fell back to alternating projections, 40x slower and failing the accuracy check
+    scale = np.sqrt(dmax * np.clip(w @ (Xa * Xa), 0.0, None))
     setup = time.perf_counter() - t0
-    G, steps, rel = pcg(matvec, R, precond, np.ones(P), tol, maxiter, stall_steps=PCG_STALL)
+    G, steps, rel = pcg(matvec, R, precond, np.ones(P), tol, maxiter, scale=scale, stall_steps=PCG_STALL)
     out = Xa - Qa(Dr @ G)
     if info is not None:
         info.update(steps=int(steps), rel=float(rel), setup=setup)

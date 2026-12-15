@@ -1514,12 +1514,14 @@ def _write_ir_step(plan: Plan, shard_id: int, df, uh: np.ndarray) -> int:
         IR_UC  deferred correction: u - u^ on y > 0 rows (drives u^ there to 0), u elsewhere
         IR_UR  the rectifier step: min(u^, 0) on y = 0 rows (|u^| < eps taken as 0), u elsewhere
 
-    and the stats (glm-NNNNN.json: leak = max |u^| on y > 0; n_pos and n_sep, the y = 0 rows
-    with u^ > eps and u^ < -eps) and the raw positions of the n_sep rows (ir-NNNNN.npy)."""
+    and the stats (glm-NNNNN.json: leak = max |u^| on y > 0; of the y = 0 rows, n_sep with
+    u^ < -tau (separated), n_pos with u^ > delta and n_und with -tau <= u^ <= -delta (not yet
+    decided); fix = max |u - u^| on them) and the raw positions of the n_sep rows
+    (ir-NNNNN.npy). eps only drives the iteration; rows are classified by tau (glm.IR_TAU)."""
     from . import glm as _glm
 
     g = plan.glm
-    eps = float(g["ir"]["eps"])
+    eps, tau, delta = (float(g["ir"][k]) for k in ("eps", "tau", "delta"))
     zc, wc = plan.sidecar_cols
     u = df[zc].to_numpy().astype(np.float64)
     w = df[wc].to_numpy().astype(np.float64)
@@ -1540,10 +1542,11 @@ def _write_ir_step(plan: Plan, shard_id: int, df, uh: np.ndarray) -> int:
     tmp = path.with_suffix(".parquet.tmp")
     out.write_parquet(tmp)
     os.replace(tmp, path)
-    sep = rows[zero & (uh0 < 0)]
+    sep = rows[zero & (uh < -tau)]
     np.save(Path(g["out"]) / f"ir-{shard_id:05d}.npy", np.sort(sep).astype(np.int64))
-    stats = {"leak": float(np.abs(uh[~zero]).max(initial=0.0)), "n_pos": int((zero & (uh0 > 0)).sum()),
-             "n_sep": int(len(sep)), "n": int(len(u))}  # fmt: skip
+    stats = {"leak": float(np.abs(uh[~zero]).max(initial=0.0)), "n_pos": int((zero & (uh > delta)).sum()),
+             "n_und": int((zero & (uh >= -tau) & (np.abs(uh) >= delta)).sum()), "n_sep": int(len(sep)),
+             "fix": float(np.abs(u - uh)[zero].max(initial=0.0)), "n": int(len(u))}  # fmt: skip
     (Path(g["out"]) / f"glm-{shard_id:05d}.json").write_text(json.dumps(stats))
     return len(u)
 
