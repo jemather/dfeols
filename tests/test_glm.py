@@ -691,3 +691,63 @@ def test_adaptive_tol(ds):
     assert all(t == (1e-10, 1e-10) for t in lv["inner_tols"][1:])
     ps = dfeols.fit_glm(ds, fml, "poisson", level_space_gb=0, **kw).options["glm"]
     assert ps["adaptive_tol_used"] and ps["inner_tols"][1] != (1e-10, 1e-10)
+
+
+def test_separation_ir_fe_combination(tmp_path):
+    """separation='ir' (iterative rectifier) finds the rows separated by the FEs together, as
+    the exact LP does: the same N and coefficients."""
+    df = _fe_separated_panel()
+    ds = dfeols.prep(df, shard_dir=tmp_path / "sh", partition="p", fixed_effects=["pi", "pj"],
+                     target_rows=2000)  # fmt: skip
+    r = dfeols.fit_glm(ds, "y ~ x | pi + pj", "poisson", separation="ir", workdir=tmp_path / "w",
+                       log_every=1e9)  # fmt: skip
+    lp = dfeols.fit_glm(ds, "y ~ x | pi + pj", "poisson", separation="lp", workdir=tmp_path / "wl",
+                        log_every=1e9)  # fmt: skip
+    g = r.options["glm"]
+    assert g["ir_separated_rows"] == int(df["sep"].sum()) and r.N == lp.N
+    assert g["converged"] and g["stopped_by"] == "deviance"
+    np.testing.assert_allclose(r.coef(), lp.coef(), **TOL)
+
+
+def _regressor_separated_panel(seed=7):
+    """Poisson panel with a dummy d that is 1 only on some y = 0 rows (those rows are separated
+    by d: its coefficient runs to -inf), and a crossing FE."""
+    rng = np.random.default_rng(seed)
+    n_i, T = 300, 5
+    i = np.repeat(np.arange(n_i), T)
+    j = rng.integers(0, 25, len(i))
+    x = rng.normal(size=len(i))
+    y = rng.poisson(np.exp(0.3 * x + 0.4 * rng.normal(size=n_i)[i] + 0.3 * rng.normal(size=25)[j])).astype(float)
+    d = np.zeros(len(i))
+    d[rng.choice(np.flatnonzero(y == 0), 9, replace=False)] = 1.0
+    return pl.DataFrame({"i": i, "j": j, "x": x, "d": d, "y": y})
+
+
+@pytest.mark.parametrize("fes,part", [(["i"], "i"), (["i", "j"], "i")])
+def test_separation_ir_regressor(tmp_path, fes, part):
+    """A regressor that separates: the group check keeps the rows (and d runs off); 'ir' drops
+    exactly them, d is then collinear (all 0), and x equals pyfixest on the data without them;
+    with a crossing FE (j) the rectifier's fits run on the CG path."""
+    df = _regressor_separated_panel()
+    ds = dfeols.prep(df, shard_dir=tmp_path / "sh", partition=part, fixed_effects=fes, target_rows=500)
+    f = f"y ~ x + d | {' + '.join(fes)}"
+    r = dfeols.fit_glm(ds, f, "poisson", separation="ir", workdir=tmp_path / "w", log_every=1e9)
+    g = r.options["glm"]
+    assert g["ir_separated_rows"] == int(df["d"].sum())
+    clean = df.filter(pl.col("d") == 0).to_pandas()
+    m = pf.fepois(f"y ~ x | {' + '.join(fes)}", data=clean, iwls_tol=1e-12, fixef_tol=1e-13)
+    assert r.N == m._N
+    np.testing.assert_allclose(r.coef()[r.coefnames.index("x")], m.coef()["x"], rtol=1e-6)
+    assert "d" in r.collinear
+
+
+def test_separation_ir_none_and_cloglog(tmp_path):
+    """No separation: 'ir' drops nothing and the fit equals the group check's; cloglog refuses."""
+    df = _regressor_separated_panel().with_columns(d=pl.lit(0.0))
+    ds = dfeols.prep(df, shard_dir=tmp_path / "sh", partition="i", fixed_effects=["i"], target_rows=500)
+    a = dfeols.fit_glm(ds, "y ~ x | i", "poisson", separation="ir", workdir=tmp_path / "w", log_every=1e9)
+    b = dfeols.fit_glm(ds, "y ~ x | i", "poisson", workdir=tmp_path / "w2", log_every=1e9)
+    assert a.options["glm"]["ir_separated_rows"] == 0 and a.N == b.N
+    np.testing.assert_allclose(a.coef(), b.coef(), rtol=1e-10)
+    with pytest.raises(ValueError, match="poisson"):
+        dfeols.fit_glm(ds, "y ~ x | i", "cloglog", separation="ir", workdir=tmp_path / "w3")

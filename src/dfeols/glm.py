@@ -23,8 +23,9 @@ FE runs to -inf/+inf and their rows carry no information), repeated until no gro
 as ppmlhdfe and fixest do. Each shard runs that loop to convergence itself for the FEs nested in
 the partition (their groups are all in the shard) and sends back only the levels it dropped;
 FEs that cross partitions go through the coordinator, a pass at a time, and the shards settle
-the nested ones again after each. With every FE nested it is one pass. Regressor-induced
-separation is not checked.
+the nested ones again after each. With every FE nested it is one pass. Rows separated by a
+combination of FEs or regressors are checked only with separation="lp" (FE combinations, every
+FE nested) or "ir" (any combination: the iterative rectifier, _ir_separation).
 
 Standard errors are those of the converged weighted fit: its bread is (X~' W X~)^-1 and its
 CRV1 / HC1 meat is built from w * (z - eta) = (y - mu) mu' / V, the GLM score, so the
@@ -68,6 +69,18 @@ from .formula import parse
 log = logging.getLogger(__name__)
 
 Z, W, ETA, XB = "_glm_z", "_glm_w", "_glm_eta", "_glm_xb"
+# separation="ir", the iterative rectifier (_ir_separation): its working columns, the weight on
+# y > 0 rows, the zero threshold, and the leak (|u^| on y > 0) a rectifier step may start from,
+# as a fraction of IR_EPS. In-memory against an exact LP (fereg review, proposal 4): 80 random
+# FE-combination and regressor cases and two 87k-row ones, identical rows with K 1e3-1e4 and eps
+# 1e-6-1e-8; plain large K (no correction) went wrong silently at 87k rows (K 1e12: none found)
+IR_UC, IR_UR, IR_W = "_ir_uc", "_ir_ur", "_ir_w"
+IR_K = 1e4
+IR_EPS = 1e-7
+IR_MARGIN = 1e-2
+IR_MAXCORR = 50  # deferred corrections in a row before giving up
+IR_MAXSTEPS = 500
+IR_ROUNDS = 5  # IR runs, each followed by the group check, until one finds nothing new
 MAX_HALVINGS = 20
 _BETA_STREAK = 3  # full IRLS steps in a row under beta_tol before the coefficient rule stops
 _BETA_DEV_GATE = 1e-6  # ... each with the deviance changing by less than max(100 * tol, this)
@@ -190,6 +203,9 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
     # separation loop never ended (baci_byz_v1 p1, OSCER job 36480215: 800+ passes, needs 14)
     ids = {c: df[c].to_numpy().astype(np.int64, copy=False) for c in spec["fes"]}
     dead_all = {**spec["dead"], **(mine or {})}
+    ir_file = Path(spec["ir_dir"]) / f"ir-{sid:05d}.npy" if spec.get("ir_dir") else None
+    if ir_file is not None and ir_file.exists():  # rows the iterative rectifier found separated
+        alive[np.load(ir_file)] = False
     for c in spec["fes"]:
         dead = dead_all.get(c)
         if dead is not None and len(dead):
@@ -227,6 +243,16 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
             codes = ids[c][alive]
             lv, inv = np.unique(codes, return_inverse=True)
             out["levels"][c] = (lv, np.bincount(inv, weights=y[alive]), np.bincount(inv))
+    elif spec["mode"] == "irwrite":  # the rectifier's start: u = -1 on zeros, 0 else; weights 1, K
+        from .worker import sidecar_path
+
+        zero = y <= 0
+        u = np.where(alive, np.where(zero, -1.0, 0.0), np.nan)
+        w = np.where(alive, np.where(zero, 1.0, spec["ir_k"]), np.nan)
+        path = sidecar_path(spec["out"], sid)
+        side = pl.DataFrame({IR_UC: u, IR_UR: u, IR_W: w}).with_columns(pl.all().fill_nan(None))
+        side.write_parquet(path.with_suffix(".parquet.tmp"))
+        path.with_suffix(".parquet.tmp").replace(path)
     else:
         eta = np.full(df.height, np.nan)
         eta[alive] = fam.start(y[alive], spec["ybar"])
@@ -530,6 +556,66 @@ class _IterationLines(logging.Filter):
 LAST = "glm_last.json"  # the last run of this model in its workdir: what the next plan quotes
 
 
+def _ir_separation(ds, executor, prog, spec_of, base_spec, zf_rhs, y, wd, label, fit_kw):
+    """Rows separated by any combination of the regressors and FEs, by the iterative rectifier
+    (Correia, Guimaraes & Zylkin, arXiv:1903.01633, section 3.3): u = -1 on y = 0 rows and 0 on
+    y > 0, weights 1 and IR_K; repeat a weighted dfeols fit of u on the model's regressors and
+    FEs, u^ its fitted values, and u = min(u^, 0) on the y = 0 rows (|u^| < IR_EPS taken as 0),
+    until u^ <= 0 everywhere; the rows with u^ < 0 are separated, all others are not.
+
+    The paper's weighting method needs K > N0 / eps^2 to hold u^ at 0 on y > 0 rows; a K that
+    large leaves the y = 0 rows, which decide everything, solved only to sqrt(K) x the FE
+    tolerance (in memory, K = 1e12 at 87k rows found none of 10 separated rows). So K stays
+    moderate and the leak is removed by deferred correction (Van Loan): while max |u^| on y > 0
+    exceeds IR_MARGIN x IR_EPS, the next fit's targets there are u - u^. Each step is one fit
+    (two passes); each shard writes both candidate next columns (worker._write_ir_step) and the
+    leak decides which the next step reads. Returns ({shard: raw row positions}, steps)."""
+    from .estimate import fit
+
+    dirs = [wd / "ir0", wd / "ir1"]
+    for d in dirs:
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+    _run(executor, shard_glm_init, ds, lambda sid: spec_of(sid, dict(base_spec, mode="irwrite", out=str(dirs[0]),
+                                                                     ir_k=IR_K)),
+         prog, "ir_init", "rectifier: working columns")  # fmt: skip
+    kw = {k: v for k, v in fit_kw.items() if k not in ("fe_tol", "iter_tol")}
+    hush = _IterationLines(label)
+    cur, corr = IR_UC, 0
+    for step in range(1, IR_MAXSTEPS + 1):
+        read, write = dirs[(step - 1) % 2], dirs[step % 2]
+        for old in list(write.glob("glm-*.json")) + list(write.glob("ir-*.npy")):
+            old.unlink()
+        with hush.on(step > 1):
+            fit(
+                ds, f"{cur} ~{zf_rhs}", weights=IR_W, executor=executor, workdir=wd / "irfit", record=False,
+                predict=wd / "irpred", predict_keep=[y], label=f"{label}:itir{step}", fe_tol=1e-12, iter_tol=1e-11,
+                _glm={"cols": (cur, IR_W), "read": read, "write": write, "family": "ir", "y": y, "warm": False,
+                      "plan": step == 1, "ir": {"eps": IR_EPS}}, **kw,
+            )  # fmt: skip
+        st = [json.loads(p.read_text()) for p in write.glob("glm-*.json")]
+        leak = max((x["leak"] for x in st), default=0.0)
+        n_pos, n_sep = sum(x["n_pos"] for x in st), sum(x["n_sep"] for x in st)
+        log.debug("fit_glm %s: rectifier step %d: leak %.1e, %d rows u^ > 0, %d u^ < 0",
+                  label, step, leak, n_pos, n_sep)  # fmt: skip
+        if leak > IR_MARGIN * IR_EPS:
+            corr += 1
+            if corr > IR_MAXCORR:
+                raise RuntimeError(
+                    f"fit_glm {label}: separation='ir': the fitted values on y > 0 rows stayed at {leak:.1e} "
+                    f"(need {IR_MARGIN * IR_EPS:.0e}) after {IR_MAXCORR} corrections"
+                )
+            cur = IR_UC
+            continue
+        corr = 0
+        if n_pos == 0:
+            found = {int(p.stem.split("-")[1]): np.load(p) for p in write.glob("ir-*.npy")}
+            shutil.rmtree(wd / "irpred", ignore_errors=True)
+            return found, step
+        cur = IR_UR
+    raise RuntimeError(f"fit_glm {label}: separation='ir' did not converge in {IR_MAXSTEPS} steps")
+
+
 def _run(executor, fn, ds, args_of, prog, name, title, *, more=False, note=None):
     """One pass over the shards as stage `name` of `prog` (one Progress for the GLM's own
     passes, so its rows follow on from each other: a Progress a pass printed only the pass's
@@ -670,7 +756,7 @@ def fit_glm(
         demeaning's: with fe_tol 1e-6, a converged fit's coefficients still move by 1e-6 to 1e-5
         a step (BACI, 2026-12-07). `options["glm"]["stopped_by"]` is "deviance" or
         "coefficients". None: the deviance rule only.
-    separation : {True, "lp", "auto", False}, default True
+    separation : {True, "lp", "ir", "auto", False}, default True
         True: drop FE groups whose outcome never varies (and singleton groups) before fitting,
         as fixest and pyfixest do. "lp" (Poisson, every FE nested in the partition) also drops
         rows separated by a combination of FEs, which no single group shows, by an exact linear
@@ -679,8 +765,13 @@ def fit_glm(
         component, and its time grows about as rows^2.5 per component (BACI products: 19k rows
         21 s, 50k rows 400 s), so it suits small components (BACI RTA pairs, 8.35M rows in 837
         chains: 13 min at 6 workers), not product-level panels. "auto": "lp" where it applies,
-        else True. False: no check. `options["glm"]["separation"]` is the mode used and
-        `["lp_separated_rows"]` counts the LP's rows.
+        else True. "ir" (Poisson, any FEs): after the group check, the iterative rectifier
+        (Correia, Guimaraes & Zylkin, arXiv:1903.01633; ppmlhdfe's `sep(ir)`) finds every row
+        separated by any combination of the regressors and FEs, a regressor that is nonzero
+        only on some y = 0 rows included, which neither the group check nor the LP sees. Each
+        step is one weighted dfeols fit (two passes), usually a handful in all; the group check
+        then runs again on what is left. False: no check. `options["glm"]["separation"]` is
+        the mode used; `["lp_separated_rows"]` and `["ir_separated_rows"]` count their rows.
     keep_sidecars : bool, default False
         Keep the per-shard working-column files after the fit.
     halving : {"auto", "block", "global"}, default "auto"
@@ -790,8 +881,10 @@ def fit_glm(
     local = [ds.fes[t.base]["column"] for t in f.fe_terms if ds.fes[t.base].get("nested_in_partition")]
     local = list(dict.fromkeys(local)) if separation and _LOCAL_SEPARATION else []
     glob = [c for c in dict.fromkeys(fes) if c not in local]
-    if separation not in ("auto", True, False, "lp"):
-        raise ValueError(f"separation must be 'auto', True, False or 'lp', got {separation!r}")
+    if separation not in ("auto", True, False, "lp", "ir"):
+        raise ValueError(f"separation must be 'auto', True, False, 'lp' or 'ir', got {separation!r}")
+    if separation == "ir" and family != "poisson":
+        raise ValueError("separation='ir' is for family='poisson'")
     separation_arg = separation
     if separation == "auto":  # the exact check wherever it applies
         separation = "lp" if family == "poisson" and local and not glob else True
@@ -804,10 +897,15 @@ def fit_glm(
         lp_dir = wd / "lpsep"
         shutil.rmtree(lp_dir, ignore_errors=True)
         lp_dir.mkdir(parents=True)
+    ir_dir = None
+    if separation == "ir":
+        ir_dir = wd / "irsep"
+        shutil.rmtree(ir_dir, ignore_errors=True)
+        ir_dir.mkdir(parents=True)
     dead_local: dict[int, dict[str, np.ndarray]] = {}
     spec = {"family": family, "y": y, "vars": xvars, "fes": fes, "dead": dead, "mode": "scan",
             "subset": subset, "local": local, "singletons": drop_singletons,
-            "lp_dir": str(lp_dir) if lp_dir else None}  # fmt: skip
+            "lp_dir": str(lp_dir) if lp_dir else None, "ir_dir": str(ir_dir) if ir_dir else None}  # fmt: skip
 
     def spec_of(sid, base=None):  # one shared spec (scattered once if large) and the shard's own levels
         return (base or spec, dead_local.get(sid, {}))
@@ -822,45 +920,65 @@ def fit_glm(
     prog = Progress(wd, label=label, every=fit_kw.get("log_every", 30.0))
     prog.quiet = True  # a line a step from fit_glm itself; the passes on the live line
     prog.settle_frac = 0.10  # one pass a stage: its first rows/s are the quick shards'
-    while True:
-        passes += 1
-        res = _run(
-            executor, shard_glm_init, ds, spec_of, prog, f"separation{passes}",
-            f"separation pass {passes}", more=separation,
-            note=lambda res: f"{sum(r['n'] for r in res.values()):,} rows left",
-        )  # fmt: skip
-        n_alive = sum(r["n"] for r in res.values())
-        if n0 is None:  # before any drop (pass 1 already settled the local FEs in each shard)
-            n0 = sum(r.get("n_valid", r["n"]) for r in res.values())
-        elif n_alive >= n_prev:  # the last pass dropped groups, so rows must have gone
-            raise RuntimeError(
-                f"fit_glm: separation pass {passes} removed no rows ({n_alive:,} alive) after groups "
-                "were dropped; the shards' FE ids don't match the dropped levels"
-            )
-        n_prev = n_alive
-        changed = False
-        if not separation:
+    ir_rows, ir_steps = 0, 0
+    for ir_round in range(IR_ROUNDS + 1):
+        while True:
+            passes += 1
+            res = _run(
+                executor, shard_glm_init, ds, spec_of, prog, f"separation{passes}",
+                f"separation pass {passes}", more=separation,
+                note=lambda res: f"{sum(r['n'] for r in res.values()):,} rows left",
+            )  # fmt: skip
+            n_alive = sum(r["n"] for r in res.values())
+            if n0 is None:  # before any drop (pass 1 already settled the local FEs in each shard)
+                n0 = sum(r.get("n_valid", r["n"]) for r in res.values())
+            elif n_alive >= n_prev:  # the last pass dropped groups, so rows must have gone
+                raise RuntimeError(
+                    f"fit_glm: separation pass {passes} removed no rows ({n_alive:,} alive) after groups "
+                    "were dropped; the shards' FE ids don't match the dropped levels"
+                )
+            n_prev = n_alive
+            changed = False
+            if not separation:
+                break
+            for sid, r in res.items():
+                for c, lv in r.get("dead_local", {}).items():
+                    if len(lv):
+                        have = dead_local.setdefault(sid, {}).get(c)
+                        dead_local[sid][c] = lv if have is None else np.union1d(have, lv)
+            # each shard is settled over the local FEs given `dead`; only the crossing FEs can drop
+            # more, and then the shards settle the local ones again on the next pass
+            for c in glob:
+                lv = np.concatenate([r["levels"][c][0] for r in res.values()])
+                sy = np.concatenate([r["levels"][c][1] for r in res.values()])
+                ct = np.concatenate([r["levels"][c][2] for r in res.values()])
+                u, inv = np.unique(lv, return_inverse=True)
+                S, C = np.bincount(inv, weights=sy), np.bincount(inv, weights=ct)
+                # singletons in the same loop, so a singleton drop that leaves an all-zero group is caught (as fixest)
+                bad = _bad_groups(S, C, fam.binary, drop_singletons)
+                if bad.any():
+                    dead[c] = np.union1d(dead[c], u[bad])
+                    changed = True
+            if not changed:
+                break
+        if not ir_dir:
             break
-        for sid, r in res.items():
-            for c, lv in r.get("dead_local", {}).items():
-                if len(lv):
-                    have = dead_local.setdefault(sid, {}).get(c)
-                    dead_local[sid][c] = lv if have is None else np.union1d(have, lv)
-        # each shard is settled over the local FEs given `dead`; only the crossing FEs can drop
-        # more, and then the shards settle the local ones again on the next pass
-        for c in glob:
-            lv = np.concatenate([r["levels"][c][0] for r in res.values()])
-            sy = np.concatenate([r["levels"][c][1] for r in res.values()])
-            ct = np.concatenate([r["levels"][c][2] for r in res.values()])
-            u, inv = np.unique(lv, return_inverse=True)
-            S, C = np.bincount(inv, weights=sy), np.bincount(inv, weights=ct)
-            # singletons in the same loop, so a singleton drop that leaves an all-zero group is caught (as fixest)
-            bad = _bad_groups(S, C, fam.binary, drop_singletons)
-            if bad.any():
-                dead[c] = np.union1d(dead[c], u[bad])
-                changed = True
-        if not changed:
+        if ir_round == IR_ROUNDS:
+            raise RuntimeError(f"fit_glm {label}: separation='ir' still found rows after {IR_ROUNDS} rounds")
+        zf_rhs = f"{rhs}|{fe_part}" if fe_part else rhs
+        found, steps = _ir_separation(ds, executor, prog, spec_of, spec, zf_rhs, y, wd, label, fit_kw)
+        ir_steps += steps
+        new_rows = sum(len(v) for v in found.values())
+        log.info("fit_glm %s: iterative rectifier: %s rows separated (%d steps)", label, f"{new_rows:,}", steps)
+        if not new_rows:
             break
+        ir_rows += new_rows
+        for sid, pos in found.items():
+            if len(pos):
+                f_ = ir_dir / f"ir-{sid:05d}.npy"
+                old = np.load(f_) if f_.exists() else np.zeros(0, np.int64)
+                np.save(f_.with_suffix(".tmp.npy"), np.union1d(old, pos))
+                f_.with_suffix(".tmp.npy").replace(f_)
     ybar = sum(r["sum_y"] for r in res.values()) / max(n_alive, 1)
     lp_sep_rows = sum(r.get("lp_rows", 0) for r in res.values())
     if n_alive == 0:
@@ -1043,6 +1161,8 @@ def fit_glm(
         "inner_tols": inner_tols,
         "separated_rows": int(n0 - n_alive),
         "lp_separated_rows": int(lp_sep_rows) if lp_dir else None,
+        "ir_separated_rows": int(ir_rows) if ir_dir else None,
+        "ir_steps": int(ir_steps) if ir_dir else None,
         "separation_passes": passes,
         "seconds": round(time.time() - t0, 2),
     }

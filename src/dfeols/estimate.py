@@ -2546,7 +2546,8 @@ def fit(
                 plan,
                 predict_dir=str(pdir),
                 predict_keep=tuple(predict_keep),
-                glm={"family": _glm["family"], "y": _glm["y"], "out": str(_glm["write"])} if _glm else None,
+                glm={"family": _glm["family"], "y": _glm["y"], "out": str(_glm["write"]),
+                     **({"ir": _glm["ir"]} if "ir" in _glm else {})} if _glm else None,
             )
             idx = np.array([plan.colnames.index(n) for n in sol.coefnames], dtype=np.int64)
             # reshaped by m: k may be 0 (y ~ 1 | fe)

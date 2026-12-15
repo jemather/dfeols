@@ -437,6 +437,16 @@ break the API).
 
 ### Changed
 
+- `fit_glm(separation="ir")` (Poisson): after the group check, the iterative rectifier of
+  Correia, Guimaraes & Zylkin (arXiv:1903.01633; ppmlhdfe's `sep(ir)`, which fereg and ppmlhdfe
+  run by default) drops every row separated by any combination of regressors and FEs,
+  including a regressor nonzero only on some y = 0 rows, which the group check and the LP miss
+  (fixest and pyfixest keep such rows and report a coefficient). Each step is a weighted dfeols
+  fit, so it works with crossing FEs and at any size. The paper's weighting method needs a
+  weight K > N0 / eps^2 on y > 0 rows, which leaves the y = 0 rows solved only to sqrt(K) x the
+  FE tolerance (in memory at 87k rows, K = 1e12 found none of 10 separated rows); dfeols keeps
+  K = 1e4 and removes the leak by deferred correction. Against an exact LP in memory: identical
+  rows on 80 random cases and two 87k-row ones. `options["glm"]["ir_separated_rows"]`. Opt-in.
 - `fit_glm(adaptive_tol="auto")`: the early IRLS steps solve the FEs loosely, as ppmlhdfe and
   fereg do: a step's `fe_tol` and `iter_tol` are max(target, min(1e-4, 1e-4 x the last relative
   deviance change)). Only a step solved at the targets, whose weights came from another such

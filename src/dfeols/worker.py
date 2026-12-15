@@ -1473,6 +1473,8 @@ def _write_glm_step(plan: Plan, shard_id: int, df, n0: int, eta: np.ndarray, xb:
     from . import glm as _glm
 
     g = plan.glm
+    if g["family"] == "ir":
+        return _write_ir_step(plan, shard_id, df, eta)
     fam = _glm.FAMILIES[g["family"]]
     y = df[g["y"]].to_numpy().astype(np.float64)
     eta = np.clip(eta, *fam.eta_bounds)
@@ -1502,6 +1504,48 @@ def _write_glm_step(plan: Plan, shard_id: int, df, n0: int, eta: np.ndarray, xb:
     jp = Path(g["out"]) / f"glm-{shard_id:05d}.json"
     jp.write_text(json.dumps(stats))
     return len(y)
+
+
+def _write_ir_step(plan: Plan, shard_id: int, df, uh: np.ndarray) -> int:
+    """One step of the iterative rectifier (glm._ir_separation): from the fitted values u^ of
+    the weighted regression of the working regressand u (the sidecar's first column), write
+    both candidates for the next u, the coordinator choosing by the global leak:
+
+        IR_UC  deferred correction: u - u^ on y > 0 rows (drives u^ there to 0), u elsewhere
+        IR_UR  the rectifier step: min(u^, 0) on y = 0 rows (|u^| < eps taken as 0), u elsewhere
+
+    and the stats (glm-NNNNN.json: leak = max |u^| on y > 0; n_pos and n_sep, the y = 0 rows
+    with u^ > eps and u^ < -eps) and the raw positions of the n_sep rows (ir-NNNNN.npy)."""
+    from . import glm as _glm
+
+    g = plan.glm
+    eps = float(g["ir"]["eps"])
+    zc, wc = plan.sidecar_cols
+    u = df[zc].to_numpy().astype(np.float64)
+    w = df[wc].to_numpy().astype(np.float64)
+    zero = df[g["y"]].to_numpy().astype(np.float64) <= 0
+    uh0 = np.where(np.abs(uh) < eps, 0.0, uh)
+    rows = df["__row"].to_numpy()
+    import pyarrow.parquet as pq
+
+    n0 = pq.ParquetFile(sidecar_path(plan.sidecar_dir, shard_id)).metadata.num_rows
+    cols = {}
+    for name, v in ((_glm.IR_UC, np.where(zero, u, u - uh)), (_glm.IR_UR, np.where(zero, np.minimum(uh0, 0.0), u)),
+                    (_glm.IR_W, w)):  # fmt: skip
+        full = np.full(n0, np.nan)
+        full[rows] = v
+        cols[name] = full
+    out = pl.DataFrame(cols).with_columns(pl.all().fill_nan(None))
+    path = sidecar_path(g["out"], shard_id)
+    tmp = path.with_suffix(".parquet.tmp")
+    out.write_parquet(tmp)
+    os.replace(tmp, path)
+    sep = rows[zero & (uh0 < 0)]
+    np.save(Path(g["out"]) / f"ir-{shard_id:05d}.npy", np.sort(sep).astype(np.int64))
+    stats = {"leak": float(np.abs(uh[~zero]).max(initial=0.0)), "n_pos": int((zero & (uh0 > 0)).sum()),
+             "n_sep": int(len(sep)), "n": int(len(u))}  # fmt: skip
+    (Path(g["out"]) / f"glm-{shard_id:05d}.json").write_text(json.dumps(stats))
+    return len(u)
 
 
 def shard_round2(plan: Plan, shard_id: int, files: list[str], lin: dict) -> dict:
