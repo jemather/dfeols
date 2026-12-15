@@ -437,6 +437,15 @@ break the API).
 
 ### Changed
 
+- `fit_glm(adaptive_tol="auto")`: the early IRLS steps solve the FEs loosely, as ppmlhdfe and
+  fereg do: a step's `fe_tol` and `iter_tol` are max(target, min(1e-4, 1e-4 x the last relative
+  deviance change)). Only a step solved at the targets, whose weights came from another such
+  step, can stop the loop, so the standard errors come from a fit as strict as before. It pays
+  only where the FE solve dominates a step, crossing FEs by CG with a pass over the shards per
+  step (600k-row Poisson: 921 s -> 555 s); with nested FEs or CG in level space the extra IRLS
+  steps cost more (63 -> 73 s, 19 -> 25 s). "auto" solves the first step loosely and stays on
+  only if that step's CG ran with a pass per step; `True` and `False` force it.
+  `options["glm"]["inner_tols"]` lists each step's tolerances.
 - Within-shard demeaning with two or more FEs (`fe_method="auto"`) eliminates the FE with
   the most levels and solves for the others by block-preconditioned conjugate gradient
   (`demean.schur_pcg`; the route of the fereg paper, Schmieder 2026, section 5.4), with

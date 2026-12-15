@@ -471,7 +471,11 @@ write_json(lapply(fe, function(v) list(level = I(as.numeric(names(v))), value = 
         pytest.skip(f"R fixest not usable: {out.stderr[-300:]}")
     fx = json.loads((tmp_path / "fe.json").read_text())
     R = {k: dict(zip(v["level"], v["value"])) for k, v in fx.items()}
-    kw = dict(fixef=True, tol=1e-12, fe_tol=1e-13, log_every=1e9)
+    # adaptive_tol=False: the IRLS path fixest takes. Both stop by the same deviance rule with
+    # cloglog's FE values still ~5e-6 from the optimum; adaptive_tol takes another path to a
+    # closer stop (1e-6 from a fit run to tol 1e-16), which differs from fixest's by ~6e-6.
+    # This test is about the FE normalisation, so it follows fixest's path.
+    kw = dict(fixef=True, tol=1e-12, fe_tol=1e-13, log_every=1e9, adaptive_tol=False)
     r = dfeols.fit_glm(ds, fml, family, workdir=tmp_path / "w", **kw)
     tabs = {n: r.fixef_table(n) for n in ("spell", "week")}
     assert len(tabs["spell"]) == len(R["spell"]) and len(tabs["week"]) == len(R["week"])
@@ -662,3 +666,28 @@ def test_record_cloglog_log_lik_is_minus_half_deviance(ds, tmp_path):
     e = rec["meta"]["estimator"]
     assert e["distribution"] == "binomial" and e["link"] == "cloglog"
     assert rec["metrics"]["log_lik"] == pytest.approx(-rec["metrics"]["deviance"] / 2, rel=1e-12)
+
+
+def test_adaptive_tol(ds):
+    """adaptive_tol: early IRLS steps solve the FEs loosely (from 1e-4), only steps whose
+    weights and solve were both at the targets can stop the loop, and the fit equals the one
+    without it to its convergence; without FEs nothing is loosened."""
+    fml = "cnt ~ feat + posts | spell + id_f"
+    kw = dict(crossing_fe="iterate", iter_tol=1e-10, tol=1e-10, log_every=1e9)
+    a = dfeols.fit_glm(ds, fml, "poisson", adaptive_tol=True, **kw)
+    b = dfeols.fit_glm(ds, fml, "poisson", adaptive_tol=False, **kw)
+    ga, gb = a.options["glm"], b.options["glm"]
+    assert ga["converged"] and gb["converged"]
+    assert ga["inner_tols"][0] == (1e-4, 1e-4)
+    assert ga["inner_tols"][-2:] == [(1e-10, 1e-10)] * 2
+    assert all(t == (1e-10, 1e-10) for t in gb["inner_tols"])
+    np.testing.assert_allclose(a.coef(), b.coef(), rtol=1e-6)
+    np.testing.assert_allclose(np.diag(a.vcov()), np.diag(b.vcov()), rtol=1e-5)
+    c = dfeols.fit_glm(ds, "cnt ~ feat + posts", "poisson", log_every=1e9)
+    assert all(t == (1e-10, 1e-8) for t in c.options["glm"]["inner_tols"])
+    # "auto": the first step loose; on after it only if the crossing CG ran with a pass per step
+    lv = dfeols.fit_glm(ds, fml, "poisson", **kw).options["glm"]
+    assert lv["inner_tols"][0] == (1e-4, 1e-4) and not lv["adaptive_tol_used"]
+    assert all(t == (1e-10, 1e-10) for t in lv["inner_tols"][1:])
+    ps = dfeols.fit_glm(ds, fml, "poisson", level_space_gb=0, **kw).options["glm"]
+    assert ps["adaptive_tol_used"] and ps["inner_tols"][1] != (1e-10, 1e-10)

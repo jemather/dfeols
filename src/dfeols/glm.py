@@ -74,6 +74,10 @@ _BETA_DEV_GATE = 1e-6  # ... each with the deviance changing by less than max(10
 BLOCK_HALVINGS = 12  # a block's FE step is tried at 1, 1/2, ..., 2^-12 and 0 (shard_glm_block_halve)
 _WARM = True  # IRLS warm start of the local demeaning (tests switch it off to compare)
 _LOCAL_SEPARATION = True  # separation over FEs nested in the partition within each shard (tests compare)
+# adaptive_tol: an IRLS step's inner tolerances (fe_tol, iter_tol) are
+# max(target, min(_TOL_START, _TOL_FACTOR * the last relative deviance change))
+_TOL_START = 1e-4
+_TOL_FACTOR = 1e-4  # 1e-2 tightened too slowly: 15 IRLS steps against 8 (pass mode 805 s, 1e-4 555 s)
 
 
 @dataclass(frozen=True)
@@ -621,6 +625,7 @@ def fit_glm(
     separation: bool | str = True,
     keep_sidecars: bool = False,
     halving: str = "auto",
+    adaptive_tol: bool | str = "auto",
     fixef: bool | str | os.PathLike = False,
     record: bool | str | os.PathLike = True,
     publication: dict | None = None,
@@ -698,6 +703,16 @@ def fit_glm(
         deviance, log-likelihood, rows dropped as separated, and the IRLS convergence.
     publication, redact, record_level, purpose : optional
         As in `fit`, for the record.
+    adaptive_tol : {"auto", True, False}, default "auto"
+        Solve the early IRLS steps' FE problems loosely, as ppmlhdfe and fereg do: a step's
+        `fe_tol` and `iter_tol` are max(target, min(1e-4, 1e-4 x the last relative deviance
+        change)), the targets being the values given (or `fit`'s defaults). The stopping rules
+        count only steps solved at the targets whose weights came from such a step, so the
+        standard errors come from a fit as strict as without it. It pays only where the FE solve
+        dominates a step: crossing FEs by CG with a pass over the shards per step (600k rows:
+        921 s -> 555 s); elsewhere the extra IRLS steps cost more than the looser solves save
+        (nested FEs 63 -> 73 s, CG in level space 19 -> 25 s). "auto" solves the first step
+        loosely and keeps on only if its crossing-FE CG ran with a pass per step.
     **fit_kw
         Other `fit` options (`fe_tol`, `crossing_fe`, ...).
 
@@ -859,6 +874,13 @@ def fit_glm(
     ll_sat = sum(r_["ll_saturated"] for r_ in init.values()) if not fam.binary else 0.0
 
     zf = f"{Z} ~{rhs}|{fe_part}" if fe_part else f"{Z} ~{rhs}"
+    import inspect
+
+    fit_defaults = inspect.signature(fit).parameters
+    tgt = {k: float(fit_kw.get(k, fit_defaults[k].default)) for k in ("fe_tol", "iter_tol")}
+    inner_tols = []  # per step: (fe_tol, iter_tol) it was solved at
+    adaptive_on = bool(adaptive_tol)  # "auto": decided after the first step
+    rel_last = None
     dev_prev, it, converged, r, history, halvings, block_halved = None, 0, False, None, [], [], []
     b_prev, b_streak, b_changes, stopped_by = None, 0, [], None
     hush = _IterationLines(label)  # iteration 2 on: their fits' lines are said by the plan
@@ -869,13 +891,27 @@ def fit_glm(
             old.unlink()
         for old in write.glob("warm-*.npz"):  # this step's round 1 writes its own
             old.unlink()
+        if adaptive_on and fe_part:  # without FEs nothing is solved iteratively: no gain
+            loose = _TOL_START if rel_last is None else min(_TOL_START, _TOL_FACTOR * rel_last)
+            step_tol = {k: max(v, loose) for k, v in tgt.items()}
+        else:
+            step_tol = dict(tgt)
+        # strict: this step and the one before it (whose eta gave this step's weights) solved at
+        # the targets; only strict steps can stop the loop, so the SEs' fit is as without
+        # adaptive_tol (with only this step strict, R etwfe's SEs differed by 7e-7)
+        at_target = all(step_tol[k] <= tgt[k] for k in tgt)
+        strict = at_target and (not inner_tols or all(a <= b for a, b in zip(inner_tols[-1], tgt.values())))
+        inner_tols.append((step_tol["fe_tol"], step_tol["iter_tol"]))
+        kw = {k: v for k, v in fit_kw.items() if k not in step_tol}
         with hush.on(it > 1):
             r = fit(
                 ds, zf, weights=W, cluster=cluster, vcov=vcov, executor=executor, workdir=wd / "fit",
                 record=False, predict=wd / "pred", predict_keep=[y], label=f"{label}:it{it}",
                 _glm={"cols": (Z, W), "read": read, "write": write, "family": family, "y": y, "warm": _WARM,
-                      "plan": it == 1}, **fit_kw,
+                      "plan": it == 1}, **step_tol, **kw,
             )  # fmt: skip
+        if adaptive_tol == "auto" and it == 1:
+            adaptive_on = (r.options.get("crossing_cg") or {}).get("mode") == "pass"
         dev = _deviance(write)
         dev_full = dev
         # step halving (fixest, ppmlhdfe): a step that raises the deviance, or makes it
@@ -917,16 +953,22 @@ def fit_glm(
         b = np.asarray(r.coef(Z), np.float64)
         db = None
         if nh == 0 and nblk == 0 and b.size:
-            if b_prev is not None:
+            if b_prev is not None and strict:
                 db = float(np.max(np.abs(b - b_prev) / (1.0 + np.abs(b))))
                 small = rel is not None and rel < max(100 * tol, _BETA_DEV_GATE)
                 b_streak = b_streak + 1 if beta_tol is not None and db <= beta_tol and small else 0
+            elif not strict:  # a loosely solved step's b moves by its inner tolerance: no evidence
+                b_streak = 0
             b_prev = b
         else:
             b_streak = 0
         b_changes.append(db)
         if db is not None:
             change += f", coefficients {db:.1e}"
+        if not at_target:
+            change += f", inner tolerance {step_tol['fe_tol']:.0e}"
+        if rel is not None:
+            rel_last = rel
         parts = ([f"a shorter FE step in {nblk:,} block{'s' if nblk != 1 else ''}"] if nblk else []) + (
             [f"{nh} step halving{'s' if nh > 1 else ''}"] if nh else [])  # fmt: skip
         halved = (f" after {' and '.join(parts)} (the full step's deviance was {dev_full:.4g})"
@@ -935,8 +977,10 @@ def fit_glm(
                  fmt_td(time.time() - t_it))  # fmt: skip
         # not on a shortened step: r is the fit before it, so iterate once more from it
         if nh == 0 and nblk == 0 and dev_prev is not None and abs(dev - dev_prev) / (0.1 + abs(dev)) < tol:
-            converged, stopped_by = True, "deviance"
-            break
+            if strict:
+                converged, stopped_by = True, "deviance"
+                break
+            rel_last = 0.0  # settled while loose: the next step at the targets decides
         if b_streak >= _BETA_STREAK:
             converged, stopped_by = True, "coefficients"
             msg = (f"fit_glm {label}: stopped at iteration {it} by the coefficient rule: the coefficients "
@@ -994,6 +1038,9 @@ def fit_glm(
         "halving": "block" if blocks else "global",
         "block_halvings": block_halved,
         "tol": tol,
+        "adaptive_tol": adaptive_tol,
+        "adaptive_tol_used": bool(adaptive_on and fe_part),
+        "inner_tols": inner_tols,
         "separated_rows": int(n0 - n_alive),
         "lp_separated_rows": int(lp_sep_rows) if lp_dir else None,
         "separation_passes": passes,
