@@ -437,6 +437,18 @@ break the API).
 
 ### Changed
 
+- Within-shard demeaning with two or more FEs (`fe_method="auto"`) eliminates the FE with
+  the most levels and solves for the others by block-preconditioned conjugate gradient
+  (`demean.schur_pcg`; the route of the fereg paper, Schmieder 2026, section 5.4), with
+  fixest's alternating projections as the fallback. Each remaining FE's Schur block is
+  solved per connected component (pinned; exact when small, AMG when large), as for crossing
+  FEs. Two FEs keep the exact dense solve only while every component has at most 2,000
+  levels: its Cholesky is cubic (10,000 firms in one component: 145 s on 1M rows). On 1M-row
+  synthetic panels: worker x firm 145 s -> 1.3 s (10% movers) and 60 s -> 4 s (1%); with
+  year 222 s -> 6 s (1% movers); four FEs like D2's taxi spec 2,001 s -> 55 s.
+  `fe_method="pcg"` forces it; `"iterate"` keeps fixest's algorithm; `DFEOLS_DEMEAN=fixest`
+  makes `"auto"` skip the PCG.
+
 - `prep`'s source checksum no longer reads every file on the coordinator, one at a time,
   before the work starts (H's 901 files: 4.1 h, longer than its distributed scan; ZTF's 125:
   ~7 min). With an executor, the scan tasks hash their own files on the workers. And each

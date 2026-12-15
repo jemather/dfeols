@@ -1891,13 +1891,18 @@ def fit(
     drop_singletons : bool, default True
         Drop observations alone in a FE group, as fixest and pyfixest do.
     fe_tol : float, default 1e-10
-        Convergence tolerance of the iterative within-shard demeaning (alternating
-        projections): it stops when a sweep moves no entry by more than this.
-    fe_method : {"auto", "exact", "iterate"}, default "auto"
-        Within-shard demeaning. One FE is always one exact pass. With two, `"auto"` and
-        `"exact"` solve exactly (Schur complement), falling back to alternating projections
-        for a component too large or singular; `"iterate"` always uses alternating
-        projections, as do three or more FEs.
+        Convergence tolerance of the iterative within-shard demeaning: the relative residual
+        of the Schur PCG, or for alternating projections the largest change of a sweep
+        (columns are scaled to unit RMS first). Every result must also pass an independent
+        check (fereg's): in every FE level, the weighted residual mean is negligible, at
+        max(1e-8, fe_tol) (`Result.run["fe_check"]`).
+    fe_method : {"auto", "exact", "pcg", "iterate"}, default "auto"
+        Within-shard demeaning. One FE is always one exact pass. `"auto"`: with two FEs, an
+        exact Schur-complement solve when every connected component has at most 2,000 levels
+        on the smaller side; otherwise, and with three or more FEs, the FE with the most levels
+        eliminated and the others solved by preconditioned conjugate gradients (`"pcg"`), with
+        fixest's alternating projections as the fallback (`"iterate"` uses them always).
+        `"exact"`: the exact two-way solve up to 20,000 levels a component.
     crossing_fe : {"auto", "dense", "sparse", "iterate"}, default "auto"
         How FEs that cross the partition are absorbed: `"dense"` dummy columns, `"sparse"`
         per-level sums with a dense solve on the coordinator, `"iterate"` conjugate gradient
@@ -2004,7 +2009,7 @@ def fit(
         # exact one-pass demean is cheaper than writing and re-reading
         # n x k doubles on shared scratch.
         n_local = sum(1 for t in probe.fe_terms if ds.fes.get(t.base, {}).get("nested_in_partition"))
-        cache = n_local >= 3 or (n_local == 2 and fe_method == "iterate")
+        cache = n_local >= 3 or (n_local == 2 and fe_method in ("iterate", "pcg"))
     cache = bool(cache)
     iv_opts = {"estimator": estimator, "fuller": fuller} if probe.iv else {}
     if not probe.iv and (estimator != "2sls" or fuller is not None):

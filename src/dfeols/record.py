@@ -924,9 +924,17 @@ def to_estimation(
         if local_slopes
         else {0: "none", 1: "one-pass group demeaning"}.get(
             n_local,
-            "exact two-way (Schur complement), alternating projections as fallback"
-            if n_local == 2 and opts.get("fe_method", "auto") != "iterate"
-            else "alternating projections (pyfixest core)",
+            {
+                "iterate": "alternating projections (fixest's algorithm, Irons-Tuck)",
+                "exact": "exact two-way (Schur complement)",
+                "pcg": "largest FE eliminated, the others by block-preconditioned conjugate gradient; "
+                "alternating projections as fallback",
+            }.get(
+                opts.get("fe_method", "auto"),
+                ("exact two-way (Schur complement) up to 2,000 levels a component; else " if n_local == 2 else "")
+                + "largest FE eliminated, the others by block-preconditioned conjugate gradient; "
+                "alternating projections as fallback",
+            ),
         ),
         "solver": "Cholesky on the reduced normal equations",
         "tolerance": opts.get("fe_tol"),

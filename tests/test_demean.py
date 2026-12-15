@@ -164,3 +164,66 @@ def test_fit_reports_fe_check(tmp_path):
     if rec is not None:
         recs = rec if isinstance(rec, list) else [rec]
         assert recs[0]["extensions"]["dfeols"]["fe_check"] == fc
+
+
+def _disconnected(seed=4, nw=800, T=5, nf=60, move=0.01):
+    """Low mobility: the firm graph falls into many components, some single firms."""
+    y, x, codes = _low_mobility(seed=seed, nw=nw, T=T, nf=nf, move=move)
+    w = np.random.default_rng(seed).uniform(0.5, 2.0, len(y))
+    return np.column_stack([y, x, x * x]), codes, w
+
+
+@pytest.mark.parametrize("nfe", [2, 3])
+def test_schur_pcg_matches_iteration(nfe):
+    """The Schur PCG (largest FE eliminated, block-Jacobi CG on the rest) gives the same
+    residuals as fixest's iteration at a tight tolerance, weighted, with many components."""
+    from dfeols.demean_fx import demean_fx
+
+    X, codes, w = _disconnected()
+    dense = [dm.densify(c) for c in codes[:nfe]]
+    info = {}
+    out, ok = dm.schur_pcg(X, dense, w, 1e-12, info=info)
+    ref, ok2 = demean_fx(X, [d[0] for d in dense], w, 1e-14, 200_000)
+    assert ok and ok2 and info["steps"] > 0
+    np.testing.assert_allclose(out, ref, atol=1e-9 * np.abs(X).max())
+    assert dm.accuracy_check(out, X, dense, w).max() < 1e-10
+
+
+def test_auto_two_way_uses_pcg_past_exact_max(monkeypatch):
+    """Two FEs: the dense exact solve only up to EXACT_TWO_WAY_MAX levels a component, the PCG
+    past it; both agree."""
+    X, codes, w = _disconnected(move=0.2)
+    exact, _ = dm.demean(X, codes[:2], w, method="exact")
+    called = []
+    real = dm.schur_pcg
+    monkeypatch.setattr(dm, "schur_pcg", lambda *a, **k: called.append(1) or real(*a, **k))
+    monkeypatch.setattr(dm, "EXACT_TWO_WAY_MAX", 5)
+    out, ok = dm.demean(X, codes[:2], w, tol=1e-12)
+    assert ok and called
+    np.testing.assert_allclose(out, exact, atol=1e-9 * np.abs(X).max())
+
+
+def test_pcg_falls_back_to_iteration(monkeypatch):
+    """A PCG that does not converge hands the columns to fixest's iteration."""
+    X, codes, w = _disconnected()
+    monkeypatch.setattr(dm, "PCG_MAXITER", 1)
+    info = {}
+    out, ok = dm.demean(X, codes, w, tol=1e-12, info=info)
+    ref, _ = dm.demean(X, codes, w, tol=1e-12, method="iterate")
+    assert ok and info["check"].max() <= dm.CHECK_TOL
+    np.testing.assert_allclose(out, ref, atol=1e-9 * np.abs(X).max())
+
+
+def test_fit_pcg_equals_iterate(tmp_path):
+    """fit with three local FEs: fe_method auto (PCG) and iterate give the same estimates."""
+    import polars as pl
+
+    import dfeols
+
+    y, x, (wk, fm, yr) = _low_mobility(seed=5, move=0.02)
+    df = pl.DataFrame({"m": wk % 3, "worker": wk, "firm": (wk % 3) * 100 + fm, "year": yr, "y": y, "x": x})
+    ds = dfeols.prep(df, shard_dir=tmp_path / "s", partition="m", fixed_effects=["worker", "firm", "year"])
+    a = dfeols.fit(ds, "y ~ x | worker + firm + year", vcov="hetero")
+    b = dfeols.fit(ds, "y ~ x | worker + firm + year", vcov="hetero", fe_method="iterate")
+    np.testing.assert_allclose(a.coef(), b.coef(), rtol=1e-10)
+    np.testing.assert_allclose(np.diag(a.vcov()), np.diag(b.vcov()), rtol=1e-8)

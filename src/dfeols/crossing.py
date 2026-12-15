@@ -600,7 +600,8 @@ class BlockSolve:
     DENSE_MAX = 20_000
     PINV_MAX = 8_000
 
-    def __init__(self, B, singular: bool, name: str = ""):
+    def __init__(self, B, singular: bool, name: str = "", quiet: bool = False):
+        """quiet: log the summary at debug level (demean.schur_pcg builds one per shard)."""
         from scipy.sparse.csgraph import connected_components
 
         t = time.time()
@@ -653,7 +654,7 @@ class BlockSolve:
         used = [k for k, v in kinds.items() if v]
         self.kind = used[0] if len(used) == 1 else ("mixed" if used else "exact")
         self.kinds = kinds
-        log.info(
+        (log.debug if quiet else log.info)(
             "crossing FE %s: %s levels, %s nonzeros, %s components (largest %s): %s (%.1fs)",
             name,
             f"{self.P:,}",
@@ -663,7 +664,7 @@ class BlockSolve:
             ", ".join(f"{v:,} levels {k}" for k, v in kinds.items() if v) or "empty",
             time.time() - t,
         )
-        if self.diag_idx.size and not have_amg:
+        if self.diag_idx.size and not have_amg and not quiet:
             log.info("crossing FE %s: install pyamg (dfeols[amg]) for AMG on its large components", name)
 
     def _demean(self, v):

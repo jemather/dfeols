@@ -306,6 +306,88 @@ def accuracy_check(r, v, dense, w, slopes=None, intercept=None) -> np.ndarray:
     return out
 
 
+# Two FEs, method "auto": the dense exact Schur solve while every component has at most this
+# many levels on the Schur side. Its Cholesky is cubic: 10,000 firms in one component took 88 s
+# on 1M rows and 20,000 took 675 s on 2M, against seconds by schur_pcg (docs/fereg_review.md in
+# the data project, proposal 2)
+EXACT_TWO_WAY_MAX = 2_000
+PCG_MAXITER = 10_000
+PCG_STALL = 300  # stop when the worst column's residual has not reached a new low in this many steps
+
+
+def schur_pcg(x, dense, w, tol: float = 1e-10, maxiter: int = PCG_MAXITER, info: dict | None = None):
+    """Residuals of the columns of x on two or more FEs (dense: (codes, levels) pairs) by the
+    fereg paper's route (Schmieder 2026, section 5.4): eliminate the FE with the most levels
+    (a) exactly, and solve for the others stacked (Dr) by preconditioned CG,
+
+        S g = Dr' W (I - P_a) x,   S = Dr' W (I - P_a) Dr,   x~ = (I - P_a)(x - Dr g),
+
+    S applied by sparse products, never formed. Preconditioner: block-Jacobi over the remaining
+    FEs, each FE's own block S_qq = N_q - C_q' N_a^-1 C_q (C_q the cross-tab of a and q, a
+    graph Laplacian) solved by crossing.BlockSolve: per connected component, pinned, exactly
+    when small or dense, else one AMG V-cycle (pyamg), else its diagonal. All columns move
+    together (crossing.pcg), each stopping at a relative residual of tol.
+
+    On 1M-row synthetic panels against demean_fx: worker x firm x year with 1% movers 6 s vs
+    222 s, with 10% movers 3 s vs 4 s; driver x car x zone pair x date-hour 55 s vs 2,001 s.
+    Returns (x~, converged); `info` receives steps, the final relative residual and setup time.
+    """
+    import time
+
+    import scipy.sparse as sp
+
+    from .crossing import BlockSolve, pcg
+
+    X = np.asarray(x, dtype=np.float64)
+    one = X.ndim == 1
+    X = X[:, None] if one else X
+    n, k = X.shape
+    t0 = time.perf_counter()
+    order = sorted(range(len(dense)), key=lambda q: -dense[q][1])
+    ga, La = dense[order[0]]
+    ga = ga.astype(np.int64)
+    rest = [(dense[q][0].astype(np.int64), dense[q][1]) for q in order[1:]]
+    rows = np.arange(n)
+    w = np.asarray(w, dtype=np.float64)
+    Da = sp.csr_matrix((np.ones(n), (rows, ga)), shape=(n, La))
+    DaTw = sp.csr_matrix((w, (ga, rows)), shape=(La, n))
+    Na = np.bincount(ga, weights=w, minlength=La)
+    iNa = np.divide(1.0, Na, out=np.zeros(La), where=Na > 0)
+    offs = np.cumsum([0] + [L for _, L in rest])
+    P = int(offs[-1])
+    rc = np.concatenate([g + o for (g, _), o in zip(rest, offs[:-1])])
+    rr = np.tile(rows, len(rest))
+    Dr = sp.csr_matrix((np.ones(len(rc)), (rr, rc)), shape=(n, P))
+    DrTw = sp.csr_matrix((np.tile(w, len(rest)), (rc, rr)), shape=(P, n))
+
+    def Qa(U):  # (I - P_a) U
+        return U - Da @ ((DaTw @ U) * iNa[:, None])
+
+    def matvec(V):
+        return DrTw @ Qa(Dr @ V)
+
+    blocks = []
+    for g, L in rest:
+        C = sp.csr_matrix((w, (ga, g)), shape=(La, L))
+        Nq = np.bincount(g, weights=w, minlength=L)
+        blocks.append(BlockSolve((sp.diags(Nq) - C.T @ sp.diags(iNa) @ C).tocsr(), singular=True, quiet=True))
+
+    def precond(R):
+        out = np.empty_like(R)
+        for o0, o1, b in zip(offs[:-1], offs[1:], blocks):
+            out[o0:o1] = b.solve(np.ascontiguousarray(R[o0:o1]))
+        return out
+
+    Xa = Qa(X)
+    R = DrTw @ Xa
+    setup = time.perf_counter() - t0
+    G, steps, rel = pcg(matvec, R, precond, np.ones(P), tol, maxiter, stall_steps=PCG_STALL)
+    out = Xa - Qa(Dr @ G)
+    if info is not None:
+        info.update(steps=int(steps), rel=float(rel), setup=setup)
+    return (out[:, 0] if one else out), bool(rel <= tol)
+
+
 def demean(
     x: np.ndarray,
     fe_codes: list[np.ndarray],
@@ -355,7 +437,7 @@ def demean(
         if len(bad):
             retried = len(bad)
             t2 = max(tol * RETRY_FACTOR, RETRY_FLOOR)
-            m2 = "iterate" if method == "auto" else method
+            m2 = "pcg" if method in ("auto", "exact") else method
             o2, _ = _demean_core(Xs[:, bad], fe_codes, ww, t2, maxiter, m2, slopes, intercept)
             o2 = np.asarray(o2, dtype=np.float64).reshape(len(Xs), len(bad))
             c2 = accuracy_check(o2, Xs[:, bad], dense, ww, slopes, intercept)
@@ -384,13 +466,15 @@ def _demean_core(
 ) -> tuple[np.ndarray, bool]:
     """Demean the columns of x by the given FEs (unchecked; demean wraps it).
 
-    One FE: exact one pass. Two FEs: exact Schur-complement solve (method
-    "auto"/"exact"), falling back to iteration if a connected component is too large or
-    numerically singular. Three or more, or method="iterate": fixest's algorithm in
-    coefficient space (demean_fx). The environment variable DFEOLS_DEMEAN=pyfixest uses
-    the earlier row-space alternating projections (pyfixest's compiled core, or the NumPy
-    fallback) instead, for comparison: on Poisson working weights they can stop at
-    maxiter far from the solution (D13 BYZ, 2026-11-23).
+    One FE: exact one pass. Two FEs, method "auto": exact Schur-complement solve when every
+    connected component has at most EXACT_TWO_WAY_MAX levels on the Schur side ("exact": up to
+    20,000, else an error). Otherwise, and for three or more FEs ("auto" or "pcg"): schur_pcg,
+    the FE with the most levels eliminated and the rest by preconditioned CG; if that does not
+    converge, and for method="iterate", fixest's algorithm in coefficient space (demean_fx).
+    The environment variable DFEOLS_DEMEAN=fixest makes "auto" skip the PCG (for comparison);
+    DFEOLS_DEMEAN=pyfixest uses the earlier row-space alternating projections (pyfixest's
+    compiled core, or the NumPy fallback) instead of demean_fx: on Poisson working weights they
+    can stop at maxiter far from the solution (D13 BYZ, 2026-11-23).
 
     `slopes` (one entry per FE: None, or an (n, s) array of its slope variables) and
     `intercept` (per FE; False for fe[[x]]) give FEs with varying slopes: demean_slopes.
@@ -406,14 +490,23 @@ def _demean_core(
         return _one_way(x, g.astype(np.int64), ng, w), True
     if len(dense) == 2 and method in ("auto", "exact"):
         try:
-            return exact_two_way(x, dense[0][0], dense[1][0], w), True
+            mb = EXACT_TWO_WAY_MAX if method == "auto" else 20_000
+            return exact_two_way(x, dense[0][0], dense[1][0], w, max_block=mb), True
         except (ValueError, np.linalg.LinAlgError) as e:
             if method == "exact":
                 raise
             import logging
 
-            logging.getLogger("dfeols").debug("exact two-way demeaning fell back to iteration: %s", e)
-    if os.environ.get("DFEOLS_DEMEAN", "fixest") != "pyfixest":
+            logging.getLogger("dfeols").debug("exact two-way demeaning: %s; using Schur PCG", e)
+    env = os.environ.get("DFEOLS_DEMEAN", "pcg")
+    if method == "pcg" or (method == "auto" and env == "pcg"):
+        out, ok = schur_pcg(x, dense, w, tol, min(maxiter, PCG_MAXITER))
+        if ok:
+            return out, True
+        import logging
+
+        logging.getLogger("dfeols").debug("Schur PCG did not converge; using alternating projections")
+    if env != "pyfixest":
         from .demean_fx import demean_fx
 
         return demean_fx(x, [d[0] for d in dense], w, tol, maxiter)
