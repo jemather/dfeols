@@ -70,3 +70,97 @@ def test_numpy_fallback_slow_panel():
 def test_drop_singletons_when_every_row_is_one():
     keep = dm.drop_singletons([np.arange(5), np.zeros(5, np.int64)])
     assert not keep.any()
+
+
+def _low_mobility(seed=0, nw=600, T=6, nf=40, move=0.05):
+    rng = np.random.default_rng(seed)
+    firm = np.empty((nw, T), np.int64)
+    firm[:, 0] = rng.integers(0, nf, nw)
+    for t in range(1, T):
+        mv = rng.random(nw) < move
+        firm[:, t] = np.where(mv, rng.integers(0, nf, nw), firm[:, t - 1])
+    wk, fm, yr = np.repeat(np.arange(nw), T), firm.ravel(), np.tile(np.arange(T), nw)
+    aw, af, ay = rng.normal(size=nw), rng.normal(size=nf), rng.normal(size=T)
+    x = 0.5 * aw[wk] + 0.8 * af[fm] + 0.3 * ay[yr] + rng.normal(size=len(wk))
+    y = 2.0 * x + aw[wk] + af[fm] + ay[yr] + rng.normal(size=len(wk))
+    return y, x, [wk, fm, yr]
+
+
+def _exact_b(y, x, codes):
+    cols = [x[:, None]]
+    for k, c in enumerate(codes):
+        D = np.zeros((len(c), c.max() + 1))
+        D[np.arange(len(c)), c] = 1.0
+        cols.append(D if k == 0 else D[:, 1:])
+    return np.linalg.lstsq(np.hstack(cols), y, rcond=None)[0][0]
+
+
+@pytest.mark.parametrize("s", [1.0, 1e-6, 1e-9, 1e6])
+def test_rescaled_covariate_three_fes(s):
+    """fereg paper, footnote 1: fixest's stopping rule (absolute changes) stopped early on a
+    covariate with a tiny scale. Before the fix, x * 1e-9 with three FEs gave b 0.6% off,
+    reported converged. Columns are now scaled before iterating."""
+    y, x, codes = _low_mobility()
+    w = np.ones(len(y))
+    info = {}
+    Xt, ok = dm.demean(np.column_stack([y, x * s]), codes, w, tol=1e-10, info=info)
+    assert ok
+    b = (Xt[:, 1] @ Xt[:, 0]) / (Xt[:, 1] @ Xt[:, 1]) * s
+    np.testing.assert_allclose(b, _exact_b(y, x, codes), rtol=1e-10)
+    assert info["check"].shape == (3, 2) and info["check"].max() <= dm.CHECK_TOL
+
+
+def test_accuracy_check_statistic():
+    """~0 on an exact result; large on a result that is not demeaned; for a slope FE also
+    the slope moments."""
+    x, fes, w = _problem(seed=2)
+    dense = [dm.densify(c) for c in fes[:2]]
+    exact = dm.exact_two_way(x, dense[0][0], dense[1][0], w)
+    assert dm.accuracy_check(exact, x, dense, w).max() < 1e-12
+    assert dm.accuracy_check(x, x, dense, w).max() > 1e-2
+    g, ng = dense[0]
+    S = np.random.default_rng(0).normal(size=len(g))
+    once = dm._one_way(x, g.astype(np.int64), ng, w)  # intercept only: slope moments not zero
+    assert dm.accuracy_check(once, x, [dense[0]], w, [S], [True]).max() > 1e-3
+    fit, ok = dm.demean(x, [fes[0]], w, slopes=[S[:, None]], intercept=[True])
+    assert ok and dm.accuracy_check(fit, x, [dense[0]], w, [S], [True]).max() < 1e-10
+
+
+def test_failing_check_demeans_again(monkeypatch):
+    """A result that fails the check is demeaned again at a tighter tol, and reported."""
+    y, x, codes = _low_mobility(seed=1)
+    w = np.ones(len(y))
+    core = dm._demean_core
+    calls = []
+
+    def first_one_sweep(x, fe_codes, w, tol, maxiter, *a, **k):
+        calls.append(tol)
+        return core(x, fe_codes, w, tol, 1 if len(calls) == 1 else maxiter, *a, **k)
+
+    monkeypatch.setattr(dm, "_demean_core", first_one_sweep)
+    info = {}
+    Xt, ok = dm.demean(np.column_stack([y, x]), codes, w, tol=1e-10, info=info)
+    assert ok and info["retried"] == 2 and len(calls) == 2 and calls[1] < 1e-10
+    assert info["check"].max() <= dm.CHECK_TOL
+    b = (Xt[:, 1] @ Xt[:, 0]) / (Xt[:, 1] @ Xt[:, 1])
+    np.testing.assert_allclose(b, _exact_b(y, x, codes), rtol=1e-10)
+
+
+def test_fit_reports_fe_check(tmp_path):
+    """fit carries the worst check statistic per local FE into Result.run and the record."""
+    import polars as pl
+
+    import dfeols
+
+    y, x, (wk, fm, yr) = _low_mobility(seed=3)
+    df = pl.DataFrame({"m": 0, "worker": wk, "firm": fm, "year": yr, "y": y, "x": x * 1e-9})
+    ds = dfeols.prep(df, shard_dir=tmp_path / "s", partition="m", fixed_effects=["worker", "firm", "year"])
+    r = dfeols.fit(ds, "y ~ x | worker + firm + year")
+    np.testing.assert_allclose(r.coef()[0] * 1e-9, _exact_b(y, x, [wk, fm, yr]), rtol=1e-10)
+    fc = r.run["fe_check"]
+    assert set(fc["statistic"]) == {"worker", "firm", "year"}
+    assert max(fc["statistic"].values()) <= fc["tolerance"] == dm.CHECK_TOL
+    rec = r.to_estimation() if hasattr(r, "to_estimation") else None
+    if rec is not None:
+        recs = rec if isinstance(rec, list) else [rec]
+        assert recs[0]["extensions"]["dfeols"]["fe_check"] == fc

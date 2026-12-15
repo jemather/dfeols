@@ -277,6 +277,18 @@ break the API).
 
 ### Fixed
 
+- Iterated demeaning of FEs nested in the partition (three or more, two with `fe_method="iterate"`
+  or a too-large Schur block, and varying slopes) stopped far too early on a column with a small
+  scale: fixest's stopping rule compares absolute changes with `fe_tol`. With `x * 1e-9` and
+  three FEs, b was 0.6% off and the fit reported converged (fereg paper, Schmieder 2026,
+  footnote 1). `demean` now scales each column to unit
+  weighted RMS before iterating and back after (exact, demeaning is linear), and checks every
+  result independently, as fereg does: in every level of every FE, |sum_g w r| / sqrt(sum_g w)
+  over the column's scale (and the slope moments for a FE with slopes) must be at most
+  max(1e-8, `fe_tol`). Columns that fail are demeaned once more at `fe_tol` x 1e-3; still
+  failing, the fit reports not converged. The worst statistic per local FE is in
+  `Result.run["fe_check"]` and the record's `extensions.dfeols.fe_check`.
+
 - A regressor or outcome whose mean is large next to its spread no longer loses its
   centered sum of squares: `x + 1e9` with `x` 0/1 was dropped as collinear in `fit` and in
   sessions, and R2's total sum of squares (and IV first stages') lost digits the same way.

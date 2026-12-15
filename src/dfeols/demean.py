@@ -265,6 +265,47 @@ def _map_numpy(x, flist, w, tol, maxiter):
     return x0, False
 
 
+# The accuracy check (fereg, Schmieder 2026, eq. 6): every FE level's weighted residual sum,
+# sqrt(n_g) |mean_g r| / s with s the larger weighted norm of the column before and after, at most
+# CHECK_TOL (or the demeaning's own tol, if looser). A failing column is demeaned again at
+# tol * RETRY_FACTOR (not below RETRY_FLOOR) once.
+CHECK_TOL = 1e-8
+RETRY_FACTOR = 1e-3
+RETRY_FLOOR = 1e-15
+
+
+def accuracy_check(r, v, dense, w, slopes=None, intercept=None) -> np.ndarray:
+    """fereg's check for each column of r (the demeaned v): the largest, over every level of
+    every FE, of |sum_g w r| / sqrt(sum_g w) / s, s = max(||v||_W, ||r||_W) per column. For a
+    FE with slopes, also the slope moments sum_g w r S_j, scaled by sqrt(sum_g w S_j^2). Returns
+    an (n_fe, k) array; 0 for an all-zero column."""
+    r = r[:, None] if r.ndim == 1 else r
+    v = v[:, None] if v.ndim == 1 else v
+    k = r.shape[1]
+    out = np.zeros((len(dense), k))
+    if not len(r) or not k:
+        return out
+    s = np.maximum(np.sqrt(w @ (v * v)), np.sqrt(w @ (r * r)))
+    s = np.where(s > 0, s, 1.0)
+    wr = r * w[:, None]
+    for q, (g, ng) in enumerate(dense):
+        g = g.astype(np.int64)
+        terms = []
+        if intercept is None or intercept[q]:
+            terms.append(np.ones(len(g)))
+        S = slopes[q] if slopes is not None else None
+        if S is not None:
+            S = S[:, None] if S.ndim == 1 else S
+            terms.extend(S.T)
+        for z in terms:
+            nz = np.bincount(g, weights=w * z * z, minlength=ng)
+            den = np.sqrt(np.where(nz > 0, nz, 1.0))
+            for j in range(k):
+                sg = np.bincount(g, weights=wr[:, j] * z, minlength=ng)
+                out[q, j] = max(out[q, j], float((np.abs(sg) / den).max(initial=0.0)) / s[j])
+    return out
+
+
 def demean(
     x: np.ndarray,
     fe_codes: list[np.ndarray],
@@ -274,8 +315,74 @@ def demean(
     method: str = "auto",
     slopes: list | None = None,
     intercept: list[bool] | None = None,
+    info: dict | None = None,
 ) -> tuple[np.ndarray, bool]:
-    """Demean the columns of x by the given FEs.
+    """Demean the columns of x by the given FEs, checked: see _demean_core for the methods.
+
+    The iterative methods stop on absolute changes (fixest's rule), so a column with a tiny
+    scale stopped far too early (x * 1e-9 with three FEs: b off by 0.6%, reported converged;
+    the example of the fereg paper, Schmieder 2026, footnote 1). Each column is therefore
+    scaled to unit weighted RMS first and back after, which is exact (demeaning is linear).
+    Then every result with two or more FEs or a slope must pass accuracy_check at
+    max(CHECK_TOL, tol); failing columns are demeaned once more at a tighter tol. The check
+    decides convergence: the result reports not converged only if a column still fails.
+
+    `info`, if given, receives "check" (the (n_fe, k) statistics of the result), "check_tol"
+    and "retried" (columns demeaned again).
+    """
+    x = np.asarray(x, dtype=np.float64)
+    one = x.ndim == 1
+    X = x[:, None] if one else x
+    if not fe_codes or not len(X) or not X.shape[1]:
+        if info is not None:
+            info.update(check=np.zeros((len(fe_codes), X.shape[1])), check_tol=CHECK_TOL, retried=0)
+        return x, True
+    ww = np.asarray(w, dtype=np.float64)
+    sw = ww.sum()
+    scale = np.sqrt((ww @ (X * X)) / sw) if sw > 0 else np.ones(X.shape[1])
+    scale = np.where(np.isfinite(scale) & (scale > 0), scale, 1.0)
+    Xs = X / scale
+    out, ok = _demean_core(Xs, fe_codes, ww, tol, maxiter, method, slopes, intercept)
+    out = np.asarray(out, dtype=np.float64)
+    out = out[:, None] if out.ndim == 1 else out
+    has_slopes = slopes is not None and any(S is not None for S in slopes)
+    retried = 0
+    lim = max(CHECK_TOL, tol)
+    if len(fe_codes) >= 2 or has_slopes:
+        dense = [densify(c) for c in fe_codes]
+        chk = accuracy_check(out, Xs, dense, ww, slopes, intercept)
+        bad = np.flatnonzero(chk.max(0) > lim)
+        if len(bad):
+            retried = len(bad)
+            t2 = max(tol * RETRY_FACTOR, RETRY_FLOOR)
+            m2 = "iterate" if method == "auto" else method
+            o2, _ = _demean_core(Xs[:, bad], fe_codes, ww, t2, maxiter, m2, slopes, intercept)
+            o2 = np.asarray(o2, dtype=np.float64).reshape(len(Xs), len(bad))
+            c2 = accuracy_check(o2, Xs[:, bad], dense, ww, slopes, intercept)
+            better = c2.max(0) < chk[:, bad].max(0)
+            out[:, bad[better]] = o2[:, better]
+            chk[:, bad[better]] = c2[:, better]
+        # the check decides (as in fereg): a column that hit maxiter but passes it is accepted
+        ok = not (chk.max(0) > lim).any()
+    else:
+        chk = np.zeros((len(fe_codes), X.shape[1]))
+    if info is not None:
+        info.update(check=chk, check_tol=lim, retried=retried)
+    out = out * scale
+    return (out[:, 0] if one else out), bool(ok)
+
+
+def _demean_core(
+    x: np.ndarray,
+    fe_codes: list[np.ndarray],
+    w: np.ndarray,
+    tol: float = 1e-10,
+    maxiter: int = 100_000,
+    method: str = "auto",
+    slopes: list | None = None,
+    intercept: list[bool] | None = None,
+) -> tuple[np.ndarray, bool]:
+    """Demean the columns of x by the given FEs (unchecked; demean wraps it).
 
     One FE: exact one pass. Two FEs: exact Schur-complement solve (method
     "auto"/"exact"), falling back to iteration if a connected component is too large or

@@ -23,6 +23,7 @@ from scipy.linalg import cho_factor, cho_solve
 
 from . import iv as _iv
 from . import rowhash
+from .demean import CHECK_TOL
 from .executors import Reduce, SerialExecutor, holds_pool
 from .formula import fe_components, parse
 from .linalg import (
@@ -2225,6 +2226,8 @@ def fit(
             "rows_in": 0,
             "sumw": 0.0,
             "converged": True,
+            "fe_check": np.zeros(len(plan.local_fes)),
+            "fe_retried": 0,
             "fe_levels": np.zeros(len(plan.local_fes), np.int64),
             "local_nested": np.ones(len(plan.local_fes), bool),
             "gpresent": [np.zeros(L, bool) for *_, L in plan.global_fes],
@@ -2294,6 +2297,9 @@ def fit(
                     acc["gram"].add(cr["part"], tid)
             acc["row_n"][tid] = r["n"]
             acc["converged"] &= r["converged"]
+            if r.get("fe_check") is not None and len(r["fe_check"]) == len(acc["fe_check"]):
+                acc["fe_check"] = np.maximum(acc["fe_check"], r["fe_check"])
+            acc["fe_retried"] += int(r.get("fe_retried", 0))
             acc["fe_levels"] += np.asarray(r["fe_levels"], np.int64)
             for i, p in enumerate(r["global_present"]):
                 merge_present(acc["gpresent"][i], p)
@@ -2750,6 +2756,15 @@ def fit(
             "columns": list(plan.row_key_cols),
         }
     run["converged"] = bool(acc["converged"])
+    if "fe_check" in acc and len(plan.local_fes):
+        # fereg's accuracy check of the local demeaning (demean.accuracy_check), worst over
+        # shards and columns, per local FE; columns demeaned again at a tighter tolerance
+        lab = dict(zip(plan.fe_keys, plan.fe_labels))
+        run["fe_check"] = {
+            "statistic": {lab.get(k, str(k)): float(v) for (k, _), v in zip(plan.local_fes, acc["fe_check"])},
+            "tolerance": max(CHECK_TOL, float(plan.fe_tol)),
+            "retried_columns": int(acc.get("fe_retried", 0)),
+        }
     run["fe_nested_in_cluster"] = nested
     if two_way:  # as sessions write it: each count, and which clusters each nested FE is in
         run.update(two_way)

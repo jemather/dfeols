@@ -1041,6 +1041,8 @@ def to_estimation(
         ext["row_key"] = run["row_key"]
     if absorption:
         ext["absorption"] = absorption
+    if run.get("fe_check"):  # fereg's accuracy check of the local demeaning (demean.accuracy_check)
+        ext["fe_check"] = run["fe_check"]
     if iv:
         at = "structures.first_stage_vcov" if first_stage_vcov else "omitted"
         ext["first_stage"] = _first_stage_ext(iv, at)

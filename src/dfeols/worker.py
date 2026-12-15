@@ -838,7 +838,8 @@ def _round1_sparse(
     if n:
         YX0 = np.hstack([Y, X])
         YX, converged = demean(
-            _warm_start(plan, shard_id, df, YX0), local_codes, w, plan.fe_tol, plan.fe_maxiter, plan.fe_method
+            _warm_start(plan, shard_id, df, YX0), local_codes, w, plan.fe_tol, plan.fe_maxiter, plan.fe_method,
+            info=T.setdefault("_check", {}),
         )
         if warm_save:
             _warm_save(plan, shard_id, df, YX0, YX)
@@ -1043,6 +1044,14 @@ def _round1(plan: Plan, shard_id: int, files: list[str], write_cache: bool):
         "global_present": gpresent,
         "converged": converged,
     }
+    chk = T.pop("_check", None)
+    nfe = len(local_codes)
+    # fereg's accuracy check of this shard's demeaning (demean.accuracy_check): the worst
+    # statistic per local FE over the columns, and how many columns were demeaned again
+    out["fe_check"] = (
+        np.asarray(chk["check"], np.float64).max(1, initial=0.0) if chk and "check" in chk else np.zeros(nfe)
+    )
+    out["fe_retried"] = int(chk.get("retried", 0)) if chk else 0
     if plan.factor:  # each dummy's sum of w^2 on the sample (dfeols.sunab's share variance)
         out["factor_w2"] = np.bincount(df[plan.factor["name"]].to_numpy().astype(np.int64), weights=w * w,
                                        minlength=int(plan.factor["n"]) + 1)  # fmt: skip
@@ -1099,6 +1108,7 @@ def _round1_dense(
             plan.fe_method,
             slopes=plan.local_slope_columns(df) if plan.slopes else None,
             intercept=plan.local_intercept,
+            info=T.setdefault("_check", {}),
         )
         if warm_save:
             _warm_save(plan, shard_id, df, YZ0, YZ)
