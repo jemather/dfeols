@@ -1296,3 +1296,151 @@ def test_durable_running_sums_count_against_step_task_memory(monkeypatch, caplog
     with caplog.at_level(logging.WARNING, logger="dfeols"):
         assert durable_held_fraction(plan, 36_500_000, 4, SimpleNamespace(worker_memory=4e9)) == 0.5
     assert any("Use bigger workers" in r.getMessage() for r in caplog.records)
+
+
+def _round1_parts(P1, P, n, seed):
+    """Random round-1 parts as level_sums_of gives them: ((levels, sums), cross-tab)."""
+    import numpy as np
+
+    from dfeols.worker import shard_xtab
+
+    rng = np.random.default_rng(seed)
+    parts = []
+    for _ in range(n):
+        idx = np.sort(rng.choice(P, size=rng.integers(1, P // 2), replace=False))
+        S = rng.normal(size=(len(idx), 4))
+        rows = rng.integers(5, 60)
+        g = np.vstack([rng.integers(0, P1, rows), rng.integers(P1, P, rows)])
+        parts.append(((idx, S), shard_xtab(g, rng.random(rows), P1, P)))
+    return parts
+
+
+@pytest.mark.parametrize("trees", [1, 3])
+def test_round1_fold_equals_level_sums_combine(trees, monkeypatch):
+    """Durable round-1 sums (round1_fold, round1_seal) equal the combine trees' sum
+    (level_sums_combine), per-level sums and cross-tab, with a seal in mid-pass (a flush)
+    followed by more shards, and pending cross-tabs merged several times on the way."""
+    import numpy as np
+
+    from dfeols import crossing as cx
+
+    monkeypatch.setattr(cx, "XTAB_FOLD_MIN", 8)
+    P1, P = 23, 61
+    parts = _round1_parts(P1, P, 40, seed=trees)
+    (widx, wS), wxt = cx.level_sums_combine(*parts, P=P)
+    bounds = None if trees == 1 else cx.tree_bounds(P, trees)
+    xbounds = None if trees == 1 else cx.tree_bounds(P1, trees) * (P - P1)
+    got = []
+    for j in range(trees):
+        acc = None
+        for i, p in enumerate(parts):
+            if bounds is not None:
+                p = (cx._slice_levels(p[0], int(bounds[j]), int(bounds[j + 1])),
+                     cx._slice_xtab(p[1], int(xbounds[j]), int(xbounds[j + 1])))
+            acc = cx.round1_fold(acc, p, j, P=P, bounds=bounds)
+            if i == 17:
+                cx.round1_seal(acc)  # a flush: the sum goes on from here
+        got.append(cx.round1_seal(acc))
+    (idx, S), xt = cx.level_sums_combine(*got, P=P) if trees > 1 else got[0]
+    if trees > 1:  # the trees' cross-tabs are disjoint key ranges: joined, as level_sums_done does
+        xt = cx.join_xtabs([g[1] for g in got])
+    np.testing.assert_array_equal(idx, widx)
+    np.testing.assert_allclose(S, wS, rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(xt[0], wxt[0])
+    np.testing.assert_allclose(xt[1], wxt[1], rtol=1e-12)
+
+
+def test_round1_fold_drops_the_cross_tab_past_its_share(monkeypatch):
+    """A running cross-tab past XTAB_FOLD_SHARE of the worker is dropped (CG then uses Jacobi)
+    and the shards still to run are told to skip theirs (over_flag "xtab"), as in
+    level_sums_combine; a part that comes already dropped drops the sum. The per-level sums
+    are kept either way."""
+    from dfeols import crossing as cx
+
+    monkeypatch.setattr(cx, "XTAB_FOLD_MIN", 1)
+    monkeypatch.setattr(cx, "_OVER", set())
+    P1, P = 23, 61
+    parts = _round1_parts(P1, P, 6, seed=7)
+    acc = None
+    for p in parts:
+        acc = cx.round1_fold(acc, p, 0, P=P, worker_bytes=1000, token="t-fold")
+    lev, xt = cx.round1_seal(acc, worker_bytes=1000, token="t-fold")
+    assert cx._xtab_dropped(xt) and "durable round-1 sums" in xt["reason"]
+    assert cx.over_flag("t-fold", "xtab")
+    assert len(lev[0]) > 0
+    acc = cx.round1_fold(None, parts[0], 0, P=P)
+    acc = cx.round1_fold(acc, (parts[1][0], cx.xtab_dropped("too big")), 0, P=P)
+    acc = cx.round1_fold(acc, parts[2], 0, P=P)
+    assert cx.round1_seal(acc)[1]["reason"] == "too big"
+
+
+def test_durable_round1_sums_only_where_round_1_is_checkpointed(monkeypatch, tmp_path):
+    """Durable round-1 sums go with DFEOLS_DURABLE_CG, a work directory and a checkpointed
+    round 1; they write hourly by default (DFEOLS_DURABLE_ROUND1_FLUSH_S overrides), and their
+    memory (round1_fold_bytes) counts the cross-tab up to its share of the worker."""
+    from types import SimpleNamespace
+
+    from dfeols import crossing as cx
+    from dfeols import estimate as est
+
+    plan = SimpleNamespace(crossing_iterate=True, level_nnz=0, glm=False, sidecar_dir=None, iter_token="t")
+    monkeypatch.delenv("DFEOLS_DURABLE_CG", raising=False)
+    monkeypatch.delenv("DFEOLS_DURABLE_ROUND1_FLUSH_S", raising=False)
+    assert est._durable_round1_sums(plan, tmp_path, 100, 5, 1, 64e9) == {}
+    monkeypatch.setenv("DFEOLS_DURABLE_CG", "1")
+    assert est._durable_round1_sums(plan, None, 100, 5, 1, 64e9) == {}
+    assert est._durable_round1_sums(SimpleNamespace(**{**vars(plan), "level_nnz": 10}), tmp_path, 100, 5, 1, 64e9) == {}
+    d = est._durable_round1_sums(plan, tmp_path, 100, 5, 3, 64e9)
+    assert d["store"] == str(tmp_path / "round1_sums") and d["flush_s"] == 3600.0
+    monkeypatch.setenv("DFEOLS_DURABLE_ROUND1_FLUSH_S", "60")
+    assert est._durable_round1_sums(plan, tmp_path, 100, 5, 1, 64e9)["flush_s"] == 60.0
+    P = 36_500_000  # D11 H L3: ~3.2 GB of per-level sums, ~8.2 GB of cross-tab at 4 a level
+    assert cx.round1_fold_bytes(P, 5, 64e9) == cx.step_fold_bytes(P, 5) + int(cx.xtab_gb(4 * P) * 1e9)
+    assert cx.round1_fold_bytes(P, 5, 8e9) == cx.step_fold_bytes(P, 5) + int(0.25 * 8e9)
+
+
+def test_fit_with_durable_round1_sums_equals_in_process(tmp_path, monkeypatch, caplog):
+    """Plan C with level space off (as D11 H L3) on Dask with DFEOLS_DURABLE_CG: round 1's
+    per-level sums and cross-tab come from the workers' files (round1_fold) and the fit equals
+    the in-process one, cross-tab preconditioner and all. A rerun in the same work directory
+    takes round 1 from its checkpoint."""
+    import logging
+    import sys
+    from pathlib import Path
+
+    import numpy as np
+    import polars as pl
+
+    import dfeols
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from simdata import sim_panel
+
+    d = sim_panel().with_columns(cw=(pl.col("id_f") % 100) * 100 + pl.col("week"))
+    ds = dfeols.prep(
+        d, shard_dir=tmp_path / "s", partition="id_a", fixed_effects=["spell", "cw", "week"], target_rows=3000
+    )
+    f = "eng ~ feat + posts | spell + cw + week"
+    kw = dict(crossing_fe="iterate", log_every=1e9, level_space_gb=0)
+    a = dfeols.fit(ds, f, executor=_NoReduce(), workdir=str(tmp_path / "a"), **kw)
+    monkeypatch.setenv("DFEOLS_DURABLE_CG", "1")
+    monkeypatch.setenv("DFEOLS_DURABLE_ROUND1_FLUSH_S", "0")
+    monkeypatch.setenv("DFEOLS_DURABLE_FLUSH_S", "0")
+    distributed = pytest.importorskip("distributed")
+    with (
+        caplog.at_level(logging.INFO, logger="dfeols"),
+        distributed.LocalCluster(n_workers=2, threads_per_worker=1, dashboard_address=None) as lc,
+        distributed.Client(lc) as c,
+    ):
+        b = dfeols.fit(
+            ds, f, executor=DaskExecutor(c, max_workers=2, tick=0.1), workdir=str(tmp_path / "b"), **kw
+        )
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("durable round 1 sums hold up to" in m for m in msgs)
+    assert any(m.startswith("round1 ") and "files written by the workers" in m for m in msgs)
+    assert not (tmp_path / "b" / "round1_sums").exists() or not any((tmp_path / "b" / "round1_sums").rglob("*.pkl"))
+    ca, cb = a.options["crossing_cg"], b.options["crossing_cg"]
+    assert cb["mode"] == "pass" and cb["xtab_dropped"] is None and cb["preconditioner"] == "xtab"
+    assert cb["preconditioner"] == ca["preconditioner"] and cb["steps"] == ca["steps"]
+    np.testing.assert_allclose(a.coef(), b.coef(), rtol=1e-10)
+    np.testing.assert_allclose(a.vcov(), b.vcov(), rtol=1e-8)

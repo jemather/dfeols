@@ -1035,6 +1035,32 @@ def _durable_cg_sums(plan, P: int, n_trees: int) -> dict:
     }
 
 
+ROUND1_FLUSH_S = 3600.0  # durable round-1 sums: a worker's writes in mid-round, at most hourly
+
+
+def _durable_round1_sums(plan, wd, P: int, c: int, n_trees: int, wbytes: int) -> dict:
+    """Reduce fields for durable round-1 sums, with DFEOLS_DURABLE_CG and a checkpointed round 1
+    (_round1_checkpointed, a work directory): each worker folds its shards' per-level sums and
+    cross-tab into one running sum (crossing.round1_fold) and writes it to
+    `<work dir>/round1_sums/` every DFEOLS_DURABLE_ROUND1_FLUSH_S seconds (default an hour, Ted
+    2026-12-16: fewer mid-round writes, so only rounds of hours write more than once) and at the
+    end of the round. A worker lost in round 1 then costs its shards since its last write, not
+    every shard under its part of the combine trees (H L3 36853632: one worker killed at 00:00
+    Dec 15, 10,218 shards recomputed, then lost again with the pool, ~12 h)."""
+    from . import crossing as cx
+
+    if not os.environ.get("DFEOLS_DURABLE_CG") or not wd or not _round1_checkpointed(plan):
+        return {}
+    bounds = None if n_trees == 1 else cx.tree_bounds(P, n_trees)
+    return {
+        "store": str(Path(wd) / "round1_sums"),
+        "fold": functools.partial(cx.round1_fold, P=P, bounds=bounds, worker_bytes=wbytes or None,
+                                  token=plan.iter_token),
+        "seal": functools.partial(cx.round1_seal, worker_bytes=wbytes or None, token=plan.iter_token),
+        "flush_s": float(os.environ.get("DFEOLS_DURABLE_ROUND1_FLUSH_S", str(ROUND1_FLUSH_S))),
+    }
+
+
 def _cg_scale(acc: dict, diag: np.ndarray, act: np.ndarray, c: int) -> np.ndarray | None:
     """Per column of the CG right-hand side R = D~'W [Z~ Y~]: the size it would have without
     cancellation, sqrt(max diag A) x sqrt(the column's Z~'W Z~ or Y~'W Y~), an upper bound on
@@ -2418,7 +2444,20 @@ def fit(
                     # for its combines; several: each its share of the estimate
                     combine_gb=None if plan.xtab and k1 == 1 else combine_need_gb(P_all, c1, plan.xtab) / k1,
                     trees=k1,
+                    **_durable_round1_sums(plan, wd, P_all, c1, k1, wb),
                 )
+                if reduce.store and wb:
+                    # the running sums are held beside the worker's tasks all round 1: the
+                    # tasks share the rest of its memory (as durable_held_fraction for CG)
+                    from .crossing import round1_fold_bytes
+
+                    held = min(round1_fold_bytes(P_all, c1, wb) / wb, 0.5)
+                    if prog.task_gb is not None:
+                        prog.task_gb = prog.task_gb / (1 - held)
+                    log.info("fit %s: durable round 1 sums hold up to %.1f GB a worker, written every "
+                             "%s; round 1 tasks ask %.0f%% more memory", label,
+                             round1_fold_bytes(P_all, c1, wb) / 1e9, fmt_td(reduce.flush_s) if reduce.flush_s
+                             else "pass end", 100 * held / (1 - held))
             params = inspect.signature(executor.run).parameters
             # plan C: round 1 leaves each shard's state in its worker's cache, where the CG steps go
             aff = {"affinity": plan.iter_token} if plan.crossing_iterate and "affinity" in params else {}

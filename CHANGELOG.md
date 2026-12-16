@@ -9,6 +9,18 @@ break the API).
 
 ### Added
 
+- Durable round-1 sums, with the same switch as the CG sums (`DFEOLS_DURABLE_CG=1`), in a
+  crossing-FE fit with a pass per CG step and a work directory: each worker adds its shards'
+  per-level sums and cross-tab into one running sum (`crossing.round1_fold`) and writes it to
+  `<workdir>/round1_sums/` every `DFEOLS_DURABLE_ROUND1_FLUSH_S` seconds (default 3600, Ted:
+  an hour, so only rounds of hours write in mid-round) and at the end of round 1. The
+  coordinator sums the files and reruns only the shards a lost worker had not written. Before,
+  round 1's sums stayed in worker memory in the combine trees: on OSCER (H L3, job 36853632)
+  one worker killed at 00:00 sent 10,218 finished shards back to be computed again, the pool
+  ran out before they were, and round 1 took 14 h against 1.5 h. A worker's running sums
+  (up to ~3 GB of per-level sums and its cross-tab, at most 25% of the worker, past which the
+  cross-tab is dropped and CG uses Jacobi) count against round 1's task memory. The combine
+  trees' work moves to the coordinator, once.
 - Worker pool: idle workers are kept about as long as a replacement would wait in the queue,
   1.25 x the measured queue wait (replace-ahead's), between `idle_minutes` and
   `keep_cap_minutes` (default 60), instead of a fixed `idle_minutes`; and while a fit holds the

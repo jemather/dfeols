@@ -54,6 +54,14 @@ XTAB_MERGE_BYTES = 40
 # than WORKER_SHARE, because what it drops is the preconditioner (CG goes on with Jacobi, at
 # ~40x the steps on D11 L3), not a level-space A the passes can stand in for
 XTAB_WORKER_SHARE = 0.85
+# Durable round-1 sums (round1_fold): the share of a worker a running cross-tab may take. It is
+# held beside the worker's tasks for the whole of round 1, not in a combine task of its own,
+# so far less than XTAB_WORKER_SHARE (D11 H L3: ~124M entries, ~7 GB, against 16 GB of 64)
+XTAB_FOLD_SHARE = 0.25
+# fewest pending cross-tab entries a running cross-tab is merged with (round1_fold): merges
+# wait until the pending parts are as large as the sum so far, so each entry is merged
+# O(log) times, not once a shard
+XTAB_FOLD_MIN = 1 << 22
 FAN_IN = 4  # parts per combine (executors.Reduce.fan_in)
 # A sum of A on a worker (combine_parts's output, CSR): 8-byte values, 4-byte column indices
 SUM_BYTES = 12
@@ -1289,6 +1297,71 @@ def step_seal(acc):
     lo, out, seen = acc
     u = np.flatnonzero(seen)
     return u + lo, out[u]
+
+
+def _xtab_fold_merge(acc: dict, worker_bytes: int | None, token: str | None) -> None:
+    """Merge round1_fold's pending cross-tabs into its running one, or drop the cross-tab (as
+    level_sums_combine does) when the merge would take more than XTAB_FOLD_SHARE of the worker."""
+    pend, acc["pend"], acc["npend"] = acc["pend"], [], 0
+    if not pend:
+        return
+    have = 0 if acc["xt"] is None or _xtab_dropped(acc["xt"]) else len(acc["xt"][0])
+    need = xtab_gb(have + sum(len(x[0]) for x in pend))
+    if worker_bytes and need * 1e9 > XTAB_FOLD_SHARE * worker_bytes:
+        over_flag(token, "xtab", set_it=True)
+        acc["xt"] = xtab_dropped(
+            f"a worker's running cross-tab (durable round-1 sums) needs ~{need:.1f} GB, past "
+            f"{XTAB_FOLD_SHARE:.0%} of its {worker_bytes / 1e9:.1f} GB"
+        )
+        return
+    acc["xt"] = xtab_combine(acc["xt"], *pend)
+
+
+def round1_fold(acc, part, j: int, P: int, bounds=None, worker_bytes: int | None = None,
+                token: str | None = None):
+    """Durable round-1 sums (executors.Reduce.fold): add a shard's level_sums_of part (or its
+    level_sums_slice j) into a worker's running sum: the per-level sums by step_fold (a dense
+    block over the tree's level range), the cross-tabs kept pending and merged once they are as
+    large as the running cross-tab (XTAB_FOLD_MIN at least), so a worker's thousands of shards
+    don't each re-sort the whole cross-tab. A dropped cross-tab drops the sum's, as in
+    level_sums_combine."""
+    if part is None:
+        return acc
+    lev, xt = part
+    if acc is None:
+        acc = {"lev": None, "xt": None, "pend": [], "npend": 0, "any": False}
+    acc["lev"] = step_fold(acc["lev"], lev, j, P, bounds)
+    if xt is None:
+        return acc
+    acc["any"] = True
+    if _xtab_dropped(xt) or _xtab_dropped(acc["xt"]):
+        acc["xt"] = xtab_combine(acc["xt"], *acc["pend"], xt)  # the dropped one (its reason)
+        acc["pend"], acc["npend"] = [], 0
+        return acc
+    acc["pend"].append(xt)
+    acc["npend"] += len(xt[0])
+    have = 0 if acc["xt"] is None else len(acc["xt"][0])
+    if acc["npend"] >= max(have, XTAB_FOLD_MIN):
+        _xtab_fold_merge(acc, worker_bytes, token)
+    return acc
+
+
+def round1_seal(acc, worker_bytes: int | None = None, token: str | None = None):
+    """A worker's running round-1 sum (round1_fold) as a level_sums_of part, ((levels, sums),
+    cross-tab), for its file. The pending cross-tabs are merged first; the running sum stays
+    usable, so a flush in mid-pass can be followed by more shards."""
+    if acc is None or acc["lev"] is None:
+        return None
+    _xtab_fold_merge(acc, worker_bytes, token)
+    return step_seal(acc["lev"]), (acc["xt"] if acc["any"] else None)
+
+
+def round1_fold_bytes(P: int, c: int, worker_bytes: int) -> int:
+    """Most memory a worker's durable round-1 sums hold (round1_fold): the per-level block as in
+    step_fold_bytes, and a cross-tab at XTAB_PER_LEVEL entries a level, capped at what
+    round1_fold allows it (XTAB_FOLD_SHARE of the worker, past which it is dropped)."""
+    return step_fold_bytes(P, c) + int(min(xtab_gb(XTAB_PER_LEVEL * int(P)) * 1e9,
+                                           XTAB_FOLD_SHARE * worker_bytes))
 
 
 def step_combine_gb(P: int, c: int, fan_in: int = FAN_IN) -> float:
