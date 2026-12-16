@@ -327,9 +327,11 @@ def _same(x):
 
 
 # Durable sums (Reduce.store), on each worker: (store dir, tree) -> [running sum, task ids in
-# it], the store dir's last write, and a sequence number so a worker's files never collide
+# it], the store dir's last write, the file this worker's sums go to in the current pass (one
+# a pass: each write replaces it) and a sequence number so a worker's files never collide
 _ACC: dict = {}
 _ACC_T: dict = {}
+_ACC_FILE: dict = {}
 _ACC_SEQ = [0]
 _ACC_LOCK = threading.Lock()
 
@@ -339,35 +341,45 @@ def _fold_combine(combine, acc, part, j):
     return part if acc is None else combine(acc, part)
 
 
-def _acc_write(store: str, seal, trees: int) -> str | None:
-    """Write this worker's running sums for `store` (all trees) to one file and start them
-    again (under _ACC_LOCK). The file holds the task ids first, then the sums, so the
-    coordinator can choose files by their ids before loading any sums."""
+def _acc_write(store: str, seal, trees: int, end: bool = True) -> str | None:
+    """Write this worker's running sums for `store` (all trees) to its one file for the pass
+    (under _ACC_LOCK). The sums keep growing through the pass and each write replaces the file
+    (written to a temporary name, then renamed over it, so a worker killed while writing leaves
+    its last whole file), so the coordinator reads one file a worker, not one per flush (H L3
+    36853632: 100-137 files of up to 2.7 GB a step, summed in up to 15 min). `end`: the end of
+    the pass, after which the sums start again in a new file (a new round's tasks must not
+    replace the file that covers the last round's). The file holds the task ids first, then
+    the sums, so the coordinator can choose files by their ids before loading any sums."""
     import pickle
     from pathlib import Path
 
     slots = [_ACC.get((store, j)) for j in range(trees)]
     tids = slots[0][1] if slots[0] else []
+    name = _ACC_FILE.pop(store, None) if end else _ACC_FILE.get(store)
     if not tids:
         return None
-    try:
-        from distributed import get_worker
+    if name is None:
+        try:
+            from distributed import get_worker
 
-        tag = get_worker().name
-    except Exception:  # noqa: BLE001
-        tag = "local"
-    _ACC_SEQ[0] += 1
+            tag = get_worker().name
+        except Exception:  # noqa: BLE001
+            tag = "local"
+        _ACC_SEQ[0] += 1
+        name = f"{str(tag).replace('/', '_')}-{os.getpid()}-{_ACC_SEQ[0]:06d}.pkl"
+        if not end:
+            _ACC_FILE[store] = name
     d = Path(store)
     d.mkdir(parents=True, exist_ok=True)
-    name = f"{str(tag).replace('/', '_')}-{os.getpid()}-{_ACC_SEQ[0]:06d}.pkl"
-    tmp = d / (name + ".tmp")
+    tmp = d / (name + ".tmp")  # not *.pkl: the coordinator never reads a part-written file
     with open(tmp, "wb") as fh:
         pickle.dump(sorted(tids), fh, protocol=pickle.HIGHEST_PROTOCOL)
         pickle.dump([s[0] if seal is None else seal(s[0]) for s in slots], fh,
                     protocol=pickle.HIGHEST_PROTOCOL)
     os.replace(tmp, d / name)
-    for j in range(trees):
-        _ACC.pop((store, j), None)
+    if end:
+        for j in range(trees):
+            _ACC.pop((store, j), None)
     _ACC_T[store] = time.monotonic()
     return str(d / name)
 
@@ -384,7 +396,7 @@ def _run_fold(fn, get, strip, trees, fold, seal, store, flush_s, tid, *args):
             if j == 0:
                 slot[1].append(tid)
         if flush_s and time.monotonic() - _ACC_T[store] >= flush_s:
-            _acc_write(store, seal, trees)
+            _acc_write(store, seal, trees, end=False)
     return strip(res)
 
 
@@ -402,21 +414,25 @@ def _acc_drop(store: str, trees: int):
         for j in range(trees):
             _ACC.pop((store, j), None)
         _ACC_T.pop(store, None)
+        _ACC_FILE.pop(store, None)
 
 
 def select_sum_files(headers: list) -> tuple[list, set]:
-    """Files whose task ids don't overlap, in order, and the ids they cover. headers: [(file,
-    ids)]. A task's part counted in two files (Dask ran it again after its worker had already
-    written it, or a copy) keeps the first; the later file is left out and its other tasks are
-    run again, so every part is summed exactly once."""
-    keep, covered = [], set()
-    for f, ids in headers:
-        s = set(ids)
+    """Files whose task ids don't overlap, in their given order, and the ids they cover.
+    headers: [(file, ids)]. A task's part counted in two files (Dask ran it again after its
+    worker had already written it, or a copy) is summed from one of them only: the files are
+    taken largest first (each is a worker's whole pass, so dropping the smaller one runs the
+    fewest tasks again), and a file overlapping one already taken is left out, its other
+    tasks run again, so every part is summed exactly once."""
+    order = sorted(range(len(headers)), key=lambda i: (-len(headers[i][1]), i))
+    take, covered = set(), set()
+    for i in order:
+        s = set(headers[i][1])
         if s & covered:
             continue
-        keep.append(f)
+        take.add(i)
         covered |= s
-    return keep, covered
+    return [f for i, (f, _ids) in enumerate(headers) if i in take], covered
 
 
 def _on_worker(fn, *args):

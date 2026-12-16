@@ -1048,6 +1048,83 @@ def test_select_sum_files_counts_each_task_once():
     assert keep == ["a", "b", "d"] and cov == {0, 1, 2, 3, 5}  # c overlaps a: 4 runs again
 
 
+def test_select_sum_files_drops_the_smaller_of_two_overlapping_files():
+    """One file a worker a pass: an overlap leaves out the file with fewer tasks, so the
+    fewest run again; the files kept stay in their given order."""
+    from dfeols.executors import select_sum_files
+
+    keep, cov = select_sum_files([("w1", [7]), ("w2", [0, 1, 2, 7]), ("w3", [3, 4])])
+    assert keep == ["w2", "w3"] and cov == {0, 1, 2, 3, 4, 7}
+
+
+def _fold_list(acc, part, j):
+    return list(part) if acc is None else acc + list(part)
+
+
+def _sum_files(store):
+    import pickle
+
+    out = {}
+    for f in sorted(store.glob("*.pkl")):
+        with open(f, "rb") as fh:
+            out[f.name] = (pickle.load(fh), pickle.load(fh))
+    return out
+
+
+def test_durable_flushes_replace_one_file_a_worker_a_pass(tmp_path):
+    """Each flush replaces the worker's one file for the pass with its sums so far; the end of
+    the pass writes that file a last time, and the next pass (or round) starts a new one."""
+    from dfeols import executors as E
+
+    store = str(tmp_path / "sums")
+    args = (lambda i: {"part": [i]}, lambda r: r["part"], _strip_part, 1, _fold_list, None, store, 1e-9)
+    try:
+        for i in range(5):
+            assert E._run_fold(*args, i, i) == {}
+            files = _sum_files(tmp_path / "sums")
+            assert len(files) == 1 and list(files.values())[0] == (list(range(i + 1)), [list(range(i + 1))])
+        first = list(files)[0]
+        E._acc_flush(store, None, 1)
+        assert list(_sum_files(tmp_path / "sums")) == [first]
+        E._run_fold(*args, 5, 5)  # round 2: a new file; the first keeps tasks 0-4
+        files = _sum_files(tmp_path / "sums")
+        assert len(files) == 2 and files[first][0] == [0, 1, 2, 3, 4]
+        assert [v[0] for k, v in files.items() if k != first] == [[5]]
+    finally:
+        E._acc_drop(store, 1)
+    assert store not in E._ACC_FILE
+
+
+def test_durable_write_killed_midway_leaves_the_last_whole_file(tmp_path, monkeypatch):
+    """A worker that dies while replacing its file leaves the file it wrote before, whole; the
+    part-written one is not a *.pkl the coordinator reads."""
+    import pickle
+
+    from dfeols import executors as E
+
+    store = str(tmp_path / "sums")
+    args = (lambda i: {"part": [i]}, lambda r: r["part"], _strip_part, 1, _fold_list, None, store, 1e-9)
+    try:
+        E._run_fold(*args, 0, 0)
+        E._run_fold(*args, 1, 1)
+        real, calls = pickle.dump, []
+
+        def dies_on_the_sums(obj, fh, **kw):
+            calls.append(1)
+            if len(calls) == 2:
+                raise SystemExit("killed")
+            return real(obj, fh, **kw)
+
+        monkeypatch.setattr(pickle, "dump", dies_on_the_sums)
+        with pytest.raises(SystemExit):
+            E._run_fold(*args, 2, 2)
+        monkeypatch.setattr(pickle, "dump", real)
+        assert list(_sum_files(tmp_path / "sums").values()) == [([0, 1], [[0, 1]])]
+        assert len(list((tmp_path / "sums").glob("*.tmp"))) == 1
+    finally:
+        E._acc_drop(store, 1)
+
+
 def _red(got, store=None, trees=1, flush_s=0.0):
     return Reduce(
         get=(lambda r: r["part"]) if trees == 1 else _get_slice,

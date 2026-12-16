@@ -437,6 +437,15 @@ break the API).
 
 ### Changed
 
+- Durable CG sums (`DFEOLS_DURABLE_CG=1`): each worker now writes one file a pass. A flush
+  (every `DFEOLS_DURABLE_FLUSH_S`, 30 min) replaces the worker's file with its sums so far,
+  through a temporary name and a rename, so a worker killed while writing leaves its last
+  whole file; before, every flush added a file. H L3 on OSCER (job 36853632) summed 100-137
+  files of up to 2.7 GB a step on the coordinator, in up to 15 min, while the workers waited;
+  now about one file a worker. When two files share a task (Dask ran it again after its worker
+  had written it), the smaller file is left out and its tasks run again, the fewest reruns,
+  since a file is now a worker's whole pass (`select_sum_files`).
+
 - `fit_glm(separation="ir")` (Poisson): after the group check, the iterative rectifier of
   Correia, Guimaraes & Zylkin (arXiv:1903.01633; ppmlhdfe's `sep(ir)`, which fereg and ppmlhdfe
   run by default) drops every row separated by any combination of regressors and FEs,
