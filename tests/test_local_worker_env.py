@@ -45,3 +45,51 @@ def test_local_workers_ignore_coordinator_threads(monkeypatch, tmp_path):
         "pool": 3,
     }
     assert os.environ["POLARS_MAX_THREADS"] == "7"  # the coordinator's own is left alone
+
+
+SCRIPT = '''
+import os
+import polars as pl  # at the top, as job drivers do: spawn re-imports this file in each worker
+
+import dfeols
+from dfeols.cluster import make_cluster
+
+
+def view():
+    import polars as pl
+    return os.environ.get("POLARS_MAX_THREADS"), pl.thread_pool_size()
+
+
+if __name__ == "__main__":
+    from distributed import Client
+
+    p = dfeols.profile("local", scratch=os.environ["SCRATCH_DIR"]).with_overrides(cores=3, memory="2GB")
+    cl = make_cluster(p)
+    try:
+        cl.scale(1)
+        with Client(cl) as c:
+            c.wait_for_workers(1, timeout=120)
+            print("WORKER", *c.submit(view, pure=False).result(timeout=120))
+            print("COORDINATOR", os.environ.get("POLARS_MAX_THREADS"), pl.thread_pool_size())
+    finally:
+        cl.close()
+'''
+
+
+def test_worker_threads_when_main_imports_polars(tmp_path):
+    """Spawn re-imports the coordinator's main script in each worker before the Nanny's env is
+    applied, so a script that imports Polars at the top fixed the worker's Polars pool from the
+    job's POLARS_MAX_THREADS (37039437: 64 threads on 16 local workers; D5 price's encode went
+    over 16 GiB a worker). The variables must already be set when the worker process spawns."""
+    import subprocess
+    import sys
+
+    script = tmp_path / "driver.py"
+    script.write_text(SCRIPT)
+    env = {**os.environ, "POLARS_MAX_THREADS": "7", "SCRATCH_DIR": str(tmp_path),
+           "DFEOLS_CONFIG": str(tmp_path / "none.toml")}
+    out = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True,
+                         timeout=300, cwd=tmp_path)
+    lines = dict(line.split(" ", 1) for line in out.stdout.splitlines() if line.startswith(("WORKER", "COORDINATOR")))
+    assert lines.get("WORKER") == "3 3", out.stdout + out.stderr[-3000:]
+    assert lines.get("COORDINATOR") == "7 7"  # the coordinator's own environment is restored

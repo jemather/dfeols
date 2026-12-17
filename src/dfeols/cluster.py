@@ -33,7 +33,9 @@ import re
 import shlex
 import socket
 import subprocess
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .lock import _job_id
@@ -162,6 +164,64 @@ def local_worker_env(cores, memory: str) -> dict[str, str]:
     return env
 
 
+_spawn_lock = threading.Lock()
+_spawn_users = 0
+_spawn_saved: dict[str, str | None] = {}
+
+
+@contextmanager
+def _spawn_env(env: dict[str, str]):
+    """Hold env in this process's environment while a local worker process spawns, then put the
+    coordinator's values back. The Nanny's own `env` is applied inside the worker only after
+    spawn has re-imported the coordinator's main script, so a driver that imports Polars at the
+    top (bench_dfeols.py) fixed each worker's Polars pool from the job's POLARS_MAX_THREADS:
+    37039437 ran 16 local workers on 64 Polars threads each, and D5 price's encode went over
+    16 GiB a worker (a 39M-row encode on one worker: 2.7 GB on 4 threads, 10.4 GB on 24).
+    Workers of a cluster start concurrently and want the same values, so the variables stay set
+    until the last of them has started (counted); the coordinator's Polars, Numba and BLAS have
+    read theirs at import, long before."""
+    global _spawn_users, _spawn_saved
+    with _spawn_lock:
+        if _spawn_users == 0:
+            _spawn_saved = {k: os.environ.get(k) for k in env}
+        _spawn_users += 1
+        os.environ.update(env)
+    try:
+        yield
+    finally:
+        with _spawn_lock:
+            _spawn_users -= 1
+            if _spawn_users == 0:
+                for k, v in _spawn_saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+
+_local_nanny_class = None
+
+
+def _local_nanny():
+    """A Nanny that spawns its worker process (first start and every restart) inside
+    `_spawn_env` with the env it was given."""
+    global _local_nanny_class
+    if _local_nanny_class is None:
+        from distributed import Nanny
+
+        class LocalNanny(Nanny):
+            def __init__(self, *args, env=None, **kwargs):
+                self._spawn_vars = {k: str(v) for k, v in (env or {}).items()}
+                super().__init__(*args, env=env, **kwargs)
+
+            async def instantiate(self):
+                with _spawn_env(self._spawn_vars):
+                    return await super().instantiate()
+
+        _local_nanny_class = LocalNanny
+    return _local_nanny_class
+
+
 def _env_lines(p: Profile, cores: int, memory: str | None = None, worker: bool = False) -> list[str]:
     # a worker runs several tasks at once, a thread each: BLAS and OpenMP get one thread per
     # task (no oversubscription); Polars and Rayon share one pool of the job's cores
@@ -274,6 +334,7 @@ def make_cluster(p: Profile, log_directory: str | None = None):
             n_workers=0,
             threads_per_worker=int(w["cores"]),
             processes=True,
+            worker_class=_local_nanny(),
             dashboard_address=None,
             resources={"MEMORY": _memory_bytes(w["memory"])},
             env=local_worker_env(w["cores"], w["memory"]),
