@@ -839,7 +839,7 @@ def _round1_sparse(
         YX0 = np.hstack([Y, X])
         YX, converged = demean(
             _warm_start(plan, shard_id, df, YX0), local_codes, w, plan.fe_tol, plan.fe_maxiter, plan.fe_method,
-            info=T.setdefault("_check", {}),
+            info=T.setdefault("_check", {}), x_ref=YX0,
         )
         if warm_save:
             _warm_save(plan, shard_id, df, YX0, YX)
@@ -1109,6 +1109,7 @@ def _round1_dense(
             slopes=plan.local_slope_columns(df) if plan.slopes else None,
             intercept=plan.local_intercept,
             info=T.setdefault("_check", {}),
+            x_ref=YZ0,
         )
         if warm_save:
             _warm_save(plan, shard_id, df, YZ0, YZ)

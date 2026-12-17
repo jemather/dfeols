@@ -254,3 +254,61 @@ def test_schur_pcg_nearly_absorbed_column():
             ut, xt = out[:, 0] * sc[0], out[:, 1] * sc[1]
             uh = u - (ut - xt * ((xt * w) @ ut / ((xt * w) @ xt)))
             u = np.where(zero, u, u - uh)  # a deferred correction on the weighted rows
+
+
+def test_schur_pcg_warm_start_stops_on_reference():
+    """fit_glm's IRLS warm start passes x - o (o the previous step's FE part), whose x~ equals
+    the reference's. The PCG stops on fereg's statistic against the reference's norm: no more
+    steps than a cold solve, and the result passes the check at tol. Against the small warm
+    input itself (ref=None), the same tol asks far more: more steps than with ref (on BACI R0's
+    PPML weights 323 against 164 cold, 2026-12-17)."""
+    y, x, codes = _low_mobility(seed=2, nw=800, move=0.03)
+    rng = np.random.default_rng(2)
+    # FE parts dominate, as in a Poisson fit's working response (BACI: z almost all FE)
+    big = 1e3 * (rng.normal(size=codes[0].max() + 1)[codes[0]] + rng.normal(size=codes[1].max() + 1)[codes[1]])
+    M = np.column_stack([y + big, x + 0.5 * big])
+    dense = [dm.densify(c) for c in codes]
+    w1 = np.exp(rng.normal(scale=2.0, size=len(y)))
+    w2 = w1 * np.exp(rng.normal(scale=0.05, size=len(y)))  # the next IRLS step's weights
+    Mt1, _ = dm.demean(M, codes, w1, tol=1e-13)
+    Mw = M - (M - Mt1)
+    tol = 1e-8
+    cold, warm, warm_ref = {}, {}, {}
+    out_c, ok_c = dm.schur_pcg(M, dense, w2, tol, info=cold)
+    out_w, ok_w = dm.schur_pcg(Mw, dense, w2, tol, info=warm)
+    out_r, ok_r = dm.schur_pcg(Mw, dense, w2, tol, info=warm_ref, ref=M)
+    assert ok_c and ok_w and ok_r
+    assert warm_ref["steps"] <= cold["steps"] and warm_ref["steps"] < warm["steps"], (cold, warm, warm_ref)
+    assert dm.accuracy_check(out_r, M, dense, w2).max() <= tol
+    exact, _ = dm.demean(M, codes, w2, tol=1e-14)
+    s = np.sqrt((w2 @ (M * M)) / w2.sum())
+    assert (np.sqrt((w2 @ ((out_r - exact) ** 2)) / w2.sum()) / s).max() < 1e-5
+    info = {}
+    out_d, ok_d = dm.demean(Mw, codes, w2, tol=tol, info=info, x_ref=M)
+    assert ok_d and info["retried"] == 0
+    np.testing.assert_allclose(out_d, out_r, atol=1e-6 * s.max())
+
+
+def test_retry_follows_demean_env(monkeypatch):
+    """With DFEOLS_DEMEAN=fixest the check's retry iterates too; it used to switch to the PCG
+    (BACI R0 PPML, 2026-12-17: 2-12 minute IRLS steps in the arm meant to run without it)."""
+    y, x, codes = _low_mobility(seed=1)
+    w = np.ones(len(y))
+    core = dm._demean_core
+    calls = []
+
+    def first_one_sweep(x, fe_codes, w, tol, maxiter, *a, **k):
+        calls.append(tol)
+        return core(x, fe_codes, w, tol, 1 if len(calls) == 1 else maxiter, *a, **k)
+
+    def no_pcg(*a, **k):
+        raise AssertionError("schur_pcg called under DFEOLS_DEMEAN=fixest")
+
+    monkeypatch.setattr(dm, "_demean_core", first_one_sweep)
+    monkeypatch.setattr(dm, "schur_pcg", no_pcg)
+    monkeypatch.setenv("DFEOLS_DEMEAN", "fixest")
+    info = {}
+    Xt, ok = dm.demean(np.column_stack([y, x]), codes, w, tol=1e-10, info=info)
+    assert ok and info["retried"] == 2 and len(calls) == 2
+    b = (Xt[:, 1] @ Xt[:, 0]) / (Xt[:, 1] @ Xt[:, 1])
+    np.testing.assert_allclose(b, _exact_b(y, x, codes), rtol=1e-10)

@@ -315,7 +315,9 @@ PCG_MAXITER = 10_000
 PCG_STALL = 300  # stop when the worst column's residual has not reached a new low in this many steps
 
 
-def schur_pcg(x, dense, w, tol: float = 1e-10, maxiter: int = PCG_MAXITER, info: dict | None = None):
+def schur_pcg(
+    x, dense, w, tol: float = 1e-10, maxiter: int = PCG_MAXITER, info: dict | None = None, ref=None
+):
     """Residuals of the columns of x on two or more FEs (dense: (codes, levels) pairs) by the
     fereg paper's route (Schmieder 2026, section 5.4): eliminate the FE with the most levels
     (a) exactly, and solve for the others stacked (Dr) by preconditioned CG,
@@ -330,6 +332,18 @@ def schur_pcg(x, dense, w, tol: float = 1e-10, maxiter: int = PCG_MAXITER, info:
 
     On 1M-row synthetic panels against demean_fx: worker x firm x year with 1% movers 6 s vs
     222 s, with 10% movers 3 s vs 4 s; driver x car x zone pair x date-hour 55 s vs 2,001 s.
+    Stopping rule: fereg's accuracy statistic itself. The PCG residual r = R - S g is, per level
+    of each non-eliminated FE, that level's weighted residual sum (the eliminated FE's are 0
+    exactly), so the solve stops when max_l |r_l| / sqrt(N_l) <= tol ||v||_W per column, the
+    check demean applies after. A relative residual ||r|| / ||R|| did not carry over: R of a
+    warm-started column (IRLS) is only the correction left and the same tol asked far more
+    (BACI R0 PPML: 323 steps against 164 cold, 2026-12-17), while ||r|| <= tol ||R_ref|| let
+    results through that failed the check. A column the FEs nearly absorb (R at rounding level)
+    is converged at once under it, as with the earlier rounding scale.
+
+    `ref` (same shape as x): the columns x stands in for when x is a warm start (ref minus a
+    previous FE part, so x~ = ref~): ||v||_W is taken on ref.
+
     Returns (x~, converged); `info` receives steps, the final relative residual and setup time.
     """
     import time
@@ -366,13 +380,14 @@ def schur_pcg(x, dense, w, tol: float = 1e-10, maxiter: int = PCG_MAXITER, info:
     def matvec(V):
         return DrTw @ Qa(Dr @ V)
 
-    blocks, dmax = [], 0.0
+    blocks, Ns = [], []
     for g, L in rest:
         C = sp.csr_matrix((w, (ga, g)), shape=(La, L))
         Nq = np.bincount(g, weights=w, minlength=L)
+        Ns.append(Nq)
         Sq = (sp.diags(Nq) - C.T @ sp.diags(iNa) @ C).tocsr()
-        dmax = max(dmax, float(Sq.diagonal().max(initial=0.0)))
         blocks.append(BlockSolve(Sq, singular=True, quiet=True))
+    Nr = np.concatenate(Ns)
 
     def precond(R):
         out = np.empty_like(R)
@@ -382,14 +397,17 @@ def schur_pcg(x, dense, w, tol: float = 1e-10, maxiter: int = PCG_MAXITER, info:
 
     Xa = Qa(X)
     R = DrTw @ Xa
-    # each column's R without cancellation, as for crossing FEs (estimate._cg_scale): a column
-    # the FEs nearly absorb has R at the rounding level of the sums that formed it, and is
-    # converged there (crossing.pcg's ROUND_REL), not driven to tol relative to its own noise;
-    # without it such a column stalled the PCG (the rectifier's corrected u, BACI chain 3) and
-    # fell back to alternating projections, 40x slower and failing the accuracy check
-    scale = np.sqrt(dmax * np.clip(w @ (Xa * Xa), 0.0, None))
+    Ref = X if ref is None else np.asarray(ref, dtype=np.float64)
+    Ref = Ref[:, None] if Ref.ndim == 1 else Ref
+    vnorm = np.sqrt(np.clip(w @ (Ref * Ref), 0.0, None))
+    vnorm = np.where(vnorm > 0, vnorm, 1.0)
+    isq = 1.0 / np.sqrt(np.where(Nr > 0, Nr, 1.0))
+
+    def measure(r):  # fereg's statistic per column (accuracy_check's, with s = ||v||_W)
+        return np.abs(r * isq[:, None]).max(0) / vnorm
+
     setup = time.perf_counter() - t0
-    G, steps, rel = pcg(matvec, R, precond, np.ones(P), tol, maxiter, scale=scale, stall_steps=PCG_STALL)
+    G, steps, rel = pcg(matvec, R, precond, np.ones(P), tol, maxiter, stall_steps=PCG_STALL, measure=measure)
     out = Xa - Qa(Dr @ G)
     if info is not None:
         info.update(steps=int(steps), rel=float(rel), setup=setup)
@@ -406,6 +424,7 @@ def demean(
     slopes: list | None = None,
     intercept: list[bool] | None = None,
     info: dict | None = None,
+    x_ref: np.ndarray | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Demean the columns of x by the given FEs, checked: see _demean_core for the methods.
 
@@ -419,6 +438,13 @@ def demean(
 
     `info`, if given, receives "check" (the (n_fe, k) statistics of the result), "check_tol"
     and "retried" (columns demeaned again).
+
+    `x_ref` (same shape as x): when x is a warm start (x_ref minus a previous FE part, as
+    fit_glm's IRLS passes, worker._warm_start), the columns it stands in for. Scaling, the
+    accuracy check's s and the PCG's stopping rule then use x_ref, so a warm start makes the
+    solve cheaper, not stricter: measured against the small remaining correction, the check
+    failed and retried late in IRLS and the PCG needed twice the steps of a cold start
+    (BACI R0 PPML, 2026-12-17).
     """
     x = np.asarray(x, dtype=np.float64)
     one = x.ndim == 1
@@ -429,10 +455,18 @@ def demean(
         return x, True
     ww = np.asarray(w, dtype=np.float64)
     sw = ww.sum()
-    scale = np.sqrt((ww @ (X * X)) / sw) if sw > 0 else np.ones(X.shape[1])
+    R = X
+    if x_ref is not None:
+        R = np.asarray(x_ref, dtype=np.float64)
+        R = R[:, None] if R.ndim == 1 else R
+        if R.shape != X.shape:
+            raise ValueError(f"x_ref has shape {R.shape}, x {X.shape}")
+    scale = np.sqrt((ww @ (R * R)) / sw) if sw > 0 else np.ones(X.shape[1])
     scale = np.where(np.isfinite(scale) & (scale > 0), scale, 1.0)
     Xs = X / scale
-    out, ok = _demean_core(Xs, fe_codes, ww, tol, maxiter, method, slopes, intercept)
+    Rs = Xs if x_ref is None else R / scale
+    ref = None if x_ref is None else Rs
+    out, ok = _demean_core(Xs, fe_codes, ww, tol, maxiter, method, slopes, intercept, ref=ref)
     out = np.asarray(out, dtype=np.float64)
     out = out[:, None] if out.ndim == 1 else out
     has_slopes = slopes is not None and any(S is not None for S in slopes)
@@ -440,15 +474,18 @@ def demean(
     lim = max(CHECK_TOL, tol)
     if len(fe_codes) >= 2 or has_slopes:
         dense = [densify(c) for c in fe_codes]
-        chk = accuracy_check(out, Xs, dense, ww, slopes, intercept)
+        chk = accuracy_check(out, Rs, dense, ww, slopes, intercept)
         bad = np.flatnonzero(chk.max(0) > lim)
         if len(bad):
             retried = len(bad)
             t2 = max(tol * RETRY_FACTOR, RETRY_FLOOR)
-            m2 = "pcg" if method in ("auto", "exact") else method
-            o2, _ = _demean_core(Xs[:, bad], fe_codes, ww, t2, maxiter, m2, slopes, intercept)
+            m2 = method
+            if method in ("auto", "exact"):  # the retry follows DFEOLS_DEMEAN, as "auto" does
+                m2 = "pcg" if os.environ.get("DFEOLS_DEMEAN", "pcg") == "pcg" else "iterate"
+            o2, _ = _demean_core(Xs[:, bad], fe_codes, ww, t2, maxiter, m2, slopes, intercept,
+                                 ref=None if ref is None else ref[:, bad])
             o2 = np.asarray(o2, dtype=np.float64).reshape(len(Xs), len(bad))
-            c2 = accuracy_check(o2, Xs[:, bad], dense, ww, slopes, intercept)
+            c2 = accuracy_check(o2, Rs[:, bad], dense, ww, slopes, intercept)
             better = c2.max(0) < chk[:, bad].max(0)
             out[:, bad[better]] = o2[:, better]
             chk[:, bad[better]] = c2[:, better]
@@ -471,6 +508,7 @@ def _demean_core(
     method: str = "auto",
     slopes: list | None = None,
     intercept: list[bool] | None = None,
+    ref: np.ndarray | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Demean the columns of x by the given FEs (unchecked; demean wraps it).
 
@@ -486,6 +524,7 @@ def _demean_core(
 
     `slopes` (one entry per FE: None, or an (n, s) array of its slope variables) and
     `intercept` (per FE; False for fe[[x]]) give FEs with varying slopes: demean_slopes.
+    `ref`: the un-warm columns for schur_pcg's stopping rule (see demean's x_ref).
     """
     if not fe_codes:
         return x, True
@@ -508,7 +547,7 @@ def _demean_core(
             logging.getLogger("dfeols").debug("exact two-way demeaning: %s; using Schur PCG", e)
     env = os.environ.get("DFEOLS_DEMEAN", "pcg")
     if method == "pcg" or (method == "auto" and env == "pcg"):
-        out, ok = schur_pcg(x, dense, w, tol, min(maxiter, PCG_MAXITER))
+        out, ok = schur_pcg(x, dense, w, tol, min(maxiter, PCG_MAXITER), ref=ref)
         if ok:
             return out, True
         import logging

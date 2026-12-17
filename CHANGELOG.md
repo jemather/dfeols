@@ -289,6 +289,19 @@ break the API).
 
 ### Fixed
 
+- Local demeaning in IRLS (`fit_glm` with nested FEs) was 2-5x slower with the Schur PCG than
+  without, and the accuracy check retried. Both measured a warm-started column (the input minus
+  the previous step's FE part, which is small once IRLS settles) against itself: the PCG's
+  `tol` relative to that small right-hand side asked ever more steps (BACI R0 PPML on valiant:
+  P1 34:19 and P2 42:00 against 6:48 and 11:39 before the PCG; one shard late in IRLS, 323 PCG
+  steps against 164 cold), and the check failed and retried. The PCG now stops on fereg's
+  accuracy statistic itself (per level of each non-eliminated FE, |residual sum| / sqrt(weight)
+  relative to the column's weighted norm), and `demean(x_ref=...)` takes that norm, the
+  scaling and the check on the un-warm columns, which the worker passes. On that shard a
+  demean takes 0.7-1.4 s with no retries (demean_fx 4-10 s); on the synthetic designs of the
+  PCG's benchmark it is 15-50% faster than before at the same check. The check's retry now
+  follows `DFEOLS_DEMEAN` (it used the PCG even under `fixest`).
+
 - Iterated demeaning of FEs nested in the partition (three or more, two with `fe_method="iterate"`
   or a too-large Schur block, and varying slopes) stopped far too early on a column with a small
   scale: fixest's stopping rule compares absolute changes with `fe_tol`. With `x * 1e-9` and

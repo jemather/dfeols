@@ -1066,6 +1066,7 @@ def pcg(
     on_state=None,
     scale: np.ndarray | None = None,
     stall_steps: int = 0,
+    measure=None,
 ):
     """Preconditioned CG for A X = R, one column per right-hand side, in lockstep: stops when
     every column's residual is below `tol` relative to its right-hand side. A is singular (one
@@ -1086,6 +1087,10 @@ def pcg(
     `stall_steps` > 0: stop early when the largest residual among the unconverged columns has
     not reached a new low in that many steps (the caller sees rel > tol before maxiter).
 
+    `measure(r)` (optional): each column's convergence measure from its residual, in place of
+    ||r|| / ||R|| (and `scale`); demean.schur_pcg passes fereg's accuracy statistic, so the
+    solve stops exactly when the check would pass, however small a warm-started R is.
+
     `state` (X, r, p, rz, it, as `on_state(state)` receives it after each step) resumes an
     interrupted solve exactly where it stopped: CG's whole state is these few P x c blocks."""
     P, c = R.shape
@@ -1105,7 +1110,11 @@ def pcg(
         p = z.copy()
         rz = (r * z).sum(0)
         it = 0
-    rel = np.linalg.norm(r, axis=0) / bnorm
+
+    def _rel(r):
+        return measure(r) if measure is not None else np.linalg.norm(r, axis=0) / bnorm
+
+    rel = _rel(r)
     done = rel <= tol
     p[:, done] = 0.0
     best, best_it = float(rel.max()), it
@@ -1126,7 +1135,7 @@ def pcg(
         beta = np.divide(rz_new, rz, out=np.zeros(c), where=rz > 0)
         p = z + beta * p
         rz = np.where(done, rz, rz_new)
-        rel = np.linalg.norm(r, axis=0) / bnorm
+        rel = _rel(r)
         done |= rel <= tol
         p[:, done] = 0.0
         if rel.max() < best:
