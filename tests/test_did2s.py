@@ -51,9 +51,10 @@ def _panel(seed=3, n_units=400, periods=12, unbalanced=False):
     return df
 
 
-def _exact(pdf, x2, cluster, weights=None, covs=(), drop_singletons=False):
+def _exact(pdf, x2, cluster, weights=None, covs=(), drop_singletons=False, fes=("unit", "time")):
     """The estimator with dense dummies: stage 1 on the untreated rows (less singletons if
-    drop_singletons), rows whose unit or period has no stage-1 row left out. Returns
+    drop_singletons), rows whose FE sum stage 1 doesn't identify left out (with two FEs: the
+    unit or period has no stage-1 row, or they sit in different components). Returns
     (b, V, N, n_not_identified)."""
     unit, time = pdf["unit"].to_numpy(), pdf["time"].to_numpy()
     s1 = pdf["D"].to_numpy() == 0
@@ -78,13 +79,23 @@ def _exact(pdf, x2, cluster, weights=None, covs=(), drop_singletons=False):
     g = sp.coo_matrix((np.ones(s1.sum()), (uc[s1], U + tc[s1])), shape=(U + T, U + T))
     lab = connected_components(g, directed=False)[1]
     imp &= lab[uc] == lab[U + tc]
+    # any number of FEs: the row's dummies in the row space of stage 1's (a null-space test)
+    import scipy.linalg as sla
+
+    D = np.hstack([np.eye(c.max() + 1)[c] for c in (pd.factorize(pdf[f])[0] for f in fes)])
+    nul = sla.null_space(D[s1])
+    est = np.abs(D @ nul).max(1) < 1e-8 if nul.size else np.ones(len(D), bool)
+    if len(fes) == 2:
+        assert (est == imp).all()  # the component test is exact with two FEs
+    imp = est
     pdf, x2, s1 = pdf[imp], np.asarray(x2, float)[imp], s1[imp]
     x2 = x2[:, np.abs(x2).sum(0) > 0]  # event times with no row left: dropped (collinear), as fixest
     n = len(pdf)
     w = pdf[weights].to_numpy(float) if weights else np.ones(n)
     uc, tc = pd.factorize(pdf["unit"])[0], pd.factorize(pdf["time"])[0]
     blocks = [pdf[list(covs)].to_numpy(float)] if covs else []
-    X1 = np.hstack([*blocks, np.eye(uc.max() + 1)[uc], np.eye(tc.max() + 1)[tc][:, 1:]])
+    X1 = np.hstack([*blocks, np.eye(uc.max() + 1)[uc], np.eye(tc.max() + 1)[tc][:, 1:]]
+                   + [np.eye(c.max() + 1)[c][:, 1:] for c in (pd.factorize(pdf[f])[0] for f in fes[2:])])
     sw = np.sqrt(w)
     th = np.linalg.lstsq(X1[s1] * sw[s1, None], pdf["y"].to_numpy(float)[s1] * sw[s1], rcond=None)[0]
     yt = pdf["y"].to_numpy(float) - X1 @ th
@@ -324,6 +335,55 @@ def test_singletons_kept(crossing_fe, cluster, tmp_path):
     assert (r.N, r.run["n_not_identified"]) == (N, noid) and N < R_SINGLETON["N"]
     np.testing.assert_allclose(r.coef(), b, rtol=1e-8)
     np.testing.assert_allclose(r.vcov(), V, rtol=1e-8)
+
+
+def _three_fe_panel(seed=11, n=25, T=14):
+    """Accounts entering at different weeks, every one converting 1-3 weeks after entry, with
+    FEs unit, week and tenure (weeks since entry, capped): 7 treated rows have every level in
+    stage 1, in one component, but an FE sum stage 1 doesn't identify (CG stalled on them)."""
+    rng = np.random.default_rng(seed)
+    unit = np.repeat(np.arange(n), T)
+    t = np.tile(np.arange(T), n)
+    entry = rng.integers(0, 6, n)[unit]
+    G = np.where(rng.uniform(size=n) < 1.0, rng.integers(1, 4, n), 999)[unit] + entry
+    ten = np.minimum(t - entry, rng.integers(4, 9))
+    D = (t >= G).astype(np.int64)
+    y = rng.normal(size=n)[unit] + 0.1 * t + 0.3 * ten + D + rng.normal(size=n * T)
+    df = pl.DataFrame({"unit": unit, "time": t, "ten": ten, "D": D, "y": y, "state": unit % 7,
+                       "w": rng.uniform(0.5, 2, n * T), "x": rng.normal(size=n * T)})  # fmt: skip
+    return df.filter(pl.Series(t >= entry))
+
+
+@pytest.mark.parametrize("partition", ["unit", "state"])
+@pytest.mark.parametrize("crossing_fe,level_space_gb", [("auto", None), ("dense", None), ("iterate", None), ("iterate", 0)])
+@pytest.mark.parametrize("first,weights", [("~ 0 | unit + time + ten", None), ("~ x | unit + time + ten", "w")])
+def test_fe_sum_not_identified(partition, crossing_fe, level_space_gb, first, weights, tmp_path):
+    """Three FEs: rows whose levels are all in stage 1 and connected, but whose FE sum stage 1
+    doesn't identify (their imputed outcome would depend on the solver's normalisation), are
+    not identified on every path, and the estimate equals the exact one without them."""
+    df = _three_fe_panel()
+    ds = dfeols.prep(df, shard_dir=tmp_path / "sh", partition=partition, fixed_effects=["unit", "time", "ten"],
+                     clusters=["unit", "state"], target_rows=100)  # fmt: skip
+    r = dfeols.did2s(ds, "y", first, "~ D", "D", "unit", weights=weights, crossing_fe=crossing_fe,
+                     level_space_gb=level_space_gb, iter_tol=1e-10, workdir=str(tmp_path / "r"), log_every=1e9)  # fmt: skip
+    pdf = df.to_pandas()
+    covs = ("x",) if "x |" in first else ()
+    b, V, N, noid = _exact(pdf, pdf[["D"]].to_numpy(float), "unit", weights, covs, fes=("unit", "time", "ten"))
+    assert (r.N, r.run["n_not_identified"]) == (N, noid)
+    assert r.run["n_fe_sum_not_identified"] == 7
+    if crossing_fe == "auto" and partition == "unit":
+        assert r.run["did2s"]["stage1"]["crossing_path"] == "sparse"
+    chk = r.run["did2s"]["fe_sum_check"]
+    assert chk["stage1_max"] < 1e-10 and chk["flagged_min"] > 1e-1
+    np.testing.assert_allclose(r.coef(), b, rtol=1e-8)
+    np.testing.assert_allclose(r.vcov(), V, rtol=1e-7)
+
+
+def test_fe_sum_check_two_fes_off(balanced, tmp_path):
+    """With two FEs the component check is exact: no null-space check (and no extra CG)."""
+    _, ds = balanced
+    r = dfeols.did2s(ds, "y", "~ 0 | unit + time", "~ D", "D", "unit", workdir=str(tmp_path), log_every=1e9)
+    assert r.run["did2s"]["fe_sum_check"] is None and r.run["n_fe_sum_not_identified"] == 0
 
 
 def test_errors(balanced, tmp_path):

@@ -42,7 +42,17 @@ A Gamma_Z = c with stage 1's own matrix A and
 
 Rows whose FEs can't be imputed (their unit or a crossing level has no stage-1 row, e.g.
 always-treated units) leave stage 2 and are counted (`run["n_not_identified"]`, Stata's
-e(N_noid)). Records claim inference/0.1, did/0.1 and did2s/0.1 (record.to_estimation).
+e(N_noid)). With three or more first-stage FEs a row can have every level in stage 1, and
+all in one component, and still have an FE sum the untreated rows don't determine (its levels
+are linked only by paths that cancel): its imputed outcome then depends on which of stage 1's
+equally good solutions the solver returns, and on the conjugate-gradient path Gamma's system has
+no solution (CG stalls). The FE-sum check finds these rows exactly: a random vector n in the null
+space of stage 1's design (two columns; on the dense paths n = v - A^+ A v from stage 1's own
+matrix, on plan C from one more CG solve of the same system, before Gamma's right-hand side),
+and a row is identified only when z_r'n = 0, z_r its covariates and FE dummies. Those rows also
+leave stage 2 and are counted (`run["n_fe_sum_not_identified"]`, included in n_not_identified).
+With one or two FEs the component check is already exact, and the check doesn't run.
+Records claim inference/0.1, did/0.1 and did2s/0.1 (record.to_estimation).
 """
 
 from __future__ import annotations
@@ -143,7 +153,9 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
     -------
     Result
         Stage 2's coefficients with the GMM variance under vcov type `"gmm"` (the default);
-        `run` adds `n_not_identified`, `n_units`, `n_periods` and stage 1's facts (`did2s`).
+        `run` adds `n_not_identified` (of which `n_cross_component` and, with three or more
+        first-stage FEs, `n_fe_sum_not_identified`), `n_units`, `n_periods` and stage 1's facts
+        (`did2s`, with `fe_sum_check`).
     """
     if not isinstance(ds, Dataset):
         ds = Dataset.open(ds)
@@ -177,6 +189,8 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
     if p1.cluster2:
         raise NotImplementedError("did2s: one-way clustering only")
     unit, time_ = _unit_time(p1, unit, time)
+    # three or more FEs: rows whose FE sum isn't identified, by a null-space test (module notes)
+    check_sums = len(p1.local_fes) + len(p1.global_fes) >= 3
     # stage 2's columns: its terms with no intercept, i() levels over every row
     p2 = build_plan(ds, f"{f2_text} | {fes}", cluster=cluster, weights=weights, executor=executor)
     x2_names = list(imp["names"]) if imp else list(p2.colnames)
@@ -219,6 +233,10 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
             present=np.concatenate([np.asarray(p, bool) for p in acc["gpresent"]]),
         )
         spec["comp"] = held["comp"] = _components(executor, prog, ds, rows, spec)
+        if check_sums:
+            spec["null"] = held["null"] = _null_iterate(
+                plan, acc, spec["present"], ds, executor, prog, rows, wd, label, iter_tol, iter_maxiter,
+                crossing_precond)  # fmt: skip
         out = _run_pass(
             executor, prog, ds, rows, spec, "rhs", None, "did2s_rhs", "did2s Gamma right-hand side"
         )
@@ -252,6 +270,9 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
     # components has alpha + lambda fixed only by each component's normalisation, so it
     # can't be imputed (plan C computed them inside stage 1, before its CG)
     spec["comp"] = held["comp"] if iterate else _components(executor, prog, ds, rows, spec)
+    if check_sums:
+        spec["null"] = held["null"] if iterate else _null_dense(internals["ZtZ"], lin["kept_z"], zpos, P, k_rep,
+                                                                plan1.const_hidden)  # fmt: skip
 
     # ---------------- pass B: stage 2's cross-products (and, off plan C, c) ----------------
     acc = _run_pass(executor, prog, ds, rows, spec, "sums", None, "did2s_sums", "did2s stage 2 sums")
@@ -306,6 +327,18 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
         log.info("did2s %s: dropped collinear regressors: %s", label, dropped)
     log.info("did2s %s: stage 2 on %s rows (%s not identified), %s clusters", label, f"{N2:,}",
              f"{int(acc['n_noid']):,}", f"{G:,}")  # fmt: skip
+    fe_sum_check = None
+    if check_sums:
+        fe_sum_check = {
+            "rows": int(acc.get("n_noest", 0)),
+            "threshold": NULL_TOL,
+            "stage1_max": float(acc.get("null_s1max", 0.0)),  # |z_r'n| on stage-1 rows: 0 but rounding
+            "flagged_min": float(acc["null_outmin"]) if np.isfinite(acc.get("null_outmin", np.inf)) else None,
+            "cg": held.get("null", {}).get("cg") if iterate else None,
+        }
+        if fe_sum_check["rows"]:
+            log.info("did2s %s: %s rows have all FE levels in stage 1 but an FE sum it doesn't identify "
+                     "(not identified)", label, f"{fe_sum_check['rows']:,}")  # fmt: skip
 
     from . import record as _record
 
@@ -316,6 +349,7 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
         fit_id=str(uuid.uuid4()),
         n_not_identified=int(acc["n_noid"]),
         n_cross_component=int(acc["n_cross"]),
+        n_fe_sum_not_identified=fe_sum_check["rows"] if fe_sum_check else 0,
         rows_read=int(acc["rows"]),
         n_clusters={cluster: G},
         did2s={
@@ -324,6 +358,7 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
             "covariates": list(plan1.colnames),
             "first_stage_fe": list(r1.fe),
             "fe_components": int(spec["comp"].max(initial=-1)) + 1 if spec["comp"] is not None else 1,
+            "fe_sum_check": fe_sum_check,
             # units and rows (with the treatment not null) by first treated period; None: never
             "cohorts": [{"cohort": c, "n_units": int(nu_), "n_rows": int(nr_)} for c, (nu_, nr_) in
                         sorted(acc.get("cohorts", {}).items(), key=lambda kv: (kv[0] is not None, kv[0]))]
@@ -441,6 +476,69 @@ def _components(executor, prog, ds, rows, spec) -> np.ndarray | None:
     return out
 
 
+# |z_r'n| above which a row's FE sum is not identified (v standard normal: a row stage 1 doesn't
+# identify has |z_r'n| of order 1, one it does rounding, about 3e-8 at iter_tol 1e-8 on a 162k-row
+# three-FE panel); the check stops if stage-1 rows (identified by construction) pass NULL_TOL / 10
+NULL_TOL = 1e-4
+NULL_SEED = 20261220
+
+
+def _null_dense(ZtZ, kept_z, zpos, P, k_rep, const_hidden) -> dict:
+    """Two random vectors in the null space of stage 1's design (covariates, FE dummies with
+    each FE's first level dropped, the hidden constant): n = v - x, A x = A v solved on A's
+    independent columns. The dropped first levels are a reparametrisation (the constant less
+    the FE's other dummies, on every row), so z_r'n = 0 tests the same identification."""
+    k_tot = ZtZ.shape[0]
+    d = np.diag(ZtZ)
+    on = d > 1e-12 * max(float(d.max(initial=0.0)), 1.0)
+    v = np.random.default_rng(NULL_SEED).standard_normal((k_tot, 2)) * on[:, None]
+    x = np.zeros_like(v)
+    kept = np.asarray(kept_z, np.int64)
+    if len(kept):
+        A = ZtZ[np.ix_(kept, kept)]
+        x[kept] = np.linalg.solve((A + A.T) / 2, (ZtZ @ v)[kept])
+    nv = v - x
+    lev = np.zeros((P, 2))
+    has = zpos >= 0
+    lev[has] = nv[zpos[has]]
+    return {"x": nv[:k_rep], "lev": lev, "const": nv[k_tot - 1] if const_hidden else np.zeros(2)}  # fmt: skip
+
+
+def _null_iterate(plan, acc, present, ds, executor, prog, rows, wd, label, tol, maxiter, precond) -> dict:
+    """Plan C: two random vectors in the null space of stage 1's crossing-FE system
+    A = D~'W D~ (the local FE partialled out): n = v - x, with A x = A v solved by the same
+    conjugate gradient as stage 1's (one pass for A v, then CG). A v is in A's range, so CG
+    converges; x is v's part in it. Covariates are left out (they enter plan C's solve by
+    Frisch-Waugh-Lovell)."""
+    import inspect
+    from dataclasses import replace as _replace
+
+    from .estimate import _crossing_cg
+    from .worker import shard_matvec
+
+    P = len(present)
+    v = np.random.default_rng(NULL_SEED).standard_normal((P, 2)) * present[:, None]
+    Av = np.zeros((P, 2))
+
+    def on(tid, r):
+        Av[r["idx"]] += r["S"]
+
+    params = inspect.signature(executor.run).parameters
+    aff = {"affinity": plan.iter_token} if "affinity" in params else {}
+    tasks = [(s["id"], rows[s["id"]], (plan, s["id"], ds.shard_paths(s), v)) for s in ds.shards]
+    prog.add_stage("did2s_null_av", rows, title="did2s FE-sum check: A v")
+    prog.start("did2s_null_av")
+    executor.run(shard_matvec, tasks, on, prog, "did2s_null_av", **aff)
+    prog.finish("did2s_null_av")
+    sub = {k: x for k, x in acc.items() if k not in ("ZtZ", "YtY", "extra_ss", "cg", "cg_checkpoint")}
+    sub["DR"] = Av
+    log.info("did2s %s: FE-sum check (3+ FEs): one more conjugate-gradient solve of stage 1's system", label)
+    x = _crossing_cg(_replace(plan, cg_checkpoint=str(Path(wd) / "null_checkpoint.npz")), ds, executor, prog,
+                     rows, sub, f"{label}:fe-sum-check", tol, maxiter, precond)  # fmt: skip
+    nv = v - x
+    return {"x": np.zeros((len(plan.colnames), 2)), "lev": nv, "const": np.zeros(2), "cg": sub.get("cg")}  # fmt: skip
+
+
 def _run_pass(executor, prog, ds, rows, spec, mode, state, stage, title, cluster_local=False) -> dict:
     """One did2s pass over the shards (shard_did2s), its results summed."""
     P = _global_layout(spec["plan"])[2]
@@ -471,6 +569,9 @@ def _run_pass(executor, prog, ds, rows, spec, mode, state, stage, title, cluster
                 cs[c] = cs.get(c, 0) + int(x)
             else:
                 cs[c] = np.union1d(cs[c], x) if c in cs else np.asarray(x)
+        if "null_s1max" in r:
+            acc["null_s1max"] = max(acc.get("null_s1max", 0.0), r.pop("null_s1max"))
+            acc["null_outmin"] = min(acc.get("null_outmin", np.inf), r.pop("null_outmin"))
         for k, v in r.items():
             acc[k] = acc[k] + v if k in acc else v
 
@@ -479,6 +580,13 @@ def _run_pass(executor, prog, ds, rows, spec, mode, state, stage, title, cluster
     prog.start(stage)
     executor.run(shard_did2s, tasks, on, prog, stage)
     prog.finish(stage)
+    s1max = acc.get("null_s1max", 0.0)
+    if s1max > NULL_TOL / 10:
+        raise RuntimeError(
+            f"did2s: the FE-sum check is not accurate enough: on stage-1 rows (identified by "
+            f"construction) |z'n| reaches {s1max:.1e}, against the threshold {NULL_TOL:g}; "
+            "a tighter iter_tol makes the null vector exact enough"
+        )
     if mode == "scores":
         if cluster_local:
             acc.setdefault("meat", np.zeros((k2, k2)))
@@ -612,6 +720,25 @@ def shard_did2s(spec: dict, shard_id: int, files: list[str], mode: str, state) -
         cross = imputable & ~same
         imputable = imputable & same
 
+    noest = np.zeros(n, bool)
+    nl = spec.get("null")
+    null_out = {}
+    if nl is not None and n:  # three or more FEs: z_r'n = 0 for a null vector n of stage 1's design
+        t = (X1 @ nl["x"] if k_rep else np.zeros((n, 2))) + nl["const"]
+        for g in gcodes:
+            t = t + nl["lev"][g]
+        if u is not None:  # the unit's value in n: minus its stage-1 rows' weighted mean
+            sw = np.bincount(u[s1], weights=w[s1], minlength=nu)
+            m = np.column_stack([np.bincount(u[s1], weights=w[s1] * t[s1, j], minlength=nu) for j in range(2)])
+            t = t - np.divide(m, sw[:, None], out=np.zeros_like(m), where=sw[:, None] > 0)[u]
+        t = np.abs(t)
+        tmax = np.nan_to_num(t, nan=np.inf).max(1)
+        big = tmax > NULL_TOL
+        noest = imputable & big
+        imputable = imputable & ~big
+        null_out = {"null_s1max": float(tmax[s1].max(initial=0.0)),
+                    "null_outmin": float(tmax[noest].min(initial=np.inf))}  # fmt: skip
+
     # stage 2's rows: complete in its variables and imputable
     x2ok = np.ones(n, bool)
     for v in spec["x2_vars"]:
@@ -645,7 +772,7 @@ def shard_did2s(spec: dict, shard_id: int, files: list[str], mode: str, state) -
                 "q_sum": q.sum(0), "qq": (q * q).sum(0)}  # fmt: skip
 
     if mode == "rhs":
-        return c_parts()
+        return {**c_parts(), **null_out}
 
     yt2 = np.where(st2, ytil, 0.0)
     if mode == "sums":
@@ -663,6 +790,8 @@ def shard_did2s(spec: dict, shard_id: int, files: list[str], mode: str, state) -
             "n2": int(st2.sum()),
             "n_noid": int((x2ok & ~imputable).sum()),
             "n_cross": int((x2ok & cross).sum()),
+            "n_noest": int((x2ok & noest).sum()),
+            **null_out,
             "rows": n,
             "sumw2": float(w2.sum()),
             "sum_y": float((w2 * yt2).sum()),

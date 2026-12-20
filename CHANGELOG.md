@@ -9,6 +9,20 @@ break the API).
 
 ### Fixed
 
+- `did2s` (and `did_imputation`) with three or more first-stage FEs: a row whose levels all
+  have untreated rows, in one component of the stage-1 FE graph, can still have an FE sum stage
+  1 doesn't identify. The dense and sparse paths imputed it with whatever normalisation the
+  solver returned (on a 290-row synthetic panel, 7 such rows moved the estimate from 1.036 to
+  between 0.75 and 1.91 by the choice of stage-1 solution), and the conjugate-gradient path
+  stalled at stage 1 ("crossing-FE CG stalled", residual 0.25), its Gamma system having no
+  solution. A null-space check now finds these rows exactly on every path (a random vector in
+  the null space of stage 1's design: on the dense paths from its own matrix, on the CG path
+  from one more CG solve of the same system, before Gamma's right-hand side, so about twice
+  stage 1's CG steps). They leave stage 2 and are counted in `run["n_not_identified"]` and
+  `run["n_fe_sum_not_identified"]` (details in `run["did2s"]["fe_sum_check"]`). With one or two
+  FEs the component check is already exact and nothing changes. Note: R's did2s keeps such rows,
+  with fixest's normalisation. Levels with no untreated row were already handled on every path.
+
 - `fit` holds the worker pool again while it runs (`cluster.PoolHold`), as `prep`, `fit_glm`
   and `lpm_dthazard` do. Since dd106a4 (2026-12-04) its `@holds_pool` decorator sat on
   `_save_influence` instead, so in a fit Dask withdrew queued worker jobs whenever its own
