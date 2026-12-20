@@ -7,6 +7,14 @@ break the API).
 
 ## [Unreleased]
 
+### Fixed
+
+- `fit` holds the worker pool again while it runs (`cluster.PoolHold`), as `prep`, `fit_glm`
+  and `lpm_dthazard` do. Since dd106a4 (2026-12-04) its `@holds_pool` decorator sat on
+  `_save_influence` instead, so in a fit Dask withdrew queued worker jobs whenever its own
+  target dipped below the pool asked for: on OSCER (H L3, job 37006892) ~19 queued jobs were
+  cancelled and asked for again, some after 13 h in the queue, and round 1 sat with no workers.
+
 ### Added
 
 - Durable round-1 sums, with the same switch as the CG sums (`DFEOLS_DURABLE_CG=1`), in a

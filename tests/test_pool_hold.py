@@ -237,3 +237,34 @@ def test_keeping_idle_workers_is_a_debug_line(caplog):
         hold.held = 0
         hold.target(4)
     assert any("idle worker" in r.getMessage() for r in caplog.records)
+
+
+def test_every_multi_pass_driver_holds_the_pool():
+    """dd106a4 put a new function between fit's @holds_pool and fit, so from 2026-12-04 fit
+    stopped holding the pool: OSCER 37006892 (H L3, round 1) had ~19 queued worker jobs withdrawn,
+    some after 13 h in the queue, and sat with no workers."""
+    import dfeols
+    from dfeols import dthazard, glm
+
+    for f, open_ended in ((dfeols.fit, False), (dfeols.prep, False), (glm.fit_glm, True),
+                          (dthazard.lpm_dthazard, True)):
+        assert getattr(f, "dfeols_holds_pool", None) is open_ended, f.__name__
+
+
+def test_fit_holds_the_pool_while_it_runs(monkeypatch):
+    from dfeols import estimate
+
+    hold = cmod.PoolHold()
+    ex = SimpleNamespace(cluster=SimpleNamespace(dfeols_pool_hold=hold))
+    seen = []
+
+    def opened(path):
+        seen.append(hold.active)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(estimate.Dataset, "open", staticmethod(opened))
+    try:
+        estimate.fit("nowhere", "y ~ x", executor=ex)
+    except RuntimeError:
+        pass
+    assert seen == [True] and not hold.active

@@ -1723,7 +1723,6 @@ def _record_timing(res, plan, ds, executor, acc, sing, cells, f) -> None:
         log.debug("fit: timing not recorded", exc_info=True)
 
 
-@holds_pool(open_ended=False)
 def _save_influence(wd: Path, ds: Dataset, plan, sol, S, ys: list, N: int, G, dfk: int, label) -> None:
     """fit(scores=True): each cluster's influence psi_g = c^(1/2) S_g B on the reported
     coefficients (dfeols.influence), from round 2's per-cluster score sums `S` (outcomes x
@@ -1819,6 +1818,7 @@ def _lock_run(wd: Path, explicit: bool, label: str) -> Path:
 RUN_LOCK_BEAT, RUN_LOCK_STALE = 30.0, 90.0
 
 
+@holds_pool(open_ended=False)
 @_releases_run_locks
 def fit(
     ds: Dataset | str,

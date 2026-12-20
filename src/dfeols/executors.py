@@ -64,6 +64,7 @@ def holds_pool(open_ended: bool):
             with keep_pool(kw.get("executor"), open_ended=open_ended):
                 return f(*args, **kw)
 
+        g.dfeols_holds_pool = open_ended  # tests check each driver still holds it
         return g
 
     return deco
