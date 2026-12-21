@@ -52,6 +52,10 @@ matrix, on plan C from one more CG solve of the same system, before Gamma's righ
 and a row is identified only when z_r'n = 0, z_r its covariates and FE dummies. Those rows also
 leave stage 2 and are counted (`run["n_fe_sum_not_identified"]`, included in n_not_identified).
 With one or two FEs the component check is already exact, and the check doesn't run.
+This is Borusyak, Jaravel and Spiess's (2024, REStud 91(6), Section 4 and Supplementary
+Proposition A1) condition for their general Y(0) model (unit terms A_it'lambda_i plus any common
+covariates and FEs X_it'delta): a treated row can be imputed only if its covariate vector is
+spanned by the untreated rows'. Gardner's and Butts and Gardner's papers state the two-way model only.
 Records claim inference/0.1, did/0.1 and did2s/0.1 (record.to_estimation).
 """
 
