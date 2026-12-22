@@ -321,6 +321,26 @@ def due_to_retire(lives: dict, expect: float | None, margin: float = 120.0,
     return sorted(due)
 
 
+def over_limit(lives: dict, limit: int | None, leaving=()) -> list:
+    """Workers to retire before a pass so that at most `limit` stay: the ones with the least
+    lifetime left, apart from those already `leaving`.
+
+    lives: {worker: (seconds left, lifetime) or None (no lifetime: counted last)}. Replace-ahead
+    asks for a replacement while the old worker still runs, and the old one leaves only at its
+    lifetime, so the pool runs over max_workers (and over the IO ceiling, which cancels
+    nothing) until it does: H L3 37006892 (max 12, ceiling 12) ran CG at 15-18 workers for
+    hours, ~25% of its worker-hours for no rows/s. The workers nearest their end are the ones
+    replacements were asked for."""
+    if limit is None:
+        return []
+    stay = [w for w in lives if w not in set(leaving)]
+    n = len(stay) - max(int(limit), 1)
+    if n <= 0:
+        return []
+    stay.sort(key=lambda w: (lives[w] is None, lives[w][0] if lives[w] is not None else 0.0, str(w)))
+    return sorted(stay[:n])
+
+
 def _same(x):
     """A copy of a shared argument on one worker (DaskExecutor._spread): the object itself,
     which the worker fetched from the copy above it in the tree."""
@@ -690,8 +710,10 @@ class DaskExecutor:
         rather than in the middle of one. A worker that retires mid-pass hands its results to
         the others, and those transfers stalled the receivers until the scheduler dropped
         them with their results (2026-11-27: of 30 OSCER runs, every lost result followed a
-        dropped worker, most within 30 min of a lifetime retirement). `dfeols.executor` turns
-        it on for batch-system workers (the profile's `retire_at_pass`).
+        dropped worker, most within 30 min of a lifetime retirement). Also retires the
+        workers over max_workers, or over the IO ceiling, nearest their end first
+        (`over_limit`: replacements asked for ahead that arrived early). `dfeols.executor`
+        turns it on for batch-system workers (the profile's `retire_at_pass`).
     """
 
     MARGIN = 1.25  # on the worker-memory estimate
@@ -826,32 +848,57 @@ class DaskExecutor:
 
     def _retire_due(self, stage: str) -> list[str]:
         """Retire, before a pass of `stage` starts, the workers whose lifetime would end during
-        it (retire_at_pass; due_to_retire). Returns their addresses."""
+        it (retire_at_pass; due_to_retire), and those over the pool's limit (`_pool_limit`:
+        replacements asked for ahead that arrived before the workers they replace left;
+        over_limit). Returns their addresses."""
         if not self.retire_at_pass:
             return []
         from .progress import stage_kind
 
         expect = self._pass_s.get(stage_kind(stage))
         try:
-            lives = {w: v for w, v in self.client.run(_life_left).items() if v is not None}
+            every = self.client.run(_life_left)
         except Exception as e:  # noqa: BLE001 (housekeeping: the pass runs regardless)
             log.debug("%s: cannot ask the workers for their lifetimes: %r", stage, e)
             return []
+        lives = {w: v for w, v in every.items() if v is not None}
         due = due_to_retire(lives, expect, max_fraction=self.retire_max_fraction)
+        if due:
+            log.debug(  # routine: before most passes of a long fit (36606965)
+                "%s: retiring %d of %d workers before the pass, not during it (their lifetime ends "
+                "within %.0f min%s)",
+                stage, len(due), len(lives), max(max(lives[w][0] for w in due), 0) / 60,
+                f"; the last such pass took {expect / 60:.0f} min" if expect else "",
+            )
+        limit, why = self._pool_limit()
+        extra = over_limit(every, limit, leaving=due)
+        if extra:
+            log.info(
+                "%s: %d workers connected, over the %s of %d: retiring the %d nearest their "
+                "lifetime before the pass (their replacements have arrived)",
+                stage, len(every) - len(due), why, limit, len(extra),
+            )
+            due = sorted(set(due) | set(extra))
         if not due:
             return []
-        log.debug(  # routine: before most passes of a long fit (36606965)
-            "%s: retiring %d of %d workers before the pass, not during it (their lifetime ends "
-            "within %.0f min%s)",
-            stage, len(due), len(lives), max(max(lives[w][0] for w in due), 0) / 60,
-            f"; the last such pass took {expect / 60:.0f} min" if expect else "",
-        )
         try:
             self.client.retire_workers(workers=due, close_workers=True)
         except Exception as e:  # noqa: BLE001 (they then retire at their lifetime, as before)
             log.warning("%s: retiring workers before the pass failed: %r", stage, e)
             return []
         return due
+
+    def _pool_limit(self) -> tuple[int | None, str]:
+        """(most workers a pass should start with, what sets it): max_workers, or the IO
+        ceiling (cluster.PoolCeiling) while one is set and lower; (None, "") without either."""
+        limit, why = self.max_workers, "max_workers"
+        ceil = getattr(getattr(self, "cluster", None), "dfeols_pool_ceiling", None)
+        c = getattr(ceil, "ceiling", None)
+        if c is not None:
+            c = max(int(c), int(getattr(ceil, "min_workers", 1)))
+            if limit is None or c < limit:
+                limit, why = c, "IO ceiling"
+        return limit, why
 
     def _pass_done(self, stage: str, seconds: float) -> None:
         """Remember how long a pass of this type took, for the next one's retirements and for

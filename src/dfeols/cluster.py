@@ -1101,7 +1101,8 @@ class PoolCeiling:
     arrive, so nothing is probed. When a sample with at least `larger` more workers than
     another of the same pass type, within `pair_s` of it, gained under `gain` rows/s, the
     smaller pool (at least `min_workers`) becomes the ceiling for the rest of the fit: workers
-    retiring above it aren't replaced, and nothing is cancelled (`clip`). It comes off when a
+    retiring above it aren't replaced, and no queued job is cancelled (`clip`); connected
+    workers over it retire before the next pass (DaskExecutor._retire_due). It comes off when a
     sample at or below it beats the saturated rate by `lift` (the filesystem got faster: other
     jobs on it ended), or a new fit starts."""
 

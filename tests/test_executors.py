@@ -777,6 +777,72 @@ def test_due_to_retire_rules():
     assert due_to_retire({"a": (100.0, life)}, None) == []
 
 
+def test_over_limit_retires_those_nearest_their_end():
+    """Replacements asked for ahead that arrived early: the workers over the limit go, those
+    nearest their lifetime first, apart from the ones already leaving."""
+    from dfeols.executors import over_limit
+
+    life = 12 * 3600.0
+    lives = {"a": (30 * 60.0, life), "b": (5 * 3600.0, life), "c": (60.0, life), "d": (11 * 3600.0, life)}
+    assert over_limit(lives, 4) == []
+    assert over_limit(lives, None) == []
+    assert over_limit(lives, 3) == ["c"]
+    assert over_limit(lives, 2) == ["a", "c"]
+    # c already leaves (due_to_retire): one more for a limit of 2
+    assert over_limit(lives, 2, leaving=["c"]) == ["a"]
+    assert over_limit(lives, 3, leaving=["c"]) == []
+    # never below one worker; a worker without a lifetime goes last
+    assert over_limit(lives, 0) == ["a", "b", "c"]
+    assert over_limit({"x": None, "y": (100.0, life)}, 1) == ["y"]
+
+
+def test_pool_limit_is_max_workers_or_a_lower_io_ceiling():
+    from types import SimpleNamespace
+
+    ex = DaskExecutor(None, max_workers=12)
+    assert ex._pool_limit() == (12, "max_workers")
+    ex.cluster = SimpleNamespace(dfeols_pool_ceiling=SimpleNamespace(ceiling=None, min_workers=1))
+    assert ex._pool_limit() == (12, "max_workers")
+    ex.cluster.dfeols_pool_ceiling.ceiling = 20
+    assert ex._pool_limit() == (12, "max_workers")
+    ex.cluster.dfeols_pool_ceiling.ceiling = 8
+    assert ex._pool_limit() == (8, "IO ceiling")
+    ex.cluster.dfeols_pool_ceiling.min_workers = 10
+    assert ex._pool_limit() == (10, "IO ceiling")
+    assert DaskExecutor(None)._pool_limit() == (None, "max_workers")
+
+
+def _run_with_workers(n_workers: int, max_workers: int, ceiling: int | None = None, retire: bool = True) -> int:
+    """Run one CG step on a LocalCluster of n_workers with long lifetimes; workers left after."""
+    from types import SimpleNamespace
+
+    distributed = pytest.importorskip("distributed")
+    prog = Progress(None, label="t", every=1e9)
+    prog.add_stage("cg1", {i: 1 for i in range(4)})
+    prog.start("cg1")
+    seen = []
+    with (
+        distributed.LocalCluster(n_workers=n_workers, threads_per_worker=1, dashboard_address=None,
+                                 lifetime="3600s", lifetime_stagger="0s") as lc,
+        distributed.Client(lc) as c,
+    ):
+        ex = DaskExecutor(c, max_workers=max_workers, tick=0.05, retire_at_pass=retire)
+        ex.cluster = SimpleNamespace(dfeols_pool_ceiling=SimpleNamespace(ceiling=ceiling, min_workers=1))
+        ex.run(_task, [(i, 1, (i,)) for i in range(4)], lambda t, r: seen.append(t), prog, "cg1")
+        left = len(c.scheduler_info()["workers"])
+    assert sorted(seen) == list(range(4))
+    return left
+
+
+def test_run_retires_workers_over_max_workers_before_the_pass():
+    """37006892: max 12, 15-18 workers ran CG because replacements arrived before the workers
+    they replace reached their lifetime. The surplus now retires before the next pass."""
+    assert _run_with_workers(3, max_workers=2) == 2
+    assert _run_with_workers(3, max_workers=2, ceiling=1) == 1
+    assert _run_with_workers(3, max_workers=3) == 3
+    assert _run_with_workers(3, max_workers=2, retire=False) == 3
+
+
 def test_life_left_reads_the_workers_lifetime():
     distributed = pytest.importorskip("distributed")
     from dfeols.executors import _life_left
