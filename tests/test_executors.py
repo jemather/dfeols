@@ -1510,3 +1510,24 @@ def test_fit_with_durable_round1_sums_equals_in_process(tmp_path, monkeypatch, c
     assert cb["preconditioner"] == ca["preconditioner"] and cb["steps"] == ca["steps"]
     np.testing.assert_allclose(a.coef(), b.coef(), rtol=1e-10)
     np.testing.assert_allclose(a.vcov(), b.vcov(), rtol=1e-8)
+
+
+def test_life_left_hushes_the_workers_run_lines(caplog):
+    """Dask's "Run out-of-band function" INFO line for each client.run: once a worker, not
+    once a pass (1,690 lines in BYZ 37164698's worker .err)."""
+    import logging
+
+    from dfeols.executors import _RunLineFilter, _life_left
+
+    lg = logging.getLogger("distributed.worker")
+    try:
+        _life_left()
+        _life_left()
+        assert sum(isinstance(f, _RunLineFilter) for f in lg.filters) == 1
+        with caplog.at_level(logging.INFO, logger="distributed.worker"):
+            lg.info("Run out-of-band function %r", "_life_left")
+            lg.info("Starting Worker plugin shuffle")
+        assert "out-of-band" not in caplog.text and "Starting Worker plugin" in caplog.text
+    finally:
+        for f in [f for f in lg.filters if isinstance(f, _RunLineFilter)]:
+            lg.removeFilter(f)

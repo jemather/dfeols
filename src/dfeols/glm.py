@@ -1017,6 +1017,7 @@ def fit_glm(
     rel_last = None
     dev_prev, it, converged, r, history, halvings, block_halved = None, 0, False, None, [], [], []
     b_prev, b_streak, b_changes, stopped_by = None, 0, [], None
+    said_tol = False
     hush = _IterationLines(label)  # iteration 2 on: their fits' lines are said by the plan
     for it in range(1, maxiter + 1):
         t_it = time.time()
@@ -1042,7 +1043,7 @@ def fit_glm(
                 ds, zf, weights=W, cluster=cluster, vcov=vcov, executor=executor, workdir=wd / "fit",
                 record=False, predict=wd / "pred", predict_keep=[y], label=f"{label}:it{it}",
                 _glm={"cols": (Z, W), "read": read, "write": write, "family": family, "y": y, "warm": _WARM,
-                      "plan": it == 1}, **step_tol, **kw,
+                      "plan": it == 1, "rows": n_alive}, **step_tol, **kw,
             )  # fmt: skip
         if adaptive_tol == "auto" and it == 1:
             adaptive_on = (r.options.get("crossing_cg") or {}).get("mode") == "pass"
@@ -1082,7 +1083,9 @@ def fit_glm(
         block_halved.append(nblk)
         history.append(dev)
         rel = None if dev_prev is None else abs(dev - dev_prev) / (0.1 + abs(dev))
-        change = "" if rel is None else f", change {rel:.1e} (stops below {tol:g})"
+        # the stopping rule once, on the first line with a change (it is in the plan too)
+        change = "" if rel is None else f", change {rel:.1e}" + ("" if said_tol else f" (stops below {tol:g})")
+        said_tol = said_tol or rel is not None
         # coefficient rule, on full steps only (a shortened step's r is the fit before it)
         b = np.asarray(r.coef(Z), np.float64)
         db = None
@@ -1098,7 +1101,7 @@ def fit_glm(
             b_streak = 0
         b_changes.append(db)
         if db is not None:
-            change += f", coefficients {db:.1e}"
+            change += f", coefficients moved {db:.1e}"
         if not at_target:
             change += f", inner tolerance {step_tol['fe_tol']:.0e}"
         if rel is not None:

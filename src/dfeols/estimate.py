@@ -2163,9 +2163,12 @@ def fit(
         fe_bits.append(
             "crossing them: " + ", ".join(f"{n} ({L:,} levels)" for n, *_, L in plan.global_fes)
         )
+    # an IRLS step: separated rows stay in the shards at weight 0, so say both counts
+    in_fit = f" ({_glm['rows']:,} in the fit)" if _glm and _glm.get("rows") not in (None, ds.n_rows) else ""
     log.info(
-        "fit %s: %s; %s %s rows in %s", label, plural(k_rep, "regressor"),
+        "fit %s: %s; %s %s rows in %s%s", label, plural(k_rep, "regressor"),
         "; ".join(fe_bits) + ";" if fe_bits else "no FEs;", f"{ds.n_rows:,}", plural(len(ds.shards), "shard"),
+        in_fit,
     )  # fmt: skip
     if plan.crossing_iterate:  # known now, not only after round 1 (hours at D6 r4's size)
         P_cx = sum(L for *_, L in plan.global_fes)
@@ -2890,6 +2893,7 @@ def fit(
         except Exception:  # the fit is done and saved; a record can be rewritten from result.json
             log.exception("fit %s: writing the estimation record failed", label)
     late, won = getattr(prog, "late_copies", (0, 0))
-    log.info("fit %s: done in %s%s", label, fmt_td(res.seconds),
+    # an IRLS step's time is on fit_glm's iteration line, which comes next
+    (log.debug if _glm and not late else log.info)("fit %s: done in %s%s", label, fmt_td(res.seconds),
              f" ({late:,} late tasks copied to another worker; the copy finished first for {won:,})" if late else "")
     return res

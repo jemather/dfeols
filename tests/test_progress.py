@@ -621,3 +621,56 @@ def test_a_finished_stage_keeps_its_own_elapsed(monkeypatch):
     clock[0] += 50
     st = {s["stage"]: s for s in p.snapshot()["stages"]}
     assert st["a"]["elapsed_seconds"] == 75 and st["b"]["elapsed_seconds"] == 50
+
+
+def test_tail_note_names_slow_last_tasks(monkeypatch):
+    """A pass's last tasks that run far past its median are named, with their start clock
+    (BYZ 37164698: 154-157/158 for an hour, nothing saying why)."""
+    import dfeols.progress as pm
+
+    clock = [1000.0]
+    monkeypatch.setattr(pm.time, "time", lambda: clock[0])
+    p = Progress(None, label="t")
+    p.add_stage("round1", {i: 100 for i in range(10)})
+    p.start("round1")
+    p.running["round1"] = set(range(10))
+    p.snapshot()  # tasks first seen running at 1000
+    for i in range(8):
+        p.task_done("round1", i, 60.0)
+    p.running["round1"] = {8, 9}
+    assert p.snapshot()["note"] == ""  # 2 left, but not slow yet
+    clock[0] += 3600
+    note = p.snapshot()["note"]
+    assert note.startswith("slow: shard 8 running since ") and "shard 9" in note and "median task" in note
+    clock[0] += 60
+    assert p.snapshot()["note"] == note  # stable while the same tasks are slow: no new row a tick
+    p.task_done("round1", 8, 3600.0)
+    p.running["round1"] = {9}
+    assert "shard 8" not in p.snapshot()["note"]
+
+
+def test_quiet_heartbeat_counts_from_stage_start(monkeypatch):
+    """Quiet: a short pass after a long silence prints no row (fit_glm's step control 40 s
+    after a 10-min iteration printed a header and a 'calibrating' row, BYZ 37164698)."""
+    import dfeols.progress as pm
+
+    clock = [1000.0]
+    monkeypatch.setattr(pm.time, "time", lambda: clock[0])
+    p = Progress(None, label="t")
+    p.quiet = True
+    lines = []
+    monkeypatch.setattr(p, "_log_line", lambda snap: lines.append(snap))
+    p.add_stage("a", {0: 10})
+    p.start("a")
+    p.tick(force=True)
+    p.task_done("a", 0, 1.0)
+    p.finish("a")
+    clock[0] += 900  # the caller's own iteration runs, printing its own line
+    p.add_stage("b", {0: 10})
+    p.start("b")
+    clock[0] += 40
+    p.tick(force=True)
+    assert lines == []
+    clock[0] += pm.HEARTBEAT_S
+    p.tick(force=True)
+    assert len(lines) == 1  # a long stage still gets its heartbeat

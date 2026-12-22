@@ -50,6 +50,8 @@ log = logging.getLogger("dfeols")
 LOG_PCT = 5.0  # verbosity 1: a line once a stage has moved this % of its rows since the last
 HEARTBEAT_S = 600.0  # ... or this many seconds have passed, whichever comes first
 SETTLE_MAX_S = 300.0  # Progress.settle_frac holds a stage's times back at most this long
+TAIL_TASKS = 3  # a pass's last this many tasks are named when slow (Progress._tail_note) ...
+TAIL_FACTOR, TAIL_MIN_S = 3.0, 600.0  # ... running over this many times the median task, and this long
 MIN_GAP_S = 60.0  # a LOG_PCT line waits until this long after the last: a short stage
 # (5% every few seconds) gets its first and last lines and the live line, not a scroll
 _VERBOSITY: int | None = None
@@ -328,6 +330,7 @@ class Progress:
         # late tasks copied to another worker over the fit, and how often the copy won
         # (DaskExecutor; logged once in the fit's last line, not after every pass)
         self.late_copies = [0, 0]
+        self._run_seen: dict[tuple[str, int], float] = {}  # (stage, task) -> first seen running
         # GB each task asks of its worker (DaskExecutor runs as many at once as fit its memory);
         # None: a whole worker, one task at a time (prep, and stages without an estimate)
         self.task_gb: float | None = None
@@ -361,6 +364,11 @@ class Progress:
 
     def start(self, name: str):
         self.stages[name].started = time.time()
+        if self.quiet and self._printed is not None:
+            # quiet: the heartbeat counts from the stage's start, so a short pass after a long
+            # silence (fit_glm's step control, 40 s after a 10-min iteration, BYZ 37164698)
+            # prints no header and 'calibrating' row; the caller's own lines filled the gap
+            self._printed = dict(self._printed, t=self.stages[name].started)
 
     def finish(self, name: str, log: bool = True):
         self.stages[name].finished = time.time()
@@ -494,9 +502,33 @@ class Progress:
             "eta_total_seconds": total_eta if total_known else None,
             "finish_time": _clock(now + total_eta) if total_known else None,
             "more_stages": bool(self.more),
-            "note": self.note,
+            "note": "  ".join(x for x in (self.note, self._tail_note(now)) if x),
             "mark": self.mark,
         }
+
+    def _tail_note(self, now: float) -> str:
+        """The last tasks of a pass, when they run far longer than its others: 'slow: shard 73
+        running since 20:42 (median task 0:07:05)'. BYZ 37164698's IRLS iteration 1 sat at
+        154-157/158 for an hour with 0.00M rows/s and nothing saying why (shard 73: 5,792 s,
+        median 425 s). The start clock, not the time running, so the note (which prints a row
+        when it changes) changes only when the set of slow tasks does."""
+        name = next((n for n in self.order if self.stages[n].started and not self.stages[n].finished), None)
+        if name is None:
+            return ""
+        st = self.stages[name]
+        run = [k for k in self.running.get(name, ()) if k not in st.done]
+        for k in run:
+            self._run_seen.setdefault((name, k), now)
+        left = len(st.rows) - len(st.done)
+        if not run or left > TAIL_TASKS or len(st.done) < 3:
+            return ""
+        med = float(np.median(list(st.done.values())))
+        slow = sorted((self._run_seen[(name, k)], k) for k in run
+                      if now - self._run_seen[(name, k)] > max(TAIL_FACTOR * med, TAIL_MIN_S))  # fmt: skip
+        if not slow:
+            return ""
+        what = ", ".join(f"shard {k} running since {time.strftime('%H:%M', time.localtime(t))}" for t, k in slow)
+        return f"slow: {what} (median task {fmt_td(med)})"
 
     def line(self, snap: dict) -> str:
         return status_line(snap)

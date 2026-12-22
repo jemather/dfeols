@@ -284,10 +284,28 @@ def _unbox(box):
     return box[0]
 
 
+class _RunLineFilter(logging.Filter):
+    """Drops Dask's "Run out-of-band function ..." INFO line, which the worker logs for each
+    client.run: dfeols asks every worker for its lifetime before each pass, which made 1,690
+    of these lines in the workers' .err of one fit (BYZ 37164698)."""
+
+    def filter(self, record):
+        return not (record.levelno <= logging.INFO and record.getMessage().startswith("Run out-of-band function"))
+
+
+def _hush_run_lines() -> None:
+    """Install _RunLineFilter on this worker's distributed.worker logger, once: the first
+    call's own line is logged before the function runs, so each worker keeps one."""
+    lg = logging.getLogger("distributed.worker")
+    if not any(isinstance(f, _RunLineFilter) for f in lg.filters):
+        lg.addFilter(_RunLineFilter())
+
+
 def _life_left(dask_worker=None):
     """(seconds until Dask's lifetime closes this worker, the lifetime), or None without one.
     Counted from the worker process's start: Dask starts the timer in Worker.__init__, a little
     later, so the time left is at most a few seconds short."""
+    _hush_run_lines()
     life = getattr(dask_worker, "lifetime", None)
     if not life:
         return None

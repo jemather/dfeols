@@ -104,7 +104,8 @@ def test_distributed_prep_hashes_in_scan_tasks(raw, tmp_path, cache, monkeypatch
         assert {f["name"]: f["sha256"] for f in src_meta["files"]} == shas
         assert src_meta["checksum"]["value"] == value and src_meta["checksum"]["of"] == "manifest"
         assert f"{len(shas)} source file(s) hashed in the scan tasks" in caplog.text
-        assert f"({len(shas)} hashed on the workers)" in caplog.text
+        # one line, not two: prep's own "sha256 of N files" line is debug when the scan tasks hashed all
+        assert "source file(s) in" not in caplog.text
         if execname == "serial":
             assert len(calls) == len(shas)  # each once, in its scan task
         assert len(list(cache.iterdir())) == len(shas)  # the tasks filled the cache

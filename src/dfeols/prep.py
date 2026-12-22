@@ -314,7 +314,8 @@ def source_info(source, checksum: bool = True, hashes: dict | None = None) -> di
         src = [f"{n_cached} from the cache"] if n_cached else []
         if n_given:
             src.append(f"{n_given} hashed on the workers")
-        log.info(
+        # all hashed in prep's scan tasks: prep_dist has said so (BYZ 37164698 had both lines)
+        (log.debug if n_given == len(entries) else log.info)(
             "prep: sha256 of %d source file(s) in %.0fs%s",
             len(entries), time.time() - t0, f" ({', '.join(src)})" if src else "",
         )  # fmt: skip

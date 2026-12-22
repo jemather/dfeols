@@ -971,7 +971,9 @@ class PoolHold:
             self.holds.pop()
         if not self.holds:
             if self.held:
-                log.info("cluster: the fit is done; idle workers are released again after idle_minutes")
+                # debug: a fit_glm or a driver's next fit usually takes the hold back at once
+                # (BYZ 37164698 logged "the fit is done" between prep and fit_glm)
+                log.debug("cluster: no pass holds the pool now; idle workers go after idle_minutes again")
             self.peak, self.held = 0, 0
 
     def target(self, n: int) -> int:
@@ -1051,7 +1053,11 @@ def _pool_keep(cl, interval: float, floor: float, cap: float, prior_wait: float,
             keep = keep_now()
             ad.wait_count = max(int(math.ceil(keep / interval)), 1)
             if st["said"] is None or abs(keep - st["said"]) >= 300:
-                (log.info if st["said"] is None or keep > st["said"] else log.debug)(
+                # info the first time and on reaching the cap; the steps between are debug
+                # (BYZ 37164698: a line every 4 min as a queued worker's wait grew, 38 to 56 min;
+                # the queue-wait note says why)
+                at_cap = keep >= cap and (st["said"] or 0) < cap
+                (log.info if st["said"] is None or at_cap else log.debug)(
                     "cluster: idle workers are kept %.0f min (1.25 x the queue wait, %.0f-%.0f min)",
                     keep / 60, floor / 60, cap / 60)
                 st["said"] = keep
