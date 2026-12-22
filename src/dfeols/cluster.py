@@ -871,8 +871,15 @@ def _replace_ahead(cl, max_workers: int, prior_wait: float, clock=time.time,
             work_left = wl[1] - (now - wl[0]) if wl and wl[1] is not None and now - wl[0] < 600 else None
             if hold is not None and hold.open_ended:
                 work_left = None
-            waiting = [now - st["planned"][x] for x in plan - seen if x in st["planned"]]
-            pending = max(waiting, default=0.0)  # the oldest worker still in the queue
+            # the oldest worker still in the queue: never connected. One that connected and left
+            # (lifetime, failure) can sit in the plan a tick longer, and counted from when it was
+            # first planned it looked like hours in the queue: BYZ jackknife 37164698
+            # (2026-12-21) saw "waited 177 min" 6 s after a worker planned 177 min earlier
+            # retired, when no job had waited over 60, and asked for 20 ahead, half a lifetime
+            # early; queued jobs aren't withdrawn while a fit holds the pool, so the pool ran
+            # 60 of 40
+            waiting = [now - st["planned"][x] for x in plan - seen if x in st["planned"] and x not in st["seen"]]
+            pending = max(waiting, default=0.0)
             lead = queue_lead(st["waits"], prior_wait, life, pending)
             cap = spares_cap(max_workers, max_spares, queue_wait(st["waits"], prior_wait, pending))
             # retire_at_pass retires a worker before a pass its lifetime would end in: up to a

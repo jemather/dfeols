@@ -217,6 +217,32 @@ def test_a_wait_in_progress_counts():
     assert not braked([60.0, 90.0], 180, pending=1200.0)  # quick so far, but one is waiting
 
 
+def test_a_worker_that_left_is_not_a_wait_in_progress(monkeypatch):
+    """BYZ jackknife 37164698: a worker that retired, still in the plan for a tick, counted as
+    waiting since it was first planned (177 min): the cap went to 20 and the lead to half a
+    lifetime, and the pool ran 60 of 40."""
+    monkeypatch.setattr(progress, "WORK_LEFT", None)
+    now = [0.0]
+    ad = FakeAdaptive(target=40)
+    cl = SimpleNamespace(_adaptive=ad, dfeols_lifetime=(LIFE, STAG))
+    cmod._replace_ahead(cl, max_workers=40, prior_wait=1800, clock=lambda: now[0])
+    tgt = lambda: asyncio.run(ad.safe_target())  # noqa: E731
+    old = _pool(40, 0)
+    ad.plan = set(old)
+    tgt()
+    now[0] = 300.0
+    ad.observed = set(old)
+    tgt()
+    # mid-life, quick queue so far: one worker fails and leaves the observed set first
+    now[0] = 300.0 + LIFE / 2
+    gone = sorted(old)[0]
+    ad.observed = set(old) - {gone}
+    tgt()
+    st = cl.dfeols_replace_ahead
+    assert st["cap"] == spares_cap(40, wait=300.0) == 4
+    assert queue_lead(st["waits"], 1800, LIFE) == 1.25 * 300 + 300
+
+
 def test_a_slow_queue_asks_earlier_and_for_more(monkeypatch):
     monkeypatch.setattr(progress, "WORK_LEFT", None)
     now = [0.0]
