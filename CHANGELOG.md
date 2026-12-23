@@ -323,6 +323,11 @@ break the API).
   demean takes 0.7-1.4 s with no retries (demean_fx 4-10 s); on the synthetic designs of the
   PCG's benchmark it is 15-50% faster than before at the same check. The check's retry now
   follows `DFEOLS_DEMEAN` (it used the PCG even under `fixest`).
+- The Schur PCG stopped right where fereg's statistic met `fe_tol` (above), which at
+  fe_tol 1e-6 left BACI R0 PPML 3e-6 off fixest in b and 1.4e-5 in SE (P2's rta 2.5e-5;
+  demean_fx at the same fe_tol lands at 1e-8 to 1e-10). It now iterates to `PCG_MARGIN` (1e-2)
+  x tol and counts as converged at tol: P1 and P2 match fixest (b within 4.5e-7, SE 2e-7),
+  7:43 and 10:05 on valiant with 6 workers, about the old demean_fx's times there.
 
 - Iterated demeaning of FEs nested in the partition (three or more, two with `fe_method="iterate"`
   or a too-large Schur block, and varying slopes) stopped far too early on a column with a small

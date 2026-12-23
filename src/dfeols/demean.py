@@ -313,6 +313,10 @@ def accuracy_check(r, v, dense, w, slopes=None, intercept=None) -> np.ndarray:
 EXACT_TWO_WAY_MAX = 2_000
 PCG_MAXITER = 10_000
 PCG_STALL = 300  # stop when the worst column's residual has not reached a new low in this many steps
+# schur_pcg iterates to PCG_MARGIN x tol on fereg's statistic and reports converged at tol:
+# stopping right at tol (2378380) gave BACI R0 PPML at fe_tol 1e-6 b 3e-6 and SE 1.4e-5 off
+# fixest (P2 rta b 2.5e-5), where demean_fx at the same fe_tol lands at 1e-8 to 1e-10
+PCG_MARGIN = 1e-2
 
 
 def schur_pcg(
@@ -334,11 +338,11 @@ def schur_pcg(
     222 s, with 10% movers 3 s vs 4 s; driver x car x zone pair x date-hour 55 s vs 2,001 s.
     Stopping rule: fereg's accuracy statistic itself. The PCG residual r = R - S g is, per level
     of each non-eliminated FE, that level's weighted residual sum (the eliminated FE's are 0
-    exactly), so the solve stops when max_l |r_l| / sqrt(N_l) <= tol ||v||_W per column, the
-    check demean applies after. A relative residual ||r|| / ||R|| did not carry over: R of a
-    warm-started column (IRLS) is only the correction left and the same tol asked far more
-    (BACI R0 PPML: 323 steps against 164 cold, 2026-12-17), while ||r|| <= tol ||R_ref|| let
-    results through that failed the check. A column the FEs nearly absorb (R at rounding level)
+    exactly), so the solve stops when max_l |r_l| / sqrt(N_l) <= PCG_MARGIN x tol ||v||_W
+    per column, and counts as converged at tol, the check demean applies after. A relative
+    residual ||r|| / ||R|| did not carry over: R of a warm-started column (IRLS) is only the
+    correction left and the same tol asked far more (BACI R0 PPML: 323 steps against 164 cold,
+    2026-12-17), while ||r|| <= tol ||R_ref|| let results through that failed the check. A column the FEs nearly absorb (R at rounding level)
     is converged at once under it, as with the earlier rounding scale.
 
     `ref` (same shape as x): the columns x stands in for when x is a warm start (ref minus a
@@ -407,7 +411,8 @@ def schur_pcg(
         return np.abs(r * isq[:, None]).max(0) / vnorm
 
     setup = time.perf_counter() - t0
-    G, steps, rel = pcg(matvec, R, precond, np.ones(P), tol, maxiter, stall_steps=PCG_STALL, measure=measure)
+    G, steps, rel = pcg(matvec, R, precond, np.ones(P), tol * PCG_MARGIN, maxiter, stall_steps=PCG_STALL,
+                        measure=measure)
     out = Xa - Qa(Dr @ G)
     if info is not None:
         info.update(steps=int(steps), rel=float(rel), setup=setup)

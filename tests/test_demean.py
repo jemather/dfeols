@@ -312,3 +312,18 @@ def test_retry_follows_demean_env(monkeypatch):
     assert ok and info["retried"] == 2 and len(calls) == 2
     b = (Xt[:, 1] @ Xt[:, 0]) / (Xt[:, 1] @ Xt[:, 1])
     np.testing.assert_allclose(b, _exact_b(y, x, codes), rtol=1e-10)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 3])
+def test_schur_pcg_margin_below_tol(seed):
+    """schur_pcg iterates past tol (PCG_MARGIN): stopping right where fereg's statistic met
+    tol left BACI R0 PPML at fe_tol 1e-6 with b 3e-6 and SE 1.4e-5 off fixest. On spread
+    weights at tol 1e-6, b without the margin is 2e-10 to 2e-9 off the exact one; with it,
+    below 1e-12."""
+    y, x, codes = _low_mobility(seed=seed, nw=1500, move=0.02)
+    w = np.exp(np.random.default_rng(seed).normal(scale=4.0, size=len(y)))
+    M = np.column_stack([y, x])
+    ex, _ = dm.demean(M, codes, w, tol=1e-14)
+    out, ok = dm.schur_pcg(M, [dm.densify(c) for c in codes], w, 1e-6)
+    b = lambda o: (w * o[:, 1]) @ o[:, 0] / ((w * o[:, 1]) @ o[:, 1])  # noqa: E731
+    assert ok and abs(b(out) / b(ex) - 1) < 1e-11
