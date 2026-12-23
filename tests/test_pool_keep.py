@@ -103,19 +103,32 @@ def test_a_fit_never_withdraws_a_queued_job():
 
 
 def test_in_a_fit_idle_connected_workers_go_after_the_keep_time():
-    """Target below the plan in a fit: an idle connected worker is released, after 1.25 x the
-    queue wait (40 min seen -> 50 min = 300 ticks of 10 s), not idle_minutes; queued kept."""
+    """More connected workers than the target in a fit: an idle one is released, after 1.25 x
+    the queue wait (40 min seen -> 50 min = 300 ticks of 10 s), not idle_minutes; queued kept."""
     ad = QueueAdaptive(["w0", "w1", "w2"], ["q0"])
     cl, _ = _cluster(ad, waits=[40 * MIN])
     hold = cl.dfeols_pool_hold
     hold.enter()
     for t in range(299):
-        _tick(ad, 3, ["w0", "w1"])
+        _tick(ad, 2, ["w0", "w1"])
         assert "w2" in ad.arrived, t
     assert ad.wait_count == 300 and cl.dfeols_pool_keep["keep"] == 50 * MIN
-    _tick(ad, 3, ["w0", "w1"])
+    _tick(ad, 2, ["w0", "w1"])
     assert ad.arrived == {"w0", "w1"} and ad.jobs == {"w0", "w1", "q0"} and not ad.withdrawn
     hold.exit()
+
+
+def test_in_a_fit_queued_jobs_never_push_out_connected_workers():
+    """BYZ jackknife 37164698: target 40, 20 connected and 41 queued in a slow queue. The plan
+    (61) over the target closed idle connected workers one by one to make room for queued
+    jobs, down to 0 at 07:41:50, and the fit sat 4.7 h with none. Connected workers at or under
+    the target stay, however many are queued."""
+    ad = QueueAdaptive([f"w{i}" for i in range(20)], [f"q{i}" for i in range(41)])
+    cl, _ = _cluster(ad, waits=[2 * MIN])
+    with keep_pool(SimpleNamespace(cluster=cl), open_ended=True):
+        for _ in range(2000):  # far past any keep time; all idle between IRLS passes
+            _tick(ad, 40)
+    assert len(ad.arrived) == 20 and len(ad.jobs) == 61 and not ad.withdrawn
 
 
 def test_between_fits_queued_jobs_go_after_the_keep_time():

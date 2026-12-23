@@ -1028,7 +1028,8 @@ def _pool_keep(cl, interval: float, floor: float, cap: float, prior_wait: float,
     - an idle worker is released only after `keep_seconds` (its wait_count follows the
       measured queue waits, which replace-ahead records), and
     - while a fit holds the pool (PoolHold active), a worker job still waiting in the queue is
-      never withdrawn: only connected idle workers are released.
+      never withdrawn: only connected idle workers over the target are released (queued jobs
+      don't count against them, so a slow queue never empties the pool).
 
     Dask withdraws queued jobs first when its target falls below the plan (OSCER 2026-12-07:
     ~480 queued workers withdrawn mid-fit after 15-145 min in the queue, then asked for again,
@@ -1070,10 +1071,18 @@ def _pool_keep(cl, interval: float, floor: float, cap: float, prior_wait: float,
             plan, observed = ad.plan, ad.observed
             if target >= len(plan):
                 return await orig(target)
-            # target < plan while a fit runs: close connected idle workers only, never queued jobs
-            n = len(plan) - target
+            # target < plan while a fit runs: close connected idle workers only, never queued
+            # jobs, and only those over the target. The queued jobs don't count against the
+            # connected ones: subtracting them (plan - target) closed running workers to make
+            # room for jobs still in the queue, and BYZ jackknife 37164698 (2026-12-22) went
+            # from 20 workers to 0 at 07:41:50 with 41 jobs queued (target 40), then sat 4.7 h
+            # with none until the first started at 12:02
             connected = set(observed) & set(plan)
-            to_close = set(await ad.workers_to_close(target=max(len(connected) - n, 0))) if connected else set()
+            if len(connected) <= target:
+                for k in list(ad.close_counts):
+                    del ad.close_counts[k]
+                return {"status": "same"}
+            to_close = set(await ad.workers_to_close(target=max(int(target), 0)))
             to_close &= connected
             firm = set()
             for x in to_close:
