@@ -36,7 +36,7 @@ from .linalg import (
     solve_spd,
 )
 from .prep import Dataset
-from .progress import Progress, fmt_td, plural, warn_logged
+from .progress import Progress, banner, done_text, fmt_td, plural, warn_logged
 from .results import Result
 from .vcov import df_k as _df_k
 from .vcov import vcov_crv1, vcov_hetero, vcov_iid
@@ -336,6 +336,20 @@ def _n_dummy(local, glob, slopes) -> int:
     return n + int(dummies and not any(slopes.get(k, ((), True))[1] for k, _ in local))
 
 
+_BUILD_SAID: set = set()
+
+
+def _say_build(quiet: bool = False) -> None:
+    """The dfeols build, once a process at INFO (it was on every fit's header, five times a
+    job); `quiet` (an IRLS step's fit) logs it at debug and leaves it unsaid."""
+    t = _build_text()
+    if quiet:
+        log.debug("%s", t)
+    elif t not in _BUILD_SAID:
+        log.info("%s", t)
+        _BUILD_SAID.add(t)
+
+
 def _build_text() -> str:
     """Which dfeols this is: version, commit and where it was imported from, so a log shows a
     stale install (OSCER job 35625064 ran an older copy from a venv, not the reinstall)."""
@@ -593,7 +607,7 @@ def _round1_load(plan: Plan, ds: Dataset, wd: Path, label: str):
         log.warning("fit %s: cannot read round 1's checkpoint %s (%r): rerunning round 1", label, p, e)
         return None
     if not isinstance(rec, dict) or rec.get("digest") != _round1_digest(plan, ds):
-        log.info("fit %s: round 1's checkpoint in %s is for another plan or shards: rerunning round 1", label, wd)
+        log.info("round 1's checkpoint in %s is for another plan or shards: rerunning round 1", wd)
         return None
     return rec
 
@@ -616,7 +630,7 @@ def _round1_save(plan: Plan, ds: Dataset, wd: Path, acc: dict, peak: float, seco
         log.warning("fit %s: could not save round 1's checkpoint (%r)", label, e)
         tmp.unlink(missing_ok=True)
         return
-    log.info("fit %s: round 1 saved to %s (%.1f GB, %.0f s)", label, p, p.stat().st_size / 1e9, time.time() - t)
+    log.debug("round 1 saved to %s (%.1f GB, %.0f s)", p, p.stat().st_size / 1e9, time.time() - t)
 
 
 # Bump when shard_singletons' masks change meaning: a fit then recomputes them instead of
@@ -650,7 +664,7 @@ def _singletons_done(plan: Plan, ds: Dataset, label: str) -> dict | None:
     except (OSError, ValueError):
         return None
     if rec.get("digest") != _singletons_digest(plan, ds):
-        log.info("fit %s: the singleton masks in %s are for another spec or shards: recomputing", label, plan.keep_dir)
+        log.info("the singleton masks in %s are for another spec or shards: recomputing", plan.keep_dir)
         return None
     from .worker import _keep_path
 
@@ -673,8 +687,7 @@ def _drop_singletons(plan: Plan, ds: Dataset, executor, prog: Progress, rows: di
     rec = _singletons_done(plan, ds, label)
     if rec is not None:
         log.info(
-            "fit %s: reusing the singleton masks of an earlier run (%s): %s rows dropped in %d passes",
-            label,
+            "singletons: an earlier run's masks (%s), %s rows dropped in %d passes",
             plan.keep_dir,
             f"{rec['dropped']:,}",
             rec["passes"],
@@ -720,8 +733,7 @@ def _drop_singletons(plan: Plan, ds: Dataset, executor, prog: Progress, rows: di
         gcount = acc["g"]
     prog.more = more
     log.info(
-        "fit %s: dropped %s singleton rows over all FEs in %d passes (%s)",
-        label,
+        "singletons: %s rows dropped (%d passes, %s)",
         f"{total:,}",
         p,
         fmt_td(time.time() - t0),
@@ -1182,8 +1194,7 @@ def _crossing_cg(
     act = diag > 1e-12 * max(float(diag.max(initial=0.0)), 1.0)
     t_setup = time.time() - t0
     log.info(
-        "fit %s: crossing-FE CG %s, %s preconditioner%s (setup %s)",
-        label,
+        "crossing-FE CG %s, %s preconditioner%s (setup %s)",
         "in level space" if level else "with a pass per step",
         {"jacobi": "Jacobi", "bjacobi": "block-Jacobi", "sgs": "AP-sweep", "xtab": "cross-tab"}[method],
         f"; A {A.nnz:,} nonzeros over {P:,} levels" if level else "",
@@ -1209,9 +1220,9 @@ def _crossing_cg(
 
         held = durable_held_fraction(plan, P, c, executor)
         if held:
-            log.info("fit %s: durable CG sums hold up to %.1f GB a worker; "
+            log.debug("durable CG sums hold up to %.1f GB a worker; "
                      "CG step tasks ask %.0f%% more memory",
-                     label, cx.step_fold_bytes(P, c) / 1e9, 100 * held / (1 - held))
+                     cx.step_fold_bytes(P, c) / 1e9, 100 * held / (1 - held))
 
         def gb_step_of(r, n_cols=n_cols):
             need = estimate_worker_gb(plan, r, n_cols) - iterate_level_gb(plan, r)
@@ -1222,7 +1233,7 @@ def _crossing_cg(
     # each step's sums in level-range trees when one tree's top combine would crowd a worker
     n_trees = cx.reduce_trees(P, c, cx.worker_bytes(executor))
     if n_trees > 1 and not level:
-        log.info("fit %s: each CG step's sums in %d trees of level ranges", label, n_trees)
+        log.debug("each CG step's sums in %d trees of level ranges", n_trees)
 
     def matvec_pass(p):
         Ap = np.zeros((P, c))
@@ -1292,7 +1303,7 @@ def _crossing_cg(
         hist_path = Path(ck.path).with_suffix(".hist.json")
         state = ck.load()
         if state is not None:
-            log.info("fit %s: crossing-FE CG resumes at step %d (%s)", label, int(state["it"]), ck.path)
+            log.info("crossing-FE CG resumes at step %d (%s)", int(state["it"]), ck.path)
             # the history up to the resumed step, kept beside the checkpoint, so the steps
             # left (and 'all left') are known at once. Without it, the rate of fall is the
             # resumed steps' own: the 1.0 at the start of hist is step 0's, so after a resume
@@ -1308,8 +1319,7 @@ def _crossing_cg(
         M = cands[method]
         names_ = {"jacobi": "Jacobi", "bjacobi": "block-Jacobi", "sgs": "AP-sweep", "xtab": "cross-tab"}
         log.info(
-            "fit %s: preconditioner trial: %s; using %s",
-            label,
+            "preconditioner trial: %s; using %s",
             "; ".join(
                 f"{names_[k]} {v['steps']} steps {v['seconds'] / max(v['steps'], 1):.2f} s a step, "
                 f"residual {v['residual']:.1e}, "
@@ -1364,7 +1374,7 @@ def _crossing_cg(
             f"residual {rel:.1e} > {tol:g}); raise iter_maxiter, or partition so more FEs "
             "are nested in the key"
         )
-    log.info("fit %s: crossing-FE CG converged in %d steps (%s)", label, it, fmt_td(time.time() - t0))
+    log.info("crossing-FE CG converged in %d steps (%s)", it, fmt_td(time.time() - t0))
     acc["cg"] = {
         "steps": it,
         "seconds": time.time() - t0,
@@ -1510,8 +1520,7 @@ def _fit_cells(
             acc2[pre + "crv"] = None
     info = a["info"]
     log.info(
-        "fit %s: %s rows in %s cells; %s absorbed, crossing %s (%s, %s steps); solve %s",
-        label,
+        "%s rows in %s cells; %s absorbed, crossing %s (%s, %s steps); solve %s",
         f"{N:,}",
         f"{info['cells']:,}",
         info["absorbed"],
@@ -1630,7 +1639,7 @@ def _plan_text(
             workers = None
     # one short line a step (Ted 2026-12-01: several ran over two lines); the data and FEs
     # are on the lines above the plan
-    out: list = [f"workers: up to {workers:,}"] if workers else []
+    out: list = []  # the workers are on the cluster's line
     if cells:
         out.append("cell sums: one pass summing each cell's moments; then solved on the coordinator")
     else:
@@ -1671,7 +1680,7 @@ def _plan_text(
 
         if useful_estimate(est):  # a range too wide to plan by is left out
             out.append(f"estimate: {fmt_td(est['low'])} to {fmt_td(est['high'])} ({est['basis']})")
-    return plan_text(head or f"fit {label}", out)
+    return plan_text(head if head is not None else "", out)  # under the fit's banner
 
 
 def _record_timing(res, plan, ds, executor, acc, sing, cells, f) -> None:
@@ -1805,7 +1814,7 @@ def _lock_run(wd: Path, explicit: bool, label: str) -> Path:
             if explicit:
                 raise
             alt = wd.with_name(f"{wd.name}.{uuid.uuid4().hex[:8]}")
-            log.info("fit %s: %s is in use by another fit; this one runs in %s", label, wd, alt)
+            log.info("%s is in use by another fit; this one runs in %s", wd, alt)
             wd, explicit = alt, True  # a fresh folder: nobody else's to wait for
             wd.mkdir(parents=True, exist_ok=True)
             lockfile = wd.parent / f"{wd.name}.lock"
@@ -2147,50 +2156,41 @@ def fit(
             crossing_precond == "xtab" or (crossing_precond == "auto" and not plan.level_nnz)
         )
     f = plan.formula
-    label = label or spec_id
+    # the workdir's name when given, so a driver's fits are told apart; else the spec id
+    label = label or (Path(workdir).name if workdir else spec_id)
     m = len(f.depvars)
     mY = m + len(plan.endog_names)  # outcome block: outcomes, then IV's endogenous regressors
     k_rep = len(plan.colnames)
     k_tot = plan.k_x + (0 if plan.crossing_iterate else plan.n_dummy)
-    log.info("fit %s: %s", label, _build_text())
-    log.info("fit %s: data %s (partition %s)", label, ds.root, ", ".join(map(str, ds.partition or [])) or "none")
-    # the formula on a line of its own, the model's size on the next (Ted 2026-12-01)
-    log.info("fit %s: %s", label, f.text)
+    # the fit's header (Ted 2026-12-22, one design for OLS and fit_glm, less prose): a
+    # banner with the label and formula, then short data / FEs / memory lines. An IRLS
+    # step says none of it: fit_glm's own banner and plan cover it (it repeated per fit)
+    say = log.debug if _glm else log.info
+    _say_build(quiet=bool(_glm))
+    say("%s", banner(label, f.text))
+    say("data: %s rows in %s%s; %s", f"{ds.n_rows:,}", plural(len(ds.shards), "shard"),
+        f" by {', '.join(map(str, ds.partition))}" if ds.partition else "", ds.root)  # fmt: skip
     fe_bits = []
     if plan.local_fes:
-        fe_bits.append("nested in the shards: " + ", ".join(str(n) for n, *_ in plan.local_fes))
+        fe_bits.append(", ".join(str(n) for n, *_ in plan.local_fes) + " nested in the shards")
     if plan.global_fes:
-        fe_bits.append(
-            "crossing them: " + ", ".join(f"{n} ({L:,} levels)" for n, *_, L in plan.global_fes)
-        )
-    # an IRLS step: separated rows stay in the shards at weight 0, so say both counts
-    in_fit = f" ({_glm['rows']:,} in the fit)" if _glm and _glm.get("rows") not in (None, ds.n_rows) else ""
-    log.info(
-        "fit %s: %s; %s %s rows in %s%s", label, plural(k_rep, "regressor"),
-        "; ".join(fe_bits) + ";" if fe_bits else "no FEs;", f"{ds.n_rows:,}", plural(len(ds.shards), "shard"),
-        in_fit,
-    )  # fmt: skip
-    if plan.crossing_iterate:  # known now, not only after round 1 (hours at D6 r4's size)
-        P_cx = sum(L for *_, L in plan.global_fes)
-        log.info(
-            "fit %s: crossing FEs (%s levels) by CG: %s; shard state cache %.1f GB a worker",
-            label,
-            f"{P_cx:,}",
-            f"level space up to {plan.level_nnz:,} nonzeros of A, else a pass over the shards per step"
-            if plan.level_nnz
-            else "level space off (level_space_gb=0), a pass over the shards per step",
-            plan.iter_cache_bytes / 1e9,
-        )
+        cx = ", ".join(f"{n} ({L:,})" for n, *_, L in plan.global_fes)
+        if plan.crossing_iterate:
+            how = "level space" if plan.level_nnz else "a pass a step"
+            cx += f" crossing, by CG ({how})"
+        else:
+            cx += " crossing, as dummies"
+        fe_bits.append(cx)
+    say("FEs: %s; %s", "; ".join(fe_bits) or "none", plural(k_rep, "regressor"))
 
     biggest = max(s["rows"] for s in ds.shards)
     need_gb = estimate_worker_gb(plan, biggest, len(ds.columns), cells=cells)
-    log.info(
-        "fit %s: largest shard %s rows -> peak worker memory roughly %.1f GB%s",
-        label,
-        f"{biggest:,}",
-        need_gb,
-        f"; cache on disk roughly {ds.n_rows * (m + k_tot + 2) * 8 / 1e9:.1f} GB" if cache else "",
-    )
+    mem = [f"~{need_gb:.1f} GB a worker (largest shard {biggest:,} rows)"]
+    if plan.crossing_iterate:
+        mem.append(f"CG cache {plan.iter_cache_bytes / 1e9:.1f} GB a worker")
+    if cache:
+        mem.append(f"disk cache ~{ds.n_rows * (m + k_tot + 2) * 8 / 1e9:.1f} GB")
+    say("memory: %s", "; ".join(mem))
     _check_worker_memory(executor, label, biggest, need_gb)
     coord_gb = estimate_coordinator_gb(plan)
     if coord_gb > 4 and not cells:  # the cell path builds no Gram matrix of dummies
@@ -2210,7 +2210,7 @@ def fit(
     dense = bool(plan.global_fes) and not plan.sparse_global
     plan_cols = mY + plan.k_x + (plan.n_dummy if dense else 0)  # as the timings record counts them
     if cells:
-        if not _glm or _glm.get("plan", True):
+        if not _glm:  # an IRLS step: fit_glm printed its plan
             log.info("%s", _plan_text(plan, ds, wd, label, iter_tol, executor, cells=True, columns=plan_cols))
         cres = _fit_cells(
             plan,
@@ -2231,14 +2231,14 @@ def fit(
         fe_levels, nested, two_way = cres["fe_levels"], cres["nested"], cres["two_way"]
         dropped = sol.dropped
         if dropped:
-            log.info("fit %s: dropped collinear regressors: %s", label, dropped)
+            log.info("dropped collinear regressors: %s", dropped)
         cross_values = {}  # fixef with cells=True: a second fit (_fixef_refit)
         peak = {"rss": cres["peak_rss"]}
         timing = cres["timing"]
     else:
         if plan.drop_singletons and any(plan.fe_intercept(n) for n, *_ in plan.global_fes):
             plan.keep_dir = str(wd / "singletons")
-        if not _glm or _glm.get("plan", True):
+        if not _glm:  # an IRLS step: fit_glm printed its plan
             log.info("%s", _plan_text(plan, ds, wd, label, iter_tol, executor, columns=plan_cols))
         if plan.drop_singletons and any(plan.fe_intercept(n) for n, *_ in plan.global_fes):
             sing = _drop_singletons(plan, ds, executor, prog, rows, label)
@@ -2370,8 +2370,8 @@ def fit(
             prog.stage2_prior_frac = r1.get("stage2_prior_frac")
             prog.start("round1")
             prog.finish("round1", log=False)
-            log.info("fit %s: round 1 from the checkpoint of an earlier run (%s; it took %s)",
-                     label, wd / ROUND1_CHECKPOINT, fmt_td(r1["seconds"]))
+            log.info("round 1 from the checkpoint of an earlier run (%s; it took %s)",
+                     wd / ROUND1_CHECKPOINT, fmt_td(r1["seconds"]))
         else:
             tasks = [(s["id"], rows[s["id"]], (plan, s["id"], ds.shard_paths(s))) for s in ds.shards]
             prog.start("round1")
@@ -2427,8 +2427,8 @@ def fit(
                         bounds=tree_bounds(P_all, k1),
                         xbounds=tree_bounds(P1x, k1) * (P_all - P1x) if plan.xtab else None,
                     )
-                    log.info("fit %s: round 1's sums in %d trees of level ranges (a combine ~%.1f GB, workers %.0f GB)",
-                             label, k1, combine_need_gb(P_all, c1, plan.xtab) / k1, wb / 1e9)
+                    log.debug("round 1's sums in %d trees of level ranges (a combine ~%.1f GB, workers %.0f GB)",
+                             k1, combine_need_gb(P_all, c1, plan.xtab) / k1, wb / 1e9)
                 else:
                     get = level_sums_of
                 reduce = Reduce(
@@ -2457,9 +2457,8 @@ def fit(
                     held = min(round1_fold_bytes(P_all, c1, wb) / wb, 0.5)
                     if prog.task_gb is not None:
                         prog.task_gb = prog.task_gb / (1 - held)
-                    log.info("fit %s: durable round 1 sums hold up to %.1f GB a worker, written every "
-                             "%s; round 1 tasks ask %.0f%% more memory", label,
-                             round1_fold_bytes(P_all, c1, wb) / 1e9, fmt_td(reduce.flush_s) if reduce.flush_s
+                    log.debug("durable round 1 sums hold up to %.1f GB a worker, written every "
+                             "%s; round 1 tasks ask %.0f%% more memory", round1_fold_bytes(P_all, c1, wb) / 1e9, fmt_td(reduce.flush_s) if reduce.flush_s
                              else "pass end", 100 * held / (1 - held))
             params = inspect.signature(executor.run).parameters
             # plan C: round 1 leaves each shard's state in its worker's cache, where the CG steps go
@@ -2518,7 +2517,7 @@ def fit(
             sol = _ols_solve(plan, acc, collin_tol)
         dropped = sol.dropped
         if dropped:
-            log.info("fit %s: dropped collinear regressors: %s", label, dropped)
+            log.info("dropped collinear regressors: %s", dropped)
         cross_values = _crossing_values(plan, sol, acc, m) if (fixef_dir or _fixef_crossing) and not f.iv else {}
         if _internals is not None:  # did2s: stage 1's Gram and layout, for its GMM variance
             _internals.update(plan=plan, ZtZ=acc.get("ZtZ"), lin=sol.lin, coefnames=list(sol.coefnames),
@@ -2727,7 +2726,7 @@ def fit(
             fixef_info = _fx.recover(plan, ds, executor, prog, rows, cross_values, idx, beta, fixef_dir, label)
             fixef_values = _fx.in_memory(plan, cross_values)
         fixef_info["seconds"] = time.time() - t_fx
-        log.info("fit %s: fixed effects in %s (%s), %s", label, fixef_dir,
+        log.info("fixed effects in %s (%s), %s", fixef_dir,
                  plural(fixef_info["components"], "connected component"), fmt_td(fixef_info["seconds"]))  # fmt: skip
 
     if cache and not keep_cache:
@@ -2873,7 +2872,7 @@ def fit(
                         _df_k(k, fe_levels, nested, *fe_shape), label)  # fmt: skip
     res.save(wd / "result.json")
     if keep_checkpoints:
-        log.info("fit %s: restart checkpoints kept in %s (keep_checkpoints)", label, wd)
+        log.info("restart checkpoints kept in %s (keep_checkpoints)", wd)
     else:
         if acc.get("cg_checkpoint") is not None:  # kept through round 2 (_crossing_cg)
             acc.pop("cg_checkpoint").remove()
@@ -2889,11 +2888,13 @@ def fit(
                 level=_record.record_level(record_level, executor),
                 purpose=purpose,
             )
-            log.info("fit %s: record %s", label, rpath)
+            log.info("record: %s", rpath)
         except Exception:  # the fit is done and saved; a record can be rewritten from result.json
             log.exception("fit %s: writing the estimation record failed", label)
     late, won = getattr(prog, "late_copies", (0, 0))
-    # an IRLS step's time is on fit_glm's iteration line, which comes next
-    (log.debug if _glm and not late else log.info)("fit %s: done in %s%s", label, fmt_td(res.seconds),
-             f" ({late:,} late tasks copied to another worker; the copy finished first for {won:,})" if late else "")
+    copies = f" ({late:,} late tasks copied to another worker; the copy won {won:,})" if late else ""
+    if _glm:  # an IRLS step: its time is on fit_glm's iteration row
+        (log.info if late else log.debug)("%s: %s", label, copies.strip(" ()") or "done")
+    else:
+        log.info("%s", done_text(label, res, res.seconds, copies))
     return res

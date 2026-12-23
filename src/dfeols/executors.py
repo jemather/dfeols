@@ -1451,7 +1451,8 @@ class DaskExecutor:
                 for j, p in enumerate(parts):
                     sums[j] = p if sums[j] is None else reduce.combine(sums[j], p)
             reduce.done(sums[0] if reduce.trees == 1 else sums)
-            log.info("%s %s: sums of %d shards from %d files written by the workers, summed in %.0f s",
+            # routine, once a CG step (37006892: 31 lines between its progress rows): debug
+            log.debug("%s %s: sums of %d shards from %d files written by the workers, summed in %.0f s",
                      stage, progress.label, len(want), len(keep), time.perf_counter() - t0)
         except BaseException:
             try:

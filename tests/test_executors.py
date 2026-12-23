@@ -1330,7 +1330,7 @@ def test_fit_with_durable_cg_sums_equals_in_process(tmp_path, monkeypatch, caplo
     import logging
 
     with (
-        caplog.at_level(logging.INFO, logger="dfeols"),
+        caplog.at_level(logging.DEBUG, logger="dfeols"),  # a debug line each CG step (log_output.md)
         distributed.LocalCluster(n_workers=2, threads_per_worker=1, dashboard_address=None) as lc,
         distributed.Client(lc) as c,
     ):
@@ -1494,7 +1494,7 @@ def test_fit_with_durable_round1_sums_equals_in_process(tmp_path, monkeypatch, c
     monkeypatch.setenv("DFEOLS_DURABLE_FLUSH_S", "0")
     distributed = pytest.importorskip("distributed")
     with (
-        caplog.at_level(logging.INFO, logger="dfeols"),
+        caplog.at_level(logging.DEBUG, logger="dfeols"),  # its notes are debug (log_output.md)
         distributed.LocalCluster(n_workers=2, threads_per_worker=1, dashboard_address=None) as lc,
         distributed.Client(lc) as c,
     ):

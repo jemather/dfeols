@@ -616,6 +616,8 @@ class Progress:
             _draw_live(out, self.line(snap))
 
     def _log_line(self, snap: dict):
+        global _LINES
+        _LINES += 1
         hdr = status_header(snap)
         # the header again at each new stage (CG steps are one), as one-off lines such as the
         # solver's choice come between stages (Ted 2026-12-01)
@@ -625,8 +627,15 @@ class Progress:
         if self._header(hdr) or new_stage:
             if new_stage:
                 self._header.restart(hdr)
-            log.info(hdr)
-        log.info(self.line(snap))
+            log.info(hdr, extra={"dfeols_run": self.label})
+        log.info(self.line(snap), extra={"dfeols_run": self.label})
+
+
+_LINES = 0  # progress rows logged in this process: fit_glm repeats its table header after any
+
+
+def lines_logged() -> int:
+    return _LINES
 
 
 def _current(stages: list[dict]) -> int:
@@ -644,7 +653,7 @@ def plan_text(head: str, items: list) -> str:
     """A model fit's plan for the log, before its first stage: '<head>: plan' and a bullet
     per item; an item is a string or (string, [sub-items]) (Ted 2026-11-28: the same plan for
     every model fit, so each progress row's stage names something already said)."""
-    out = [f"{head}: plan"]
+    out = [f"{head}: plan" if head else "plan"]  # no head: under a fit's banner
 
     def add(its, depth):
         for it in its:
@@ -655,6 +664,34 @@ def plan_text(head: str, items: list) -> str:
 
     add([i for i in items if i], 0)
     return "\n".join(out)
+
+
+def banner(label: str, text: str) -> str:
+    """A fit's first line: '── <label>: <formula>' (Ted 2026-12-22: one design for every
+    fit; the label names the fit, so the lines under it need no prefix)."""
+    return f"── {label}: {text}"
+
+
+def done_text(label: str, res, seconds: float, extra: str = "") -> str:
+    """A fit's last line: 'done <label>: rta 0.0421803 (0.0283215); N 188,233,456; 1:17:38'.
+    Up to three coefficients of the first outcome with their default SEs, else a count."""
+    bits = []
+    try:
+        y = next(iter(res.outcomes))
+        b = np.asarray(res.outcomes[y]["coef"], float)
+        V = np.asarray(res.outcomes[y]["vcov"][res.vcov_default][0], float)
+        names = list(res.coefnames)
+        if 0 < len(names) <= 3:
+            se = np.sqrt(np.clip(np.diag(V), 0, None))
+            bits.append(", ".join(f"{n} {bi:.7g} ({si:.7g})" for n, bi, si in zip(names, b, se)))
+        elif names:
+            bits.append(plural(len(names), "coefficient"))
+    except Exception:  # a summary; never fails the fit
+        pass
+    if getattr(res, "N", None) is not None:
+        bits.append(f"N {int(res.N):,}")
+    bits.append(fmt_td(seconds) + extra)
+    return f"done {label}: " + "; ".join(bits)
 
 
 def plural(n: int, word: str) -> str:
@@ -728,7 +765,7 @@ def stage_kind(name: str) -> str:
 
 
 HEADER_EVERY = 20  # the column header repeats every this many status lines
-STAGE_WIDTH = 20  # the stage column's least width, so a run's rows line up as stages are added
+STAGE_WIDTH = 16  # the stage column's least width, so a run's rows line up as stages are added
 
 
 def _columns(snap: dict) -> list[tuple[str, str, str]]:
@@ -751,21 +788,24 @@ def _columns(snap: dict) -> list[tuple[str, str, str]]:
         stage_left = "calibrating"
     else:
         stage_left = fmt_td(eta)
-    total = None if cur.get("settling") else snap["eta_total_seconds"]
-    at_max = None if cur.get("settling") or cur["finished"] else cur.get("eta_seconds_at_max_workers")
+    # one layout for every fit (Ted 2026-12-22: "one design for both. less prose"): the fit's
+    # banner names it, so no run column; an IRLS step's passes say their iteration ("it3 ...")
+    it = re.search(r":(it(?:ir)?\d+)$", snap.get("label") or "")
+    title = cur.get("title") or cur["stage"]
+    if it:
+        title = f"{it.group(1)} {title}"
+        wname += len(it.group(1)) + 1
+    finish = None if cur.get("settling") else snap.get("finish_time")
     cols = [
-        ("run", snap["label"], "<"),
-        ("stage", f"{cur.get('title') or cur['stage']:<{wname}}", "<"),
+        ("stage", f"{title:<{wname}}", "<"),
         ("shards", f"{cur['tasks_done']:>{wn}}/{cur['tasks']:<{wn}}", ">"),
         ("rows", f"{float(cur['pct_rows']):.1f}%", ">"),
         ("workers", f"{snap['workers']:>{ww}}/{mx}" if mx else f"{snap['workers']}", ">"),
         ("rows/s", "-" if cur.get("settling") else _rows_per_sec(cur, snap["workers"]), ">"),
-        ("stage left", stage_left, ">"),
-        ("all left", fmt_td(total) if total is not None else "-", ">"),
-        ("done at", (None if cur.get("settling") else snap.get("finish_time")) or "-", ">"),
+        ("left", stage_left, ">"),
+        # the whole fit's finish clock, once every stage's time is known (blank before)
+        ("done at", finish or "", ">"),
     ]
-    if mx and mx > 1:  # the stage's time left had all the workers come, a column of its own
-        cols.append((f"at {mx} workers", fmt_td(at_max) if at_max is not None and snap["workers"] < mx else "-", ">"))
     return cols
 
 
@@ -777,14 +817,14 @@ def _rows_per_sec(cur: dict, workers: int) -> str:
     return f"{rps * max(workers, 1) / 1e6:.2f}M" if rps else "-"
 
 
-_WIDTH = {"rows": 6, "rows/s": 8, "stage left": 11, "all left": 8, "done at": 9}
+_WIDTH = {"rows": 6, "rows/s": 7, "left": 11, "done at": 7}
 
 
 def _render(snap: dict, header: bool) -> str:
     out = []
     for h, v, al in _columns(snap):
-        w = max(len(h), _WIDTH.get(h, 0), 0 if h == "stage left" else len(v))
-        if not header and h == "stage left" and len(v) > w:  # "waiting for workers": no times
+        w = max(len(h), _WIDTH.get(h, 0), 0 if h == "left" else len(v))
+        if not header and h == "left" and len(v) > w:  # "waiting for workers": no times
             out.append(v)
             break
         out.append(f"{(h if header else v):{al}{w}}")

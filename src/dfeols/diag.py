@@ -88,7 +88,12 @@ def attach_scheduler_log(log_dir) -> Path | None:
         lg.addHandler(h)
         if lg.getEffectiveLevel() > logging.INFO:
             lg.setLevel(logging.INFO)
-    log.info("cluster: scheduler log in %s", path)
+    # Dask's own console output repeats what scheduler.log has (37006892: "Couldn't gather
+    # keys" ERRORs between the progress rows, which dfeols retries): only CRITICAL stays there
+    for h in logging.getLogger("distributed").handlers:
+        if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler):
+            h.setLevel(max(h.level, logging.CRITICAL))
+    log.debug("cluster: scheduler log in %s", path)
     return path
 
 

@@ -522,11 +522,12 @@ def _prep(
     staging = root / "_staging"
     staging.mkdir(exist_ok=True)
     stage_file = staging / "encoded.parquet"
-    log.info("prep: encoding %d FE/cluster specs and staging data", len(specs))
+    log.info("── prep: %s -> %s", source if isinstance(source, (str, os.PathLike)) else "frame", root)
+    log.debug("prep: encoding %d FE/cluster specs and staging data", len(specs))
     lf.sink_parquet(str(stage_file), engine="streaming")
     st = pl.scan_parquet(str(stage_file))
     n_rows = st.select(pl.len()).collect().item()
-    log.info("prep: staged %s rows in %.0fs", f"{n_rows:,}", time.time() - t_start)
+    log.info("sources: %s rows staged (%.0fs)", f"{n_rows:,}", time.time() - t_start)
 
     # Nesting checks and level counts.
     fe_meta: dict[str, dict] = {}
@@ -545,7 +546,7 @@ def _prep(
             fe_meta[fname].setdefault("nested_in_cluster", {})[cname] = _nested(
                 st, fe_meta[fname]["column"], [fe_meta[cname]["column"]]
             )
-    log.info("prep: nesting checks done (%.0fs)", time.time() - t_start)
+    log.debug("prep: nesting checks done (%.0fs)", time.time() - t_start)
 
     # Assign partition groups to shards (LPT bin packing on row counts).
     counts = st.group_by(partition).agg(pl.len().cast(pl.Int64).alias("_n")).collect(engine="streaming")
@@ -601,5 +602,7 @@ def _prep(
         "source": source_meta,
     }
     (root / META).write_text(json.dumps(meta, indent=1))
-    log.info("prep: wrote %d shards in %.0fs", len(shards), time.time() - t_start)
+    from .progress import fmt_td, plural
+
+    log.info("done prep: %s; %s", plural(len(shards), "shard"), fmt_td(time.time() - t_start))
     return Dataset.open(root)

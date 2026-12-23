@@ -188,35 +188,44 @@ def test_warm_start_and_step_halving(data, tmp_path, monkeypatch):
 
 
 def test_plan_and_one_progress_for_the_glm_passes(ds, tmp_path, caplog):
-    """fit_glm lists its steps first, then logs a line for the separation and one for each
-    iteration (OSCER 36487273, Ted 2026-11-28: 22 iterations printed 3,000 lines, each pass a
-    header and '0/158 0.0% calibrating'): its own passes and the iterations' fits are quiet
-    (the live line only), only iteration 1's fit logs its setup and plan, later iterations' fit
-    lines are dropped, and the next run's plan quotes the last one's passes and iterations."""
+    """fit_glm's block (docs/design/log_output.md, Ted 2026-12-22: one design with OLS, less
+    prose): a banner, the data line, a short plan, the rows after separation, a table row an
+    iteration under one header, and the done line. The IRLS steps' fits say nothing at INFO
+    (BYZ 37164698 printed iteration 1's header and plan in each of five fits); a second fit
+    of the same model says 'plan: as for <label>', and its own rerun quotes the last run."""
     import logging
 
+    from dfeols import glm
+
+    glm._PLANS_SAID.clear()
+    fml = "cnt ~ feat + posts | spell + week"
     kw = dict(cluster="id_a", workdir=tmp_path / "g", label="pois", log_every=1e9)
     with caplog.at_level(logging.INFO, logger="dfeols"):
-        r = dfeols.fit_glm(ds, "cnt ~ feat + posts | spell + week", **kw)
+        r = dfeols.fit_glm(ds, fml, **kw)
     msgs = [r.getMessage() for r in caplog.records]
-    plan = next(m for m in msgs if m.startswith("fit_glm pois: plan"))
-    heads = [i.split(":")[0].split(" until")[0].split(",")[0] for i in plan.split("\n")[1:]]
-    want = ["  - data", "  - separation", "  - working columns", "  - IRLS iterations", "  - step halving"]
-    assert heads == want, plan
-    assert not [m for m in msgs if m.startswith(("pois  ", "run "))], msgs  # no progress rows
-    assert any(m.startswith("fit_glm pois: ") and "dropped as separated" in m for m in msgs), msgs
+    assert f"── pois: poisson {fml}" in msgs, msgs
+    plan = next(m for m in msgs if m.startswith("plan\n"))
+    heads = [i.split(":")[0] for i in plan.split("\n")[1:]]
+    assert heads == ["  - separation", "  - IRLS", "  - a step that raises the deviance is shortened (FE blocks, then halving)"], plan
+    assert all(len(i) <= 100 for i in plan.split("\n")), plan
+    assert not [r for r in caplog.records if getattr(r, "dfeols_run", None)], msgs  # no progress rows
+    assert any(m.startswith("rows: ") and "separated" in m for m in msgs), msgs
     n = r.options["glm"]["iterations"]
-    its = [m for m in msgs if m.startswith("fit_glm pois: iteration ")]
-    assert len(its) == n and all(m.endswith(")") for m in its), its  # one line each, with its time
-    assert "change " in its[1] and "stops below 1e-08" in its[1], its
-    fits = [m for m in msgs if m.startswith("fit pois:it")]
-    assert fits and all(m.startswith("fit pois:it1: ") for m in fits), fits  # iteration 1 only
-    assert sum(": plan" in m for m in fits) == 1, fits
+    assert sum(m == glm._ITER_HEADER for m in msgs) == 1, msgs
+    its = [m for m in msgs if m[:4].strip().isdigit()]
+    assert [int(m.split()[0]) for m in its] == list(range(1, n + 1)), its  # one row each
+    assert all(len(m) <= 100 for m in its), its
+    assert not [m for m in msgs if m.startswith(("fit pois", "pois:it"))], msgs  # the steps' fits are quiet
+    assert any(m.startswith("done pois: feat ") and f"{n} iterations" in m for m in msgs), msgs
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="dfeols"):
-        dfeols.fit_glm(ds, "cnt ~ feat + posts | spell + week", **kw)
-    plan = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("fit_glm pois: plan"))
-    assert "the last run took" in plan and "iterations" in plan and "the last run of this model" in plan, plan
+        dfeols.fit_glm(ds, fml, **dict(kw, workdir=tmp_path / "g2", label="pois2"))
+    assert "plan: as for pois" in [r.getMessage() for r in caplog.records]
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="dfeols"):
+        dfeols.fit_glm(ds, fml, **kw)
+    plan = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("plan\n"))
+    assert "last run: " in plan and "iterations" in plan, plan
 
 
 def _chains(seed=7, na=150):
@@ -518,11 +527,14 @@ def test_coefficient_rule_ends_fe_separation_creep(tmp_path, caplog):
     ds = dfeols.prep(df, shard_dir=tmp_path / "sh", partition="p", fixed_effects=["pi", "pj"],
                      target_rows=2000)  # fmt: skip
     kw = dict(workdir=tmp_path / "w", log_every=1e9, tol=1e-14, maxiter=25, separation=True)
+    from dfeols import glm
+
+    glm._SEP_HINT_SAID[0] = False  # the hint is said once a process
     with caplog.at_level("WARNING", logger="dfeols"):
         r = dfeols.fit_glm(ds, "y ~ x | pi + pj", "poisson", **kw)
     g = r.options["glm"]
     assert g["converged"] and g["stopped_by"] == "coefficients" and g["iterations"] < 25
-    assert "coefficient rule" in caplog.text and "separation='lp'" in caplog.text
+    assert "converged by the coefficients" in caplog.text and "separation='lp'" in caplog.text
     clean = df.filter(~pl.col("sep")).to_pandas()
     m = pf.fepois("y ~ x | pi + pj", data=clean, iwls_tol=1e-12, fixef_tol=1e-13)
     np.testing.assert_allclose(r.coef(), m.coef().to_numpy(), rtol=1e-6)

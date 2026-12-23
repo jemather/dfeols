@@ -526,6 +526,9 @@ def test_fit_logs_which_dfeols(ds, tmp_path, caplog):
     import dfeols
     from dfeols.record import dfeols_source
 
+    from dfeols import estimate
+
+    estimate._BUILD_SAID.clear()  # said once a process: another test's fit may have said it
     with caplog.at_level(logging.INFO, logger="dfeols"):
         dfeols.fit(ds, "eng ~ feat | spell + week", workdir=str(tmp_path), log_every=1e9)
     (line,) = [r.getMessage() for r in caplog.records if f"dfeols {dfeols.__version__}" in r.getMessage()]

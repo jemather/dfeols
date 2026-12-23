@@ -43,6 +43,30 @@ from .site import Profile
 from .site import profile as load_profile
 
 log = logging.getLogger("dfeols")
+# the pool's routine notes (queue waits, keep times, IO ceiling, addresses): to pool.log in the
+# job's log folder, not the main log (Ted 2026-12-22: one design for every fit, less prose).
+# Warnings stay on the main log. With no log folder (local runs) the notes are dropped.
+pool_log = logging.getLogger("dfeols.pool")
+pool_log.propagate = False
+pool_log.setLevel(logging.INFO)
+pool_log.addHandler(logging.NullHandler())
+
+
+def attach_pool_log(log_dir) -> Path | None:
+    """Send pool_log to <log_dir>/pool.log (idempotent)."""
+    if not log_dir:
+        return None
+    path = (Path(log_dir) / "pool.log").resolve()
+    if not any(getattr(h, "baseFilename", None) == str(path) for h in pool_log.handlers):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            h = logging.FileHandler(path)
+        except OSError as e:
+            log.warning("cluster: no pool log (%s)", e)
+            return None
+        h.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+        pool_log.addHandler(h)
+    return path
 QUEUE_NOTE_S = 1800.0  # the 'worker has waited N min in the queue' line, at most this often
 
 THREAD_VARS = (
@@ -143,7 +167,7 @@ def fix_scheduler_env(scheduler: str) -> None:
         conf = os.environ.get("SLURM_CONF", "")
         if conf.startswith("/proc/"):
             os.environ.pop("SLURM_CONF")
-            log.info("cluster: cleared SLURM_CONF=%s so sbatch works inside a job", conf)
+            pool_log.info("cleared SLURM_CONF=%s so sbatch works inside a job", conf)
 
 
 def _memory_bytes(mem: str) -> int:
@@ -359,7 +383,7 @@ def make_cluster(p: Profile, log_directory: str | None = None):
         else:
             name = private_interface() if p.interface == "auto" else p.interface
         if name:
-            log.info("cluster: coordinator listens on %s (%s)", name, ", ".join(_interface_ips(name)))
+            pool_log.info("coordinator listens on %s (%s)", name, ", ".join(_interface_ips(name)))
             kw.setdefault("scheduler_options", {})["interface"] = name
     wall = walltime_seconds(w["walltime"], p.scheduler)
     life = max(wall - min(60 * int(w["retire_minutes"]), wall // 4), 300)
@@ -376,7 +400,8 @@ def make_cluster(p: Profile, log_directory: str | None = None):
         ld = Path(log_directory) if log_directory else p.scratch_dir("logs", worker_log_tag())
         ld.mkdir(parents=True, exist_ok=True)
         kw["log_directory"] = str(ld)
-        log.info("cluster: worker logs in %s", ld)
+        attach_pool_log(ld)
+        pool_log.info("worker logs in %s", ld)
     kw["death_timeout"] = max(int(60 * float(w.get("start_minutes", 10))), 60)
     cls = getattr(dask_jobqueue, _CLASSES[p.scheduler])
     cl = cls(
@@ -491,15 +516,13 @@ def executor(
     if p.scheduler != "local":
         _close_on_exit(cl)
     ex.profile = p
+    logs = getattr(cl, "dfeols_log_directory", None) or log_directory
+    # the cluster's one line in the main log; addresses and pool notes are in pool.log there
     log.info(
-        "cluster: profile %r (%s), up to %d workers x %s cores, %s, walltime %s",
-        p.name,
-        p.scheduler,
-        w["max_workers"],
-        w["cores"],
-        w["memory"],
-        w["walltime"],
-    )
+        "cluster: %s (%s), up to %d workers x %s cores, %s, walltime %s%s",
+        p.name, p.scheduler, w["max_workers"], w["cores"], w["memory"], w["walltime"],
+        f"; logs in {logs}" if logs else "",
+    )  # fmt: skip
     return ex
 
 
@@ -900,8 +923,8 @@ def _replace_ahead(cl, max_workers: int, prior_wait: float, clock=time.time,
                 # every ~4 min between the progress rows): printed the first time, then at most
                 # every QUEUE_NOTE_S
                 quiet = now - st.get("cap_said", -QUEUE_NOTE_S) < QUEUE_NOTE_S
-                (log.debug if quiet else log.info)(
-                    "cluster: a worker has waited %.0f min in the queue: asking for replacements %.0f min "
+                (log.debug if quiet else pool_log.info)(
+                    "a worker has waited %.0f min in the queue: asking for replacements %.0f min "
                     "ahead, at most %d at once", pending / 60, lead / 60, cap)
                 if not quiet:
                     st["cap_said"] = now
@@ -1058,8 +1081,8 @@ def _pool_keep(cl, interval: float, floor: float, cap: float, prior_wait: float,
                 # (BYZ 37164698: a line every 4 min as a queued worker's wait grew, 38 to 56 min;
                 # the queue-wait note says why)
                 at_cap = keep >= cap and (st["said"] or 0) < cap
-                (log.info if st["said"] is None or at_cap else log.debug)(
-                    "cluster: idle workers are kept %.0f min (1.25 x the queue wait, %.0f-%.0f min)",
+                (pool_log.info if st["said"] is None or at_cap else log.debug)(
+                    "idle workers are kept %.0f min (1.25 x the queue wait, %.0f-%.0f min)",
                     keep / 60, floor / 60, cap / 60)
                 st["said"] = keep
             st["keep"] = keep
@@ -1152,7 +1175,7 @@ class PoolCeiling:
             return
         if ps["run"] != self.run:  # a new fit: what the last one measured no longer applies
             if self.ceiling is not None:
-                log.info("cluster: IO ceiling of %d workers lifted: a new fit started", self.ceiling)
+                pool_log.info("IO ceiling of %d workers lifted: a new fit started", self.ceiling)
             self.run, self.ceiling, self.saturated, self.samples, self.window = ps["run"], None, None, [], None
         kind = ps["stage"]
         rows, tasks = ps["kinds"].get(kind, (0, 0))
@@ -1185,7 +1208,7 @@ class PoolCeiling:
         self.samples = [x for x in self.samples if s["t"] - x["t"] <= self.pair_s] + [s]
         if self.ceiling is not None and self.saturated and s["kind"] == self.saturated[0] \
                 and s["workers"] <= self.ceiling + 0.5 and s["rate"] > (1 + self.lift) * self.saturated[1]:
-            log.info("cluster: IO ceiling of %d workers lifted: %.0f workers now give %.1fM rows/s in %s, "
+            pool_log.info("IO ceiling of %d workers lifted: %.0f workers now give %.1fM rows/s in %s, "
                      "over %.0f%% above the %.1fM it saturated at", self.ceiling, s["workers"], s["rate"] / 1e6,
                      s["kind"], 100 * self.lift, self.saturated[1] / 1e6)
             self.ceiling, self.saturated, self.samples = None, None, [s]
@@ -1201,7 +1224,7 @@ class PoolCeiling:
         if best is None or (self.ceiling is not None and best[0] >= self.ceiling):
             return
         c, a, b = best
-        log.info("cluster: IO ceiling %d workers: in %s, %.0f workers gave %.1fM rows/s and %.0f gave %.1fM "
+        pool_log.info("IO ceiling %d workers: in %s, %.0f workers gave %.1fM rows/s and %.0f gave %.1fM "
                  "(%.0f%%+ more workers, under %.0f%% more rows/s); workers retiring above %d aren't replaced",
                  c, s["kind"], a["workers"], a["rate"] / 1e6, b["workers"], b["rate"] / 1e6,
                  100 * self.larger, 100 * self.gain, c)

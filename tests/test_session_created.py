@@ -482,14 +482,14 @@ def test_client_live_line_on_a_terminal(tmp_path, monkeypatch):
         return stream.getvalue()
 
     out = run(Tty(), 30, 1.0)  # 29% in 30 s: no milestone
-    assert out.count(P.LIVE_UP) >= 25 and out.startswith("run ")  # header + row, redrawn
+    assert out.count(P.LIVE_UP) >= 25 and out.startswith("stage ")  # header + row, redrawn
     assert _screen(out) == [] and P._live is None  # erased at the end, nothing left over
     assert "[session" not in out
     assert run(io.StringIO(), 30, 1.0) == ""
     out = run(Tty(), 30, 30.0)  # 1% every 30 s: a row each 5% (2.5 min)
     shown = _screen(out)
-    assert shown[0].startswith("run ") and len(shown) == 6, shown  # header + rows at 5,10,...
-    assert all(l.startswith("m1 ") for l in shown[1:]) and not any(" 0/100 " in l for l in shown)
+    assert shown[0].startswith("stage ") and len(shown) == 6, shown  # header + rows at 5,10,...
+    assert all(l.startswith("meat ") for l in shown[1:]) and not any(" 0/100 " in l for l in shown)
     plain = run(io.StringIO(), 30, 30.0)
     assert P.LIVE_UP not in plain  # the same rows (the clock ran on: "done at" differs)
     assert [l[:40] for l in plain.splitlines()[1:]] == [l[:40] for l in shown[1:]]
@@ -542,7 +542,7 @@ def test_client_lists_the_folder_before_reading_a_new_status(tmp_path, monkeypat
     looked = []
     monkeypatch.setattr(S, "_appeared", lambda p: looked.append(p) or p == status.parent)
     s._show_status(status)
-    assert status in looked and "m1 " not in sys.stderr.getvalue()  # not listed yet: wait
+    assert status in looked and "meat " not in sys.stderr.getvalue()  # not listed yet: wait
     monkeypatch.setattr(S, "_appeared", lambda p: True)
     s._show_status(status)
-    assert "m1 " in sys.stderr.getvalue()
+    assert "meat " in sys.stderr.getvalue()

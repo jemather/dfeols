@@ -7,6 +7,17 @@ import math
 from dfeols.progress import Progress
 
 
+def _rows(records, label):
+    """A run's progress rows (no headers): logged with the run's label as dfeols_run."""
+    return [r.getMessage() for r in records
+            if getattr(r, "dfeols_run", None) == label and not r.getMessage().startswith("stage ")]
+
+
+def _heads(records):
+    return [r.getMessage() for r in records
+            if getattr(r, "dfeols_run", None) is not None and r.getMessage().startswith("stage ")]
+
+
 def test_no_workers_connected_does_not_crash(tmp_path):
     """With a measured rate but zero worker slots the stage ETA is infinite;
     the total ETA and finish time must be reported as unknown, not overflow
@@ -79,11 +90,11 @@ def test_cg_steps_show_in_the_line(tmp_path):
     prog.task_done("cg1", 0, 0.5)
     prog.note, prog.extra_eta = "CG step 1, residual 3.1e-01 (tol 1e-10)", 600.0
     line = prog.line(prog.snapshot())
-    assert line.split()[:2] == ["fit", "cg1"] and line.endswith("CG step 1, residual 3.1e-01 (tol 1e-10)")
+    assert line.split()[:1] == ["cg1"] and line.endswith("CG step 1, residual 3.1e-01 (tol 1e-10)")
     assert prog.snapshot()["eta_total_seconds"] >= 600
     prog.finish("cg1")  # between steps (cg2 not added yet): still cg1, not round 2 at 0%
     line = prog.line(prog.snapshot())
-    assert line.split()[:2] == ["fit", "cg1"] and "CG step 1" in line, line
+    assert line.split()[:1] == ["cg1"] and "CG step 1" in line, line
     assert _cg_steps_left([1.0, 0.5, 0.2], 1e-10) is None  # too few steps
     assert _cg_steps_left([1e-1, 1e-2, 1e-3, 1e-4], 1e-10) == 6  # a decade a step
     assert _cg_steps_left([1e-4, 2e-4, 1e-4, 1e-4], 1e-10) is None  # stalled
@@ -110,12 +121,12 @@ def test_status_lines_line_up_and_stay_short(tmp_path):
         headers.add(status_header(snap))
     assert len(headers) == 1
     hdr = headers.pop()
-    for col in ("shards", "rows/s", "stage left"):  # each value ends where its header ends
+    for col in ("shards", "rows/s", "left"):  # each value ends where its header ends
         end = hdr.index(col) + len(col)
         assert all(ln[end - 1] != " " and (len(ln) == end or ln[end] == " ") for ln in lines), (hdr, lines)
     assert all(len(ln) <= 125 for ln in lines + [hdr]), lines
-    assert lines[0].split()[:3] == ["eve2:all:r4", "singletons1", "9/4355"]
-    assert hdr.split()[-3:] == ["at", "40", "workers"]
+    assert lines[0].split()[:2] == ["singletons1", "9/4355"]  # no run column: the banner names the fit
+    assert hdr.split()[-2:] == ["done", "at"]
     prog.set_slots(0, 40)
     assert "waiting for workers" in prog.line(prog.snapshot())
     every = HeaderEvery()
@@ -174,14 +185,14 @@ def _replay(tmp_path, level, caplog, monkeypatch, ticks=480, every=30.0):
                     st.done[len(st.done)] = 1.0
                     st.done_at[len(st.done) - 1] = clock[0]
                 prog.tick()
-        return [r.getMessage() for r in caplog.records]
+        return _rows(caplog.records, "cx:H:L2")
     finally:
         pm._VERBOSITY = None
 
 
 def test_verbosity_1_logs_milestones_and_a_heartbeat(tmp_path, caplog, monkeypatch):
     msgs = _replay(tmp_path, 1, caplog, monkeypatch)
-    lines = [m for m in msgs if m.startswith("cx:H:L2")]
+    lines = msgs
     # 5% of this stage is 12 minutes, so the 10-minute heartbeat sets the pace: ~24 lines
     # in 4 hours, not 480
     assert 22 <= len(lines) <= 26, len(lines)
@@ -190,7 +201,7 @@ def test_verbosity_1_logs_milestones_and_a_heartbeat(tmp_path, caplog, monkeypat
 
 
 def test_verbosity_2_logs_every_tick_and_0_none(tmp_path, caplog, monkeypatch):
-    lines = [m for m in _replay(tmp_path / "a", 2, caplog, monkeypatch) if m.startswith("cx:H:L2")]
+    lines = _replay(tmp_path / "a", 2, caplog, monkeypatch)
     assert len(lines) == 480 and all("CG step 12" in m for m in lines)
     assert _replay(tmp_path / "b", 0, caplog, monkeypatch) == []
 
@@ -275,8 +286,8 @@ def test_singleton_passes_show_no_total(tmp_path):
     line = status_line(snap)
     assert "singletons pass 2" in line and "2/2" not in line, line
     assert snap["eta_total_seconds"] is None and snap["finish_time"] is None
-    vals = line.split()  # ..., stage left, all left, done at, at 40 workers
-    assert vals[-3:-1] == ["-", "-"] and vals[-4] != "-", line  # stage left shown; all left, done at not
+    vals = line.split()  # ..., rows/s, left, [done at]: blank while the total is unknown
+    assert vals[-1].count(":") == 2, line  # 'left' is last: no finish clock
     prog.tick(force=True)
     assert pm.WORK_LEFT[1] is None
     prog.more = False  # the rounds are added: a count and a total again
@@ -287,7 +298,7 @@ def test_singleton_passes_show_no_total(tmp_path):
     for i in range(10):
         prog.task_done("round1", i, 0.5)
     line = status_line(prog.snapshot())
-    assert " round1 " in line, line
+    assert line.startswith("round1 "), line
 
 
 def test_round2_prior_follows_round1_not_the_first_stage(tmp_path):
@@ -324,7 +335,7 @@ def test_heartbeat_when_nothing_moves(tmp_path, caplog, monkeypatch):
         for _ in range(41):  # 20 minutes waiting for workers
             clock[0] += 30
             prog.tick()
-    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("t ")]
+    lines = _rows(caplog.records, "t")
     assert len(lines) == 3  # the first, then one each HEARTBEAT_S
 
 
@@ -472,29 +483,31 @@ def test_a_fit_lists_its_plan_and_titles_its_stages(tmp_path, caplog):
     try:
         with caplog.at_level(logging.INFO, logger="dfeols"):
             dfeols.fit(ds, "eng ~ feat + posts | spell + cw", workdir=tmp_path / "a", **kw)
-        plan = next(r.getMessage() for r in caplog.records if ": plan\n" in r.getMessage())
+        plan = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("plan\n"))
         items = plan.split("\n")[1:]
         assert [i.split(":")[0] for i in items] == [
-            "  - workers", "  - drop singletons", "  - demean + X'X", "  - FE solve", "  - residuals + SEs"
+            "  - drop singletons", "  - demean + X'X", "  - FE solve", "  - residuals + SEs"
         ], plan
         assert all(len(i) <= 100 for i in items), plan  # one short line a step
         msgs = [r.getMessage() for r in caplog.records]
-        assert any(": data " in m and "(partition id_a)" in m for m in msgs), msgs  # the data set
-        size = next(m for m in msgs if "regressors;" in m)  # the formula's own line, then the size
-        assert "nested in the shards: spell" in size and "crossing them: cw (" in size, size
-        assert "1e-10" in items[3]
+        assert any(m.startswith("── a: eng ~ feat + posts | spell + cw") for m in msgs), msgs  # banner
+        assert any(m.startswith("data: ") and " by id_a; " in m for m in msgs), msgs  # the data set
+        fes = next(m for m in msgs if m.startswith("FEs: "))
+        assert "spell nested in the shards" in fes and "cw (" in fes and "by CG" in fes, fes
+        assert "1e-10" in items[2]
         st = json.loads((tmp_path / "a" / "status.json").read_text())
         titles = {s["stage"]: s.get("title") for s in st["stages"]}
         assert titles["round1"] == "demean + X'X" and titles["round2"] == "residuals + SEs"
         assert any(k.startswith("cg") and v.startswith("FE solve step ") for k, v in titles.items()), titles
-        rows = [r.getMessage() for r in caplog.records if r.getMessage().startswith(st["label"] + "  ")]
-        assert any(r.split()[1:3] == ["demean", "+"] for r in rows), rows  # no stage count
+        rows = _rows(caplog.records, st["label"])
+        assert any(r.split()[0:2] == ["demean", "+"] for r in rows), rows  # no stage count
         last = rows[-1].split()  # round 2: all its shards done
-        assert last[1:4] == ["residuals", "+", "SEs"] and last[4].endswith(f"/{last[4].split('/')[0]}"), rows
+        assert last[0:3] == ["residuals", "+", "SEs"] and last[3].endswith(f"/{last[3].split('/')[0]}"), rows
+        assert any(m.startswith("done a: feat ") and "; N " in m for m in msgs), msgs  # the done line
         caplog.clear()
         with caplog.at_level(logging.INFO, logger="dfeols"):
             dfeols.fit(ds, "eng ~ feat | spell + cw", workdir=tmp_path / "b", **kw)
-        plan = next(r.getMessage() for r in caplog.records if ": plan\n" in r.getMessage())
+        plan = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("plan\n"))
         assert "last fit of these FEs: " in plan and "steps)" in plan and "passes)" in plan, plan
     finally:
         del os.environ["DFEOLS_TIMINGS"]
@@ -521,11 +534,11 @@ def test_quiet_prints_no_rows_at_stage_changes(tmp_path, caplog):
                 prog.task_done(name, i, 0.01)
                 prog.tick(force=True)
             prog.finish(name)
-    assert not [r for r in caplog.records if r.getMessage().startswith("q ")], caplog.text
+    assert not _rows(caplog.records, "q"), caplog.text
     prog._printed = {**prog._printed, "t": prog._printed["t"] - 3600}  # an hour since the last row
     with caplog.at_level(logging.INFO, logger="dfeols"):
         prog.tick(force=True)
-    assert [r for r in caplog.records if r.getMessage().startswith("q ")], caplog.text
+    assert _rows(caplog.records, "q"), caplog.text
 
 
 def test_logged_warning_prints_once(caplog, capsys):
@@ -600,7 +613,7 @@ def test_header_at_each_new_stage(tmp_path, caplog):
             prog.tick(force=True)
             prog.task_done(name, 1, 1.0)
             prog.finish(name, log=False)
-    heads = [r.getMessage() for r in caplog.records if r.getMessage().startswith("run ")]
+    heads = _heads(caplog.records)
     assert len(heads) == 4, heads  # singletons, round1, cg, round2
 
 

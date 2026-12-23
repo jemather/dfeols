@@ -546,7 +546,7 @@ def prep_distributed(
     from . import __version__
     from .executors import SerialExecutor
     from .prep import META, Dataset, _lpt_bins, cached_sha256, clear_incomplete, remove_dir, source_info
-    from .progress import Progress
+    from .progress import Progress, fmt_td, plural
 
     t_start = time.time()
     root = Path(shard_dir)
@@ -622,12 +622,9 @@ def prep_distributed(
             .drop("__path")
         )
 
-    log.info(
-        "prep: scanning %d files (%s rows) on workers, %d tasks",
-        len(files),
-        f"{sum(rows_in.values()):,}",
-        len(scan_batches),
-    )
+    # one design with the fits (Ted 2026-12-22): a banner, short lines, the progress table
+    log.info("── prep: %s -> %s", source if isinstance(source, (str, os.PathLike)) else f"{len(files)} files", root)
+    log.info("sources: %s, %s rows", plural(len(files), "file"), f"{sum(rows_in.values()):,}")
     prog.start("scan")
     scan_tasks = [
         (
@@ -651,7 +648,7 @@ def prep_distributed(
     prog.finish("scan")
     n_rows = acc["n"]
     if to_hash:
-        log.info(
+        log.debug(
             "prep: %d source file(s) hashed in the scan tasks (%.0f s of task time)",
             len(acc["sha256"]), acc["hash_s"],
         )  # fmt: skip
@@ -699,12 +696,12 @@ def prep_distributed(
         )
     if hashed:
         log.info(
-            "prep: hash ids for %s (more than %s levels, nested in the partition)",
+            "FEs: %s as hash ids (over %s levels, nested in the partition)",
             ", ".join(hashed),
             f"{int(hash_levels):,}",
         )
     remove_dir(scan_dir)
-    log.info(
+    log.debug(
         "prep: levels and nesting from %s scan-frame rows in %.0fs",
         f"{sum(acc['rows'].values()):,}",
         time.time() - t_reduce,
@@ -728,7 +725,7 @@ def prep_distributed(
         counts = counts.with_columns(
             pl.lit(bounds["b"]).search_sorted(pl.col("__h"), side="left").cast(pl.UInt32).alias("__shard")
         )
-        log.info("prep: %s partition groups -> %d range shards", f"{counts.height:,}", bounds.height)
+        log.debug("prep: %s partition groups -> %d range shards", f"{counts.height:,}", bounds.height)
     else:
         bins = _lpt_bins(counts["_n"].to_numpy(), n_bins)
         counts = counts.with_columns(pl.Series("__shard", bins, dtype=pl.UInt32))
@@ -758,11 +755,11 @@ def prep_distributed(
         log.warning("prep: %d partition groups exceed target_rows on their own", big)
     del counts
     log.info(
-        "prep: %s rows, codes for %d specs, %d shards (%.0fs)",
+        "shards: %s rows in %d, codes for %s (%s)",
         f"{n_rows:,}",
-        len(specs),
         len(rows_by),
-        time.time() - t_start,
+        plural(len(specs), "spec"),
+        fmt_td(time.time() - t_start),
     )
 
     # ---------------- encode ----------------
@@ -797,7 +794,7 @@ def prep_distributed(
     )
     if pieces_est > max_files or per_task > max_open:
         n_buckets = int(min(max(max_files // max(len(batches), 1), 2), n_shards, max_open))
-        log.info(
+        log.debug(
             "prep: one piece per task and shard would be %s files, up to %s shards open in one "
             "task; using a two-level shuffle through %d buckets (%s files)",
             f"{pieces_est:,}",
@@ -824,7 +821,7 @@ def prep_distributed(
 
     prog.add_stage("encode", {b: max(n, 1) for b, (_, n) in enumerate(batches)})
     prog.start("encode")
-    log.info("prep: encoding in %d tasks of ~%s rows", len(batches), f"{int(rows_per_task):,}")
+    log.debug("prep: encoding in %d tasks of ~%s rows", len(batches), f"{int(rows_per_task):,}")
     executor.run(
         _encode_checked,
         [
@@ -884,7 +881,7 @@ def prep_distributed(
     if to_merge:
         prog.add_stage("merge", {s_: max(written.get(s_, 1), 1) for s_ in to_merge})
         prog.start("merge")
-        log.info(
+        log.debug(
             "prep: merging %d of %d shards (more than %d pieces each)", len(to_merge), len(pieces), max_pieces
         )
 
@@ -911,7 +908,7 @@ def prep_distributed(
         _remove([root / "shards" / n for v in merged_from.values() for n in v])
         _sweep(root / "shards", {n for v in pieces.values() for n in v}, "merged")
     else:
-        log.info("prep: no merge needed (at most %d pieces per shard)", max_pieces)
+        log.debug("prep: no merge needed (at most %d pieces per shard)", max_pieces)
 
     shutil.rmtree(codes_dir, ignore_errors=True)
     shards = [
@@ -938,5 +935,5 @@ def prep_distributed(
         "source": source_meta if source_meta is not None else {"kind": "files"},
     }
     (root / META).write_text(json.dumps(meta, indent=1))
-    log.info("prep: wrote %d shards in %.0fs (distributed)", len(shards), time.time() - t_start)
+    log.info("done prep: %s; %s", plural(len(shards), "shard"), fmt_td(time.time() - t_start))
     return Dataset.open(root)
