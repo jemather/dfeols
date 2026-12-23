@@ -134,8 +134,11 @@ def test_exclusions_are_capped_and_restarts_spread_out_are_left_alone():
                 break
         st = cl.dfeols_restart_guard
         assert st["cancelled"] == 3
-        assert st["excluded"] == ["n0", "n1"]
-        assert cl.options["job_extra_directives"] == ["--exclude=c922,n0,n1"]
+        # w0's and w1's cancellations run concurrently, so either node can be excluded first;
+        # Slurm doesn't care about the order (failed 2 of 3 full-suite runs, 2026-12-22)
+        assert sorted(st["excluded"]) == ["n0", "n1"]
+        (d,) = cl.options["job_extra_directives"]
+        assert d.startswith("--exclude=c922,") and sorted(d.split("=", 1)[1].split(",")) == ["c922", "n0", "n1"]
 
     asyncio.run(go())
 
