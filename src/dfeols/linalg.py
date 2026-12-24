@@ -135,7 +135,28 @@ def shard_centered_ss(w: np.ndarray, X: np.ndarray, s1: np.ndarray) -> np.ndarra
     sw = float(w.sum())
     if not sw > 0 or X.shape[1] == 0:
         return np.zeros(X.shape[1])
-    return w @ ((X - np.asarray(s1, np.float64) / sw) ** 2)
+    from .demean import col_blocks
+
+    mean = np.asarray(s1, np.float64) / sw
+    out = np.empty(X.shape[1])
+    for J in col_blocks(len(X), X.shape[1]):  # no temporary the size of X
+        out[J] = w @ ((X[:, J] - mean[J]) ** 2)
+    return out
+
+
+def weighted_cross(Z: np.ndarray, w: np.ndarray, Y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Z'WZ and Z'WY by row blocks, so the weighted copy of Z is never whole."""
+    from .demean import BLOCK_BYTES
+
+    n, k = Z.shape
+    ZtZ, ZtY = np.zeros((k, k)), np.zeros((k, Y.shape[1]))
+    step = max(1, int(BLOCK_BYTES // (8 * max(k, 1))))
+    for i in range(0, n, step):
+        A = np.ascontiguousarray(Z[i : i + step])
+        Aw = A * w[i : i + step, None]
+        ZtZ += Aw.T @ A
+        ZtY += Aw.T @ Y[i : i + step]
+    return ZtZ, ZtY
 
 
 def merge_centered(state: dict | None, sumw: float, s1: np.ndarray, m2: np.ndarray) -> dict | None:

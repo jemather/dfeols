@@ -44,6 +44,29 @@ def drop_singletons(fe_codes: list[np.ndarray]) -> np.ndarray:
     return keep
 
 
+# The kernels below work on this many bytes of columns at a time, so their temporaries stay
+# small next to x: whole-matrix temporaries made round 1 peak at 9 copies of a 360-column
+# design (x:i(c) with 30 levels) where the memory estimate counts 4, and 48 GB workers died on
+# a 2.6M-row shard (2026-12-24)
+BLOCK_BYTES = 256e6
+
+
+def col_blocks(n: int, k: int, block_bytes: float | None = None):
+    """Slices over k columns of n rows, each of at most block_bytes (BLOCK_BYTES) of doubles."""
+    step = max(1, int((BLOCK_BYTES if block_bytes is None else block_bytes) // (8 * max(n, 1))))
+    for j in range(0, k, step):
+        yield slice(j, min(j + step, k))
+
+
+def weighted_ss(x: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """w @ (x * x) per column, without a temporary the size of x."""
+    out = np.empty(x.shape[1])
+    for J in col_blocks(len(x), x.shape[1]):
+        a = x[:, J]
+        out[J] = w @ (a * a)
+    return out
+
+
 def _one_way(x: np.ndarray, g: np.ndarray, ng: int, w: np.ndarray) -> np.ndarray:
     """Exact one-way demeaning, vectorized across columns (sort once, then
     segment sums with reduceat)."""
@@ -96,8 +119,13 @@ def exact_two_way(
     if sizesB.max() > max_block:
         raise ValueError(f"component with {int(sizesB.max())} levels exceeds max_block={max_block}")
 
-    xA = _one_way(x, a, nA, w)
-    rhs = sp.csr_matrix((w, (b, np.arange(n))), shape=(nB, n)) @ xA
+    # by column blocks: (I - P_a) x enters only through the small rhs, and the result is
+    # (I - P_a)(x - D_b gamma), so nothing the size of x is held besides x and the result
+    Pa = _MeanProjector(a, w)
+    DbTw = sp.csr_matrix((w, (b, np.arange(n))), shape=(nB, n))
+    rhs = np.empty((nB, k))
+    for J in col_blocks(n, k):
+        rhs[:, J] = DbTw @ Pa(np.ascontiguousarray(x[:, J]))
     WA = np.bincount(a, weights=w, minlength=nA)
     WB = np.bincount(b, weights=w, minlength=nB)
     cell = sp.coo_matrix((w, (a, b)), shape=(nA, nB)).tocsr()
@@ -116,7 +144,10 @@ def exact_two_way(
         M = np.diag(WB[bl]) - S.T @ (S / WA[al, None])
         f = cho_factor(M[1:, 1:], lower=True, check_finite=False)
         gamma[bl[1:]] = cho_solve(f, rhs[bl[1:]], check_finite=False)
-    return xA - _one_way(gamma[b], a, nA, w)
+    out = np.empty((n, k))
+    for J in col_blocks(n, k):
+        out[:, J] = Pa(x[:, J] - gamma[:, J][b])
+    return out
 
 
 class _MeanProjector:
@@ -285,9 +316,8 @@ def accuracy_check(r, v, dense, w, slopes=None, intercept=None) -> np.ndarray:
     out = np.zeros((len(dense), k))
     if not len(r) or not k:
         return out
-    s = np.maximum(np.sqrt(w @ (v * v)), np.sqrt(w @ (r * r)))
+    s = np.maximum(np.sqrt(weighted_ss(v, w)), np.sqrt(weighted_ss(r, w)))
     s = np.where(s > 0, s, 1.0)
-    wr = r * w[:, None]
     for q, (g, ng) in enumerate(dense):
         g = g.astype(np.int64)
         terms = []
@@ -300,8 +330,9 @@ def accuracy_check(r, v, dense, w, slopes=None, intercept=None) -> np.ndarray:
         for z in terms:
             nz = np.bincount(g, weights=w * z * z, minlength=ng)
             den = np.sqrt(np.where(nz > 0, nz, 1.0))
+            wz = w * z
             for j in range(k):
-                sg = np.bincount(g, weights=wr[:, j] * z, minlength=ng)
+                sg = np.bincount(g, weights=r[:, j] * wz, minlength=ng)
                 out[q, j] = max(out[q, j], float((np.abs(sg) / den).max(initial=0.0)) / s[j])
     return out
 
@@ -381,8 +412,11 @@ def schur_pcg(
     def Qa(U):  # (I - P_a) U
         return U - Da @ ((DaTw @ U) * iNa[:, None])
 
-    def matvec(V):
-        return DrTw @ Qa(Dr @ V)
+    def matvec(V):  # by column blocks: Dr @ V is the size of x
+        out = np.empty((P, V.shape[1]))
+        for J in col_blocks(n, V.shape[1]):
+            out[:, J] = DrTw @ Qa(Dr @ np.ascontiguousarray(V[:, J]))
+        return out
 
     blocks, Ns = [], []
     for g, L in rest:
@@ -399,11 +433,13 @@ def schur_pcg(
             out[o0:o1] = b.solve(np.ascontiguousarray(R[o0:o1]))
         return out
 
-    Xa = Qa(X)
-    R = DrTw @ Xa
+    # by column blocks (as exact_two_way): (I - P_a) X enters only through R
+    R = np.empty((P, k))
+    for J in col_blocks(n, k):
+        R[:, J] = DrTw @ Qa(np.ascontiguousarray(X[:, J]))
     Ref = X if ref is None else np.asarray(ref, dtype=np.float64)
     Ref = Ref[:, None] if Ref.ndim == 1 else Ref
-    vnorm = np.sqrt(np.clip(w @ (Ref * Ref), 0.0, None))
+    vnorm = np.sqrt(np.clip(weighted_ss(Ref, w), 0.0, None))
     vnorm = np.where(vnorm > 0, vnorm, 1.0)
     isq = 1.0 / np.sqrt(np.where(Nr > 0, Nr, 1.0))
 
@@ -413,7 +449,9 @@ def schur_pcg(
     setup = time.perf_counter() - t0
     G, steps, rel = pcg(matvec, R, precond, np.ones(P), tol * PCG_MARGIN, maxiter, stall_steps=PCG_STALL,
                         measure=measure)
-    out = Xa - Qa(Dr @ G)
+    out = np.empty((n, k))
+    for J in col_blocks(n, k):
+        out[:, J] = Qa(X[:, J] - Dr @ G[:, J])
     if info is not None:
         info.update(steps=int(steps), rel=float(rel), setup=setup)
     return (out[:, 0] if one else out), bool(rel <= tol)
@@ -430,6 +468,7 @@ def demean(
     intercept: list[bool] | None = None,
     info: dict | None = None,
     x_ref: np.ndarray | None = None,
+    overwrite_x: bool = False,
 ) -> tuple[np.ndarray, bool]:
     """Demean the columns of x by the given FEs, checked: see _demean_core for the methods.
 
@@ -450,7 +489,12 @@ def demean(
     solve cheaper, not stricter: measured against the small remaining correction, the check
     failed and retried late in IRLS and the PCG needed twice the steps of a cold start
     (BACI R0 PPML, 2026-12-17).
+
+    `overwrite_x`: x may be used as working space (it is left scaled), which saves a copy of
+    it; the result is always a new array.
     """
+    if x_ref is x:
+        x_ref = None
     x = np.asarray(x, dtype=np.float64)
     one = x.ndim == 1
     X = x[:, None] if one else x
@@ -466,9 +510,13 @@ def demean(
         R = R[:, None] if R.ndim == 1 else R
         if R.shape != X.shape:
             raise ValueError(f"x_ref has shape {R.shape}, x {X.shape}")
-    scale = np.sqrt((ww @ (R * R)) / sw) if sw > 0 else np.ones(X.shape[1])
+    scale = np.sqrt(weighted_ss(R, ww) / sw) if sw > 0 else np.ones(X.shape[1])
     scale = np.where(np.isfinite(scale) & (scale > 0), scale, 1.0)
-    Xs = X / scale
+    if overwrite_x and X.flags.writeable:
+        X /= scale
+        Xs = X
+    else:
+        Xs = X / scale
     Rs = Xs if x_ref is None else R / scale
     ref = None if x_ref is None else Rs
     out, ok = _demean_core(Xs, fe_codes, ww, tol, maxiter, method, slopes, intercept, ref=ref)
@@ -500,7 +548,10 @@ def demean(
         chk = np.zeros((len(fe_codes), X.shape[1]))
     if info is not None:
         info.update(check=chk, check_tol=lim, retried=retried)
-    out = out * scale
+    if out.flags.writeable and not np.may_share_memory(out, Xs):
+        out *= scale  # the kernels' own array: no further copy
+    else:
+        out = out * scale
     return (out[:, 0] if one else out), bool(ok)
 
 

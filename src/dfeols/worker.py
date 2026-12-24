@@ -46,9 +46,9 @@ import polars as pl
 from numba import njit
 
 from .crossing import FAN_IN, sorted_unique
-from .demean import demean, densify, drop_singletons
+from .demean import demean, densify, drop_singletons, weighted_ss
 from .formula import Formula, Term
-from .linalg import shard_centered_ss
+from .linalg import shard_centered_ss, weighted_cross
 from .rowhash import rowset
 
 # Sparse path: above this many crossing-FE levels a shard returns its Gram matrix sparse
@@ -1069,36 +1069,56 @@ def _round1_dense(
     f = plan.formula
     t = time.perf_counter()
     Y = _outcome_block(plan, df, n)
-    cols: list[np.ndarray] = []
+    m = Y.shape[1]
+    # [Y Z] is written once, in place: a list of columns, their stack and its copy next to Y
+    # were 3 of round 1's 9 copies of a 360-column design (x:i(c), 30 levels; 2026-12-24)
+    terms = (*f.terms, *f.instruments)
+    k = int("Intercept" in plan.colnames) + len(term_names(terms, plan.cat_levels))
+    for name, _, L in plan.global_fes:
+        k += (L - 1 if plan.fe_intercept(name) else 0) + L * len(plan.fe_slopes(name))
+    k += int(plan.const_hidden)
+    YZ0 = np.empty((n, m + k))
+    YZ0[:, :m] = Y
+    j = m
     if "Intercept" in plan.colnames:
-        cols.append(np.ones(n))
-    for term in (*f.terms, *f.instruments):
-        cols.extend(_term_columns(term, df, plan.cat_levels))
+        YZ0[:, j] = 1.0
+        j += 1
+    for term in terms:
+        for c in _term_columns(term, df, plan.cat_levels):
+            YZ0[:, j] = c
+            j += 1
     # Global (low-cardinality) FEs enter as dummies, first level dropped; then each slope
     # variable times every level's dummy (fe[x]; all levels, as the intercept is not theirs)
     for name, c, L in plan.global_fes:
         codes = df[c].to_numpy().astype(np.int64)
         if plan.fe_intercept(name):
-            D = np.zeros((n, L - 1))
-            m = codes > 0
-            D[np.nonzero(m)[0], codes[m] - 1] = 1.0
-            cols.append(D)
+            D = YZ0[:, j : j + L - 1]
+            D[:] = 0.0
+            pos = codes > 0
+            D[np.nonzero(pos)[0], codes[pos] - 1] = 1.0
+            j += L - 1
         for v in plan.fe_slopes(name):
-            D = np.zeros((n, L))
+            D = YZ0[:, j : j + L]
+            D[:] = 0.0
             D[np.arange(n), codes] = df[v].to_numpy().astype(np.float64)
-            cols.append(D)
+            j += L
     if plan.const_hidden:
-        cols.append(np.ones(n))  # hidden constant: the dummies' dropped level, or slopes' intercept
-    Z = np.column_stack([c if c.ndim == 2 else c[:, None] for c in cols]) if cols else np.zeros((n, 0))
+        YZ0[:, j] = 1.0  # hidden constant: the dummies' dropped level, or slopes' intercept
+        j += 1
+    if j != m + k:
+        raise RuntimeError(f"round 1 built {j - m} regressor columns, expected {k}")
+    Z = YZ0[:, m:]
     T["build"] = time.perf_counter() - t
     if raw is not None:  # before the FEs: the collinearity test's scale (_round1_sparse)
-        raw["s1"], raw["s2"] = w @ Z, w @ (Z * Z)
+        raw["s1"], raw["s2"] = w @ Z, weighted_ss(Z, w)
         raw["m2"] = shard_centered_ss(w, Z, raw["s1"])
+    del Z
 
     t = time.perf_counter()
-    YZ0 = YZ = np.hstack([Y, Z])
+    YZ = YZ0
     converged = True
     if local_codes and n:
+        keep0 = bool(warm_save and plan.glm_warm)  # _warm_save needs the columns as built
         YZ, converged = demean(
             _warm_start(plan, shard_id, df, YZ0),
             local_codes,
@@ -1110,16 +1130,17 @@ def _round1_dense(
             intercept=plan.local_intercept,
             info=T.setdefault("_check", {}),
             x_ref=YZ0,
+            overwrite_x=not keep0,
         )
         if warm_save:
             _warm_save(plan, shard_id, df, YZ0, YZ)
-    m = Y.shape[1]
+    del YZ0
     Yt, Zt = YZ[:, :m], YZ[:, m:]
     T["demean"] = time.perf_counter() - t
 
     t = time.perf_counter()
-    Zw = Zt * w[:, None]
-    return Y, Yt, Zt, Zw.T @ Zt, Zw.T @ Yt, converged, t
+    ZtZ, ZtY = weighted_cross(Zt, w, Yt)
+    return Y, Yt, Zt, ZtZ, ZtY, converged, t
 
 
 def _round1_finish(plan, shard_id, df, local_codes, w, Yt, Zt, out, T, t, t0, write_cache, extra):
@@ -1373,8 +1394,13 @@ def shard_cells(plan: Plan, shard_id: int, files: list[str]) -> dict:
 
 
 def _apply(T: np.ndarray, H) -> np.ndarray:
-    """T @ H, with H given as a matrix or as column indices of T."""
-    return T[:, H] if np.asarray(H).ndim == 1 else T @ H
+    """T @ H, with H given as a matrix or as column indices of T (a run of columns: a view)."""
+    H = np.asarray(H)
+    if H.ndim != 1:
+        return T @ H
+    if len(H) and np.array_equal(H, np.arange(H[0], H[0] + len(H))):
+        return T[:, int(H[0]) : int(H[0]) + len(H)]
+    return T[:, H]
 
 
 def _meat(plan: Plan, X: np.ndarray, E: np.ndarray, w: np.ndarray, cl, out: dict, prefix: str = "") -> None:
@@ -1403,17 +1429,40 @@ def _meat(plan: Plan, X: np.ndarray, E: np.ndarray, w: np.ndarray, cl, out: dict
             meat_c = np.empty((m, k, k))
         else:
             Sg = np.empty((m, len(codes), k))
-    for j in range(m):
-        s = X * (w * E[:, j])[:, None]
-        if hetero:
-            meat_h[j] = s.T @ s
+    # by row blocks (whole clusters, in cluster order): the scores X * (w e) and their sorted
+    # copy were two more copies of the columns per equation
+    from .demean import BLOCK_BYTES  # read here: tests shrink it
+
+    n = len(w)
+    if hetero:
+        meat_h[:] = 0.0
+    if crv and local:
+        meat_c[:] = 0.0
+    step = max(1, int(BLOCK_BYTES // (8 * max(k, 1))))
+    i0 = c0 = 0
+    while i0 < n:
+        if crv:  # end the block at the first cluster start at or past i0 + step
+            c1 = int(np.searchsorted(starts, i0 + step))
+            i1 = int(starts[c1]) if c1 < len(starts) else n
+            idx = order[i0:i1]
+        else:
+            i1 = min(i0 + step, n)
+            idx = slice(i0, i1)
+        Xb, wb = X[idx], w[idx]
+        for j in range(m):
+            s = Xb * (wb * E[idx, j])[:, None]
+            if hetero:
+                meat_h[j] += s.T @ s
+            if crv:
+                sg = np.add.reduceat(s, starts[c0:c1] - i0, axis=0)
+                if local:
+                    meat_c[j] += sg.T @ sg
+                else:
+                    Sg[j, c0:c1] = sg
+            del s
+        i0 = i1
         if crv:
-            sg = np.add.reduceat(s[order], starts, axis=0) if len(cls) else np.zeros((0, k))
-            if local:
-                meat_c[j] = sg.T @ sg
-            else:
-                Sg[j] = sg
-        del s
+            c0 = c1
     if hetero:
         out[prefix + "meat_hetero"] = meat_h
     if crv:
@@ -1579,7 +1628,13 @@ def shard_round2(plan: Plan, shard_id: int, files: list[str], lin: dict) -> dict
     T["read"] = time.perf_counter() - t0
 
     t = time.perf_counter()
-    Tm = np.hstack([Yt, Zt[:, lin["cols"]]])
+    cols = np.asarray(lin["cols"])
+    if Yt.base is not None and Yt.base is Zt.base and np.array_equal(cols, np.arange(Zt.shape[1])) \
+            and Yt.base.shape == (len(Yt), Yt.shape[1] + Zt.shape[1]):
+        Tm = Yt.base  # every column kept: round 1's [Y Z] itself
+    else:
+        Tm = np.hstack([Yt, Zt[:, cols]])
+    del Yt, Zt
     groups = [("", lin)] + ([("fs_", lin["fs"])] if lin.get("fs") else [])
     out = {"shard": shard_id, "n": len(w)}
     dterms = {}
