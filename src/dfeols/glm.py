@@ -428,6 +428,10 @@ def _f64(s: pl.Series) -> np.ndarray:
     return s.cast(pl.Float64).fill_null(np.nan).to_numpy()
 
 
+# shortened blocks a shard records per step (largest full-step deviance rise first)
+BLOCK_RECORD_MAX = 2_000
+
+
 def shard_glm_block_halve(sid: int, files: list[str], spec: dict) -> dict:
     """Step control per block, for a rejected IRLS step when every FE is nested in the
     partition: a block (one value of the partition key) shares no FE level with any other, so
@@ -489,6 +493,20 @@ def shard_glm_block_halve(sid: int, files: list[str], spec: dict) -> dict:
     stats["max_abs_eta"] = float(np.abs(eta[on]).max(initial=0.0))
     stats["blocks"], stats["blocks_halved"] = nb, int((s < 1).sum())
     stats["blocks_zero"] = int((s == 0).sum())
+    # which blocks (their partition key) and by how much: fit_glm's glm_path.json lists them
+    # (BYZ jackknife 37198478: 6-9 products at a 1e26-1e224 full-step deviance, then 200-2,000
+    # a step, and no record of which)
+    short = np.flatnonzero(s < 1)
+    if len(short):
+        order = short[np.argsort(-(devs[0][short] - ref[short]), kind="stable")][:BLOCK_RECORD_MAX]
+        _, first = np.unique(blk, return_index=True)
+        keyvals = raw[spec["blocks"]][idx[first[order]]].to_dicts()
+
+        def num(v):
+            return float(v) if np.isfinite(v) else None
+
+        stats["halved"] = [dict(kv, s=float(s[b]), dev_before=num(ref[b]), dev_full=num(devs[0][b]))
+                           for kv, b in zip(keyvals, order)]
     (Path(spec["cur"]) / f"glm-{sid:05d}.json").write_text(json.dumps(stats))
     return {"shard": sid, "n": stats["n"], "timing": {"total": time.perf_counter() - t0}}
 
@@ -742,7 +760,10 @@ def fit_glm(
     executor : optional
         As in `fit`.
     workdir : str or path, optional
-        Folder for the iterations' fits and working columns.
+        Folder for the iterations' fits and working columns. fit_glm writes `glm_path.json`
+        there after every iteration: deviance, change, b and how far it moved, the step taken,
+        and with block halving the blocks shortened (their partition key, the fraction kept,
+        and the block's deviance before and with the full step; the worst BLOCK_RECORD_MAX).
     tol : float, default 1e-8
         Converged when the deviance changes by less than this, relative to 0.1 + deviance.
     maxiter : int, default 50
@@ -1015,6 +1036,7 @@ def fit_glm(
     rel_last = None
     dev_prev, it, converged, r, history, halvings, block_halved = None, 0, False, None, [], [], []
     b_prev, b_streak, b_changes, stopped_by = None, 0, [], None
+    coef_path = []  # per iteration: deviance, b, how far b moved, the shortened blocks (glm_path.json)
     hdr_at = [None]
     hush = _IterationLines(label)  # iteration 2 on: their fits' lines are said by the plan
     for it in range(1, maxiter + 1):
@@ -1049,7 +1071,7 @@ def fit_glm(
         dev_full = dev
         # step halving (fixest, ppmlhdfe): a step that raises the deviance, or makes it
         # non-finite, goes halfway back toward the previous linear predictor until it doesn't
-        nh, nblk = 0, 0
+        nh, nblk, halved_now = 0, 0, []
 
         def rose(dev):
             return not np.isfinite(dev) or (dev_prev is not None and (dev - dev_prev) / (0.1 + abs(dev)) > tol)
@@ -1060,7 +1082,15 @@ def fit_glm(
             _run(executor, shard_glm_block_halve, ds, lambda sid, b=bspec: b, prog, f"blockhalve{it}",
                  f"it{it} step control")  # fmt: skip
             dev = _deviance(write)
-            nblk = sum(json.loads(p.read_text()).get("blocks_halved", 0) for p in write.glob("glm-*.json"))
+            gst = [json.loads(p.read_text()) for p in sorted(write.glob("glm-*.json"))]
+            nblk = sum(g.get("blocks_halved", 0) for g in gst)
+            halved_now = [h for g in gst for h in g.get("halved", [])]
+
+            def rise(h):  # a non-finite full step first
+                a, b = h.get("dev_full"), h.get("dev_before")
+                return float("inf") if a is None or b is None else a - b
+
+            halved_now = sorted(halved_now, key=rise, reverse=True)[:BLOCK_RECORD_MAX]
             log.debug("fit_glm %s: iteration %d, deviance %.10g after shrinking the FE step in %d blocks",
                       label, it, dev, nblk)  # fmt: skip
         while rose(dev):
@@ -1097,6 +1127,17 @@ def fit_glm(
         b_changes.append(db)
         if rel is not None:
             rel_last = rel
+        # the path, every step (shortened ones too), written each iteration so a fit that stops or
+        # runs to maxiter still shows whether b had settled (BYZ jackknife 37198478)
+        b_any = None
+        if b.size and coef_path:
+            b_any = float(np.max(np.abs(b - np.asarray(coef_path[-1]["b"])) / (1.0 + np.abs(b))))
+        coef_path.append({"iteration": it, "deviance": float(dev) if np.isfinite(dev) else None,
+                          "full_step_deviance": float(dev_full) if np.isfinite(dev_full) else None,
+                          "change": rel, "b": [float(v) for v in b], "b_moved": b_any,
+                          "block_halved": nblk, "step_halvings": nh, "fe_tol": step_tol["fe_tol"],
+                          "blocks": halved_now})
+        _write_path(wd, label, list(getattr(r, "coefnames", []) or []), coef_path)
         # one table row an iteration (Ted 2026-12-22: the same design as OLS, less prose)
         step = "full"
         if nblk:
@@ -1173,6 +1214,8 @@ def fit_glm(
         "stopped_by": stopped_by,
         "beta_tol": beta_tol,
         "coef_changes": b_changes,
+        "coef_path": [p["b"] for p in coef_path],
+        "coef_moved": [p["b_moved"] for p in coef_path],
         "deviance": history[-1],
         "deviance_history": history,
         "step_halvings": halvings,
@@ -1283,6 +1326,17 @@ def _glm_call(formula, family, cluster, vcov, tol, maxiter, beta_tol, separation
 
 _CALL_KW = ("subset", "drop_singletons", "fe_tol", "fe_maxiter", "fe_method", "crossing_fe",
             "max_dummy_levels", "collin_tol", "iter_tol", "iter_maxiter")  # fmt: skip
+
+
+PATH_FILE = "glm_path.json"  # fit_glm's per-iteration path, in its workdir
+
+
+def _write_path(wd: Path, label: str, names, path: list) -> None:
+    """glm_path.json: the IRLS path so far (atomically replaced each iteration)."""
+    doc = {"label": label, "coefnames": names, "iterations": path}
+    tmp = Path(wd) / (PATH_FILE + ".tmp")
+    tmp.write_text(json.dumps(doc))
+    tmp.replace(Path(wd) / PATH_FILE)
 
 
 def _deviance(folder: Path) -> float:

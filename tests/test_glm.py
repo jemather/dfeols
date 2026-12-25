@@ -372,6 +372,16 @@ def test_block_halving(tmp_path, monkeypatch):
     assert any(g["step_halvings"]) and not any(g["block_halvings"]), g
     hit = [n for n in b["block_halvings"] if n]
     assert hit and all(n <= len(bad_k) for n in hit) and not any(b["step_halvings"]), b
+    # glm_path.json: every iteration's b and deviance, and which blocks were shortened (37198478)
+    path = json.loads((tmp_path / "b" / G.PATH_FILE).read_text())
+    its = path["iterations"]
+    assert [p["iteration"] for p in its] == list(range(1, b["iterations"] + 1))
+    assert path["coefnames"] == ["x"] and len(b["coef_path"]) == b["iterations"]
+    short = [p for p in its if p["block_halved"]]
+    assert short and all({h["k"] for h in p["blocks"]} <= bad_k for p in short), short
+    assert all(len(p["blocks"]) == min(p["block_halved"], G.BLOCK_RECORD_MAX) for p in short)
+    assert all(0 <= h["s"] < 1 and h["dev_full"] > h["dev_before"] for p in short for h in p["blocks"])
+    assert its[-1]["b"] == pytest.approx(list(blk.coef()), rel=1e-12)
     # the blocks with a shorter step lose less than a halved step does
     first = next(i for i, n in enumerate(b["block_halvings"]) if n)
     assert b["deviance_history"][first] < g["deviance_history"][first], (b, g)

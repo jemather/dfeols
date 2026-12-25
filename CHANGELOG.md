@@ -31,6 +31,15 @@ break the API).
 
 ### Added
 
+- `fit_glm` writes `glm_path.json` in its workdir after every iteration (atomically): the
+  deviance and its change, the full step's deviance, b and how far it moved (on every step,
+  shortened ones too), the step halvings, and with block halving which blocks were shortened:
+  their partition key, the fraction of the step kept, and the block's deviance before and with
+  the full step (the worst 2,000 an iteration). `options["glm"]` (and the estrec record) gain
+  `coef_path` and `coef_moved`. The BYZ jackknife's six subpanels that ran to `maxiter`
+  (OSCER 37198478) shortened 6-9 products at a 1e26-1e224 full-step deviance and then 200-2,000
+  a step, with no record of which, nor of whether b had settled.
+
 - Durable round-1 sums, with the same switch as the CG sums (`DFEOLS_DURABLE_CG=1`), in a
   crossing-FE fit with a pass per CG step and a work directory: each worker adds its shards'
   per-level sums and cross-tab into one running sum (`crossing.round1_fold`) and writes it to
