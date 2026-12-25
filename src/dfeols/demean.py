@@ -447,8 +447,10 @@ def schur_pcg(
         return np.abs(r * isq[:, None]).max(0) / vnorm
 
     setup = time.perf_counter() - t0
+    # keep_best: a column that met tol but not tol x PCG_MARGIN (rounding) comes back at its
+    # best iterate, not at where CG drifted to by the stall (BACI chain 4's rectifier columns)
     G, steps, rel = pcg(matvec, R, precond, np.ones(P), tol * PCG_MARGIN, maxiter, stall_steps=PCG_STALL,
-                        measure=measure)
+                        measure=measure, keep_best=True)
     out = np.empty((n, k))
     for J in col_blocks(n, k):
         out[:, J] = Qa(X[:, J] - Dr @ G[:, J])

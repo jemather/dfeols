@@ -328,6 +328,12 @@ break the API).
   demean_fx at the same fe_tol lands at 1e-8 to 1e-10). It now iterates to `PCG_MARGIN` (1e-2)
   x tol and counts as converged at tol: P1 and P2 match fixest (b within 4.5e-7, SE 2e-7),
   7:43 and 10:05 on valiant with 6 workers, about the old demean_fx's times there.
+- A Schur PCG solve that met `fe_tol` but not the margin below it (rounding) drifted on until
+  the stall rule stopped it and returned its last iterate, far worse than its best (the
+  rectifier's columns on BACI chain 4: 1.3e-13 at step 500, 2e-6 at the stall), which sent the
+  demean to the slow fallback and the check's retry (25-30 s per demean instead of 0.4 s).
+  `crossing.pcg(keep_best=True)` returns each column's best iterate when it stops early;
+  `schur_pcg` uses it.
 
 - Iterated demeaning of FEs nested in the partition (three or more, two with `fe_method="iterate"`
   or a too-large Schur block, and varying slopes) stopped far too early on a column with a small

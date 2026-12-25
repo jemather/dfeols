@@ -663,3 +663,32 @@ def test_many_one_level_components_fast():
     assert time.time() - t < 10  # was ~150 s
     r = np.ones((P, 1))
     np.testing.assert_allclose(B @ s.solve(r), r)
+
+
+def test_pcg_keep_best_returns_best_iterate():
+    """Driven past what the right-hand side allows (a rounding-sized part along the null space
+    that CG cannot remove), CG's iterates drift away again and the last one is not the best:
+    keep_best returns each column's best (schur_pcg on a rectifier column, BACI chain 4: 1.3e-13
+    at step 500, 2e-6 at the stall, then the slow fallback)."""
+    rng = np.random.default_rng(0)
+    n = 400
+    i, j = rng.integers(0, n, 3 * n), rng.integers(0, n, 3 * n)
+    W = sp.coo_matrix((rng.uniform(1e-4, 1, 3 * n), (i, j)), shape=(n, n))
+    W = (W + W.T).tocsr()
+    L = (sp.diags(np.asarray(W.sum(1)).ravel()) - W).tocsr()
+    d = L.diagonal()
+    d = np.where(d > 0, d, 1.0)
+    b = L @ rng.normal(size=n)
+    R = (b + 1e-9 * np.linalg.norm(b) / np.sqrt(n) * np.ones(n))[:, None]
+
+    def run(kb):
+        hist = []
+        X, it, rel = cx.pcg(lambda V: L @ V, R, lambda V: V / d[:, None], np.ones(n), 1e-14, 5000,
+                            on_step=lambda it, r: hist.append(float(r.max())), stall_steps=200, keep_best=kb)
+        true = float(np.linalg.norm(R[:, 0] - L @ X[:, 0]) / np.linalg.norm(R))
+        return true, rel, min(hist), hist[-1]
+
+    true0, _, best0, last0 = run(False)
+    true1, rel1, best1, _ = run(True)
+    assert last0 > 5 * best0 and true0 > 5 * best0  # without it: the drifted last iterate
+    assert rel1 == pytest.approx(best1) and true1 == pytest.approx(best1, rel=1e-6)

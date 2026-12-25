@@ -1067,6 +1067,7 @@ def pcg(
     scale: np.ndarray | None = None,
     stall_steps: int = 0,
     measure=None,
+    keep_best: bool = False,
 ):
     """Preconditioned CG for A X = R, one column per right-hand side, in lockstep: stops when
     every column's residual is below `tol` relative to its right-hand side. A is singular (one
@@ -1090,6 +1091,12 @@ def pcg(
     `measure(r)` (optional): each column's convergence measure from its residual, in place of
     ||r|| / ||R|| (and `scale`); demean.schur_pcg passes fereg's accuracy statistic, so the
     solve stops exactly when the check would pass, however small a warm-started R is.
+
+    `keep_best`: keep each column's iterate with the smallest measure so far and return those
+    when the solve stops early (maxiter or stall_steps). Driven past what rounding allows, a
+    column's iterates drift away again (demean.schur_pcg on a rectifier column, BACI chain 4:
+    1.3e-13 at step 500, then 2e-6 to 6e-4 for thousands of steps), and the last iterate is
+    the worst. Costs a copy of the improved columns per step, so only small solves use it.
 
     `state` (X, r, p, rz, it, as `on_state(state)` receives it after each step) resumes an
     interrupted solve exactly where it stopped: CG's whole state is these few P x c blocks."""
@@ -1118,10 +1125,12 @@ def pcg(
     done = rel <= tol
     p[:, done] = 0.0
     best, best_it = float(rel.max()), it
+    if keep_best:
+        Xb, relb = X.copy(), rel.copy()
     while rel.max() > tol:
-        if it >= maxiter:
-            return X, it, float(rel.max())
-        if stall_steps and it - best_it >= stall_steps:
+        if it >= maxiter or (stall_steps and it - best_it >= stall_steps):
+            if keep_best:
+                return Xb, it, float(relb.max())
             return X, it, float(rel.max())
         it += 1
         Ap = matvec(p)
@@ -1138,6 +1147,11 @@ def pcg(
         rel = _rel(r)
         done |= rel <= tol
         p[:, done] = 0.0
+        if keep_best:
+            imp = rel < relb
+            if imp.any():
+                Xb[:, imp] = X[:, imp]
+                relb[imp] = rel[imp]
         if rel.max() < best:
             best, best_it = float(rel.max()), it
         if on_state is not None:
