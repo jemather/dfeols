@@ -335,6 +335,20 @@ combines already running plus one or two. Local bench (64 shards on 4 workers, 4
 tail 8 s to 3 s. The order of the sums now follows the workers, so A can differ between runs in
 the last bits. The in-process executor keeps the fixed tree.
 
+**Worker memory by path (built 2026-12-25, Ted).** The worker estimate was one figure, 4 copies
+of [Y Z], for every path. A 360-column design held 9 on the default path and killed 48 GB
+workers (2026-12-24); after that path was put in blocks, every path was measured on its own
+(tracemalloc per task, shards of 300,000 and 600,000 rows x 200 regressors): local FEs by any
+method 2.0-2.1 copies plus 0.3-0.8 GB of blocks, but the sparse crossing-FE path and plan C 6.1,
+a `fit_glm` step 5.1 + 0.8 GB, `fe[x]` with a second FE 10.1. The sparse path, plan C's CG step,
+the one-FE pass and the slopes iteration now work in blocks too (2.1 + 0.5 in round 1, 3.1 + 0.5
+in the sparse path's round 2), and the estimate takes copies and a fixed part per path
+(`estimate.WORKER_COPIES`: dense 3.1 + 0.5 GB, sparse and plan C 3.2 + 1.0, GLM steps 5.2 + 1.0),
+in `fit`'s check and in `plan`, which now also counts plan C's level arrays. *Decided:* per path,
+because a truthful figure before the job is queued is what a Slurm user needs and other tools
+do not give; the 1.25 margin on each task's request stays. Not done: the GLM step's copies
+(its warm start), the read and process terms (not re-measured under Dask).
+
 **Fitting from cells.** Every FE and the cluster are constant within a cell (a distinct
 combination of their keys), so the fit, CRV1 included, can run on per-cell sums and
 cross-products. DB1B's 669M rows are 21.3M cells; the whole fit took 2.5 min on one machine

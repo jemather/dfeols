@@ -462,7 +462,10 @@ def plan(
         if path == "C":
             # as estimate_worker_gb / estimate_coordinator_gb: no dummy columns or dense
             # solve; shards hold a CG block, the coordinator level x column blocks
-            w_gb = worker_gb(shard_rows, n_cols, m, k_x, 0)
+            # (estimate.iterate_level_gb: round 1's arrays over every crossing level)
+            P_all = sum(g_levels.values())
+            w_gb = worker_gb(shard_rows, n_cols, m, k_x, 0, path="sparse")
+            w_gb += (P_all * (2 * (k_x + m) + 4) * 8 + shard_rows * len(g_levels) * 48) / 1e9
             c_gb = coordinator_gb(k_x) + sum(g_levels.values()) * (m + k_x) * 8 * 8 / 1e9
             gcols = specs[local[0]] if len(local) == 1 else (specs[k] if local else ())
             # counting A takes a while near the budget: not for keys the rule passes over

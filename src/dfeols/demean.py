@@ -77,10 +77,22 @@ def _one_way(x: np.ndarray, g: np.ndarray, ng: int, w: np.ndarray) -> np.ndarray
     starts = np.flatnonzero(np.r_[True, gs[1:] != gs[:-1]])
     ws = w[order]
     sw = np.add.reduceat(ws, starts)
-    means = np.add.reduceat(x[order] * ws[:, None], starts, axis=0) / sw[:, None]
-    full = np.zeros((ng, x.shape[1]))
-    full[gs[starts]] = means
-    return x - full[g]
+    if x.ndim == 1:
+        full = np.zeros(ng)
+        full[gs[starts]] = np.add.reduceat(x[order] * ws, starts) / sw
+        return x - full[g]
+    # by column blocks: the sorted copy, its weighted copy and full[g] were whole-matrix
+    # temporaries (3 copies of x at the peak, where the two-way kernels hold 2 and blocks)
+    out = np.empty(x.shape)
+    lev = gs[starts]
+    for J in col_blocks(len(x), x.shape[1]):
+        xs = x[order, J]
+        xs *= ws[:, None]
+        full = np.zeros((ng, xs.shape[1]))
+        full[lev] = np.add.reduceat(xs, starts, axis=0) / sw[:, None]
+        del xs
+        out[:, J] = x[:, J] - full[g]
+    return out
 
 
 def exact_two_way(
@@ -216,11 +228,31 @@ class SlopeProjector:
         return z
 
 
+# _iterate holds about 10 arrays the size of its input (x0..x3, the two differences, the
+# extrapolated point and the sweeps' temporaries), so slopes work on blocks of columns a
+# quarter of BLOCK_BYTES: whole, fe[x] + a second FE peaked at 10 copies of [Y Z] (2026-12-25)
+SLOPE_BLOCK_SHARE = 0.25
+
+
+def _by_blocks(fn, x):
+    """fn (columns -> (residuals, converged)) on blocks of x's columns: (result, all converged)."""
+    x = np.asarray(x, dtype=np.float64)
+    if x.ndim == 1:
+        return fn(x)
+    out = np.empty(x.shape)
+    ok = True
+    for J in col_blocks(len(x), x.shape[1], BLOCK_BYTES * SLOPE_BLOCK_SHARE):
+        out[:, J], c = fn(x[:, J])
+        ok = ok and c
+    return out, ok
+
+
 def _iterate(x, ops, tol, maxiter):
     """Alternating projections over the projectors `ops` (callables z -> residual), accelerated
     as fixest does (Irons-Tuck): every iteration takes two sweeps, extrapolates along the last
     step per column, and sweeps once more; it stops when that last sweep moves no entry by
-    more than tol."""
+    more than tol. Callers pass blocks of columns (_by_blocks): columns are independent, and
+    each block stops on its own."""
 
     def sweep(z):
         for op in ops:
@@ -251,8 +283,8 @@ def demean_slopes(x, dense, slopes, intercept, w, tol, maxiter):
         for (g, _), S, ic in zip(dense, slopes, intercept)
     ]
     if len(ops) == 1:
-        return ops[0](x), True
-    return _iterate(x, ops, tol, maxiter)
+        return _by_blocks(lambda z: (ops[0](z), True), x)
+    return _by_blocks(lambda z: _iterate(z, ops, tol, maxiter), x)
 
 
 def _map_numpy(x, flist, w, tol, maxiter):

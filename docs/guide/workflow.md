@@ -93,7 +93,10 @@ ds = dfeols.prep("/data/panel/*.parquet",                # Parquet files (or a f
 Crossing FEs need up to `max_dummy_levels` (2000) levels; high-cardinality crossing FEs are
 not supported yet.
 
-**Shard size:** worker memory peaks at roughly 3.5 × rows × (outcomes + regressors) × 8 bytes.
+**Shard size:** worker memory peaks at about 1.5 GB + 1.5 × the columns read + 3.1 × rows ×
+(outcomes + regressor columns) × 8 bytes on most paths (more for `fit_glm` steps; the figure
+for each path is in [Planning a run](planning.md#worker-memory)). `fit` logs its estimate and
+refuses a shard that would not fit the profile's workers.
 On OSCER, 2M-row shards peaked at about 15 GB with 74 regressors. Aim for at least 5 shards per
 worker so the load balances and the ETA has data.
 

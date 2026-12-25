@@ -362,27 +362,58 @@ def _build_text() -> str:
     return f"dfeols {__version__} {commit}{dirty} from {Path(__file__).resolve().parent}"
 
 
+# Peak memory of a shard task's arrays, by fit path: (copies of [Y Z] that grow with the shard,
+# GB that do not). A copy is rows x (outcomes + endogenous + dense regressor columns) x 8
+# bytes. Measured with tracemalloc on two shards of 300,000 and of 600,000 rows x 200 regressors,
+# every path in its own process (2026-12-25, the data project's docs/worker_memory_paths.md;
+# scripts/measure_worker_paths.py there repeats it), then rounded up:
+#   dense   local FEs by any method (exact, PCG, demean_fx, pyfixest's core), varying slopes,
+#           IV, no FE, crossing FEs as dense dummies: 2.0-2.1 copies + 0.3-0.8 GB of blocks
+#           (demean.BLOCK_BYTES); round 2 from the disk cache 3.0 flat; dense dummies 2.8 + 0.3
+#   sparse  crossing FEs as per-level sums, and plan C's rounds: round 1 2.1 + 0.5-0.9,
+#           round 2 3.1 + 0.5-0.8 (the dummy terms D~ G are one more copy); a CG step is less
+#   glm     an IRLS step of fit_glm with the warm start: 5.1 + 0.8 (the warm copy of [Y Z],
+#           the saved offsets and their sorted copy)
+#   numpy   DFEOLS_DEMEAN=pyfixest without pyfixest's compiled core (demean._map_numpy): 9.1
+# One number (4) for every path let a wide design through at 9 copies (2026-12-24) and would
+# have missed the sparse path's 6 and fe[x]'s 10 before they worked in blocks.
+WORKER_COPIES = {
+    "dense": (3.1, 0.5),
+    "sparse": (3.2, 1.0),
+    "glm": (5.2, 1.0),
+    "numpy": (9.2, 0.5),
+}
+
+
+def worker_path(plan: Plan) -> str:
+    """The row of WORKER_COPIES a fit of this plan is on."""
+    if len(plan.local_fes) >= 2 and not plan.slopes and os.environ.get("DFEOLS_DEMEAN") == "pyfixest":
+        from . import demean as _dm
+
+        if _dm._pf_demean is None:
+            return "numpy"
+    if plan.glm_warm:
+        return "glm"
+    return "sparse" if plan.sparse_global or plan.crossing_iterate else "dense"
+
+
 def estimate_worker_gb(plan: Plan, rows: int, n_cols: int, cells: bool = False) -> float:
-    """Rough peak worker memory for one shard of `rows` rows.
+    """Peak worker memory for one shard of `rows` rows, by the fit's path (WORKER_COPIES).
 
     Columns held densely: outcomes and reported regressors always; crossing-FE
     dummies only on the dense path (the sparse path keeps per-level sums, a
-    groups x levels block, instead). Calibrated on OSCER: 2M rows, 7 dense
-    columns -> 2.8-3.4 GB observed (Polars read buffers, numpy temporaries,
-    Dask worker overhead ~1 GB)."""
+    groups x levels block, instead). The process and read terms (worker_gb) were calibrated
+    on OSCER: 2M rows, 7 dense columns -> 2.8-3.4 GB observed (Polars read buffers, numpy
+    temporaries, Dask worker overhead ~1 GB)."""
     m = len(plan.formula.depvars) + len(plan.endog_names)
     if cells:
         return cells_worker_gb(rows, n_cols, m + plan.k_x, len(plan.local_fes) + len(plan.global_fes) + 1)
+    path = worker_path(plan)
     if plan.crossing_iterate:
-        # the regressor block as on the other paths (4 copies): its tasks hold no more. Measured
-        # (tracemalloc, one shard, ~2,000 crossing levels, k 40 and 120): round 1 and round 2
-        # peak at 3.7-3.9 copies of [Y X], a CG step without level space at 2.5-2.7; the
-        # default path's round 1 at 4.3. The 2 more copies this added since plan C began
-        # refused fpp cbin's monthly-bin fit (259 regressors: 26.6 GB vs 19.9 on the default
-        # path, workers 24 GB; 2026-12-04)
-        return worker_gb(rows, n_cols, m, plan.k_x, 0) + iterate_level_gb(plan, rows)
+        # the regressor block as on the sparse path, plus the arrays over every crossing level
+        return worker_gb(rows, n_cols, m, plan.k_x, 0, path=path) + iterate_level_gb(plan, rows)
     levels = sum(L for *_, L in plan.global_fes) if plan.sparse_global else 0
-    return worker_gb(rows, n_cols, m, plan.k_x, plan.n_dummy, levels)
+    return worker_gb(rows, n_cols, m, plan.k_x, plan.n_dummy, levels, path=path)
 
 
 def iterate_level_gb(plan: Plan, rows: int) -> float:
@@ -436,14 +467,18 @@ def durable_held_fraction(plan: Plan, P: int, c: int, executor) -> float:
     return min(f, 0.5)
 
 
-def worker_gb(rows: int, n_cols: int, m: int, k_x: int, n_dummy: int, sparse_levels: int = 0) -> float:
+def worker_gb(
+    rows: int, n_cols: int, m: int, k_x: int, n_dummy: int, sparse_levels: int = 0, path: str | None = None
+) -> float:
     """estimate_worker_gb from counts alone (the planner has no Plan): `m` outcomes and
     endogenous regressors, `k_x` regressor-block columns, `n_dummy` crossing-FE dummies,
-    and `sparse_levels` the crossing FEs' levels on the sparse path (0 = dense path)."""
+    `sparse_levels` the crossing FEs' levels on the sparse path (0 = dense path), and `path`
+    the row of WORKER_COPIES (default: "sparse" with sparse_levels, else "dense")."""
     dense = m + k_x + (0 if sparse_levels else n_dummy)
+    copies, fixed = WORKER_COPIES[path or ("sparse" if sparse_levels else "dense")]
     gb = 1.5  # worker process, Dask, libraries
     gb += rows * n_cols * 8 * 1.5 / 1e9  # Parquet read and filtered copy
-    gb += rows * dense * 8 * 4 / 1e9  # design, demeaned copy, products
+    gb += rows * dense * 8 * copies / 1e9 + fixed  # [Y Z], its demeaned copy, the kernels' blocks
     if sparse_levels:
         from .worker import SPARSE_GRAM_LEVELS
 

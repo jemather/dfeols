@@ -46,7 +46,7 @@ import polars as pl
 from numba import njit
 
 from .crossing import FAN_IN, sorted_unique
-from .demean import demean, densify, drop_singletons, weighted_ss
+from .demean import col_blocks, demean, densify, drop_singletons, weighted_ss
 from .formula import Formula, Term
 from .linalg import shard_centered_ss, weighted_cross
 from .rowhash import rowset
@@ -822,29 +822,41 @@ def _round1_sparse(
     t = time.perf_counter()
     n = df.height
     Y = _outcome_block(plan, df, n)
-    cols = []
-    for term in (*f.terms, *f.instruments):
-        cols.extend(_term_columns(term, df, plan.cat_levels))
-    X = np.column_stack(cols) if cols else np.zeros((n, 0))
+    m = Y.shape[1]
+    # [Y X] written once, in place, and demeaned with overwrite_x, as _round1_dense: the list
+    # of columns, their stack, its copy next to Y, the scaled copy and X * w made this path
+    # hold 6 copies of [Y X] where the dense path holds 3 (2026-12-25)
+    terms = (*f.terms, *f.instruments)
+    kx = len(term_names(terms, plan.cat_levels))
+    YX0 = np.empty((n, m + kx))
+    YX0[:, :m] = Y
+    j = m
+    for term in terms:
+        for c in _term_columns(term, df, plan.cat_levels):
+            YX0[:, j] = c
+            j += 1
+    if j != m + kx:
+        raise RuntimeError(f"round 1 built {j - m} regressor columns, expected {kx}")
     Dm, gcodes = _global_matrix(df, plan, n)
     T["build"] = time.perf_counter() - t
     if raw is not None:
-        raw["s1"], raw["s2"] = w @ X, w @ (X * X)
+        X = YX0[:, m:]
+        raw["s1"], raw["s2"] = w @ X, weighted_ss(X, w)
         raw["m2"] = shard_centered_ss(w, X, raw["s1"])  # merge_centered: the stable scale
+        del X
 
     t = time.perf_counter()
-    m = Y.shape[1]
     converged = True
+    YX = YX0
     if n:
-        YX0 = np.hstack([Y, X])
+        keep0 = bool(warm_save and plan.glm_warm)  # _warm_save needs the columns as built
         YX, converged = demean(
             _warm_start(plan, shard_id, df, YX0), local_codes, w, plan.fe_tol, plan.fe_maxiter, plan.fe_method,
-            info=T.setdefault("_check", {}), x_ref=YX0,
+            info=T.setdefault("_check", {}), x_ref=YX0, overwrite_x=not keep0,
         )
         if warm_save:
             _warm_save(plan, shard_id, df, YX0, YX)
-    else:
-        YX = np.zeros((0, m + X.shape[1]))
+    del YX0
     Yt, Xt = YX[:, :m], YX[:, m:]
     T["demean"] = time.perf_counter() - t
 
@@ -852,9 +864,12 @@ def _round1_sparse(
     k = Xt.shape[1]
     offs, zpos, P = _global_layout(plan)
     k_tot = k + plan.n_dummy
-    Xw, Yw = Xt * w[:, None], Yt * w[:, None]
-    DX = Dm.T @ Xw  # P x k
-    DY = Dm.T @ Yw  # P x m
+    DmT = Dm.T.tocsr()
+    DX = np.empty((P, k))  # D'W X~, by column blocks: X~ * w is never whole
+    for J in col_blocks(n, k):
+        DX[:, J] = DmT @ (Xt[:, J] * w[:, None])
+    DY = DmT @ (Yt * w[:, None])  # P x m
+    XtX, XtY = weighted_cross(Xt, w, Yt)
     if plan.crossing_iterate:
         # no dummy block: the coordinator solves D~'W D~ G = D'W [X~ Y~] by CG. With
         # plan.level_nnz the shard also returns its part of A = D~'W D~ (crossing.LevelGram):
@@ -938,7 +953,7 @@ def _round1_sparse(
             else:
                 aux["xtab"] = shard_xtab(gcodes, w, int(offs[1]), P)
         T["crossprod"] = time.perf_counter() - t
-        return Y, Yt, Xt, Xw.T @ Xt, Xw.T @ Yt, (local_codes, Dm), converged, aux
+        return Y, Yt, Xt, XtX, XtY, (local_codes, Dm), converged, aux
     sparse_out = P > SPARSE_GRAM_LEVELS
     DD = _dummy_gram(plan, local_codes, w, Dm, gcodes, P, sparse_out)
     sel = np.flatnonzero(zpos >= 0)
@@ -957,21 +972,21 @@ def _round1_sparse(
         # the dummy block is sparse. Dummies follow the k regressors in Z (zp = k, k+1, ...)
         DXs = sp.csr_matrix(DX[sel])
         ZtZ = sp.bmat(
-            [[sp.csr_matrix(Xw.T @ Xt), DXs.T], [DXs, sp.csr_matrix(DD)[sel][:, sel]]], format="coo"
+            [[sp.csr_matrix(XtX), DXs.T], [DXs, sp.csr_matrix(DD)[sel][:, sel]]], format="coo"
         )
         ZtZ.sum_duplicates()  # unique (row, col) pairs: the coordinator adds them in place
         ZtY = np.zeros((k_tot, m))
-        ZtY[:k] = Xw.T @ Yt
+        ZtY[:k] = XtY
         ZtY[zp] = DY[sel]
         T["crossprod"] = time.perf_counter() - t
         return Y, Yt, Xt, ZtZ, ZtY, (local_codes, Dm), converged, None
     ZtZ = np.zeros((k_tot, k_tot))
     ZtY = np.zeros((k_tot, m))
-    ZtZ[:k, :k] = Xw.T @ Xt
+    ZtZ[:k, :k] = XtX
     ZtZ[np.ix_(zp, zp)] = DD[np.ix_(sel, sel)]
     ZtZ[np.ix_(zp, np.arange(k))] = DX[sel]
     ZtZ[np.ix_(np.arange(k), zp)] = DX[sel].T
-    ZtY[:k] = Xw.T @ Yt
+    ZtY[:k] = XtY
     ZtY[zp] = DY[sel]
     T["crossprod"] = time.perf_counter() - t
     return Y, Yt, Xt, ZtZ, ZtY, (local_codes, Dm), converged, None
@@ -1316,8 +1331,12 @@ def shard_matvec(plan: Plan, shard_id: int, files: list[str], p: np.ndarray) -> 
     t_read = time.perf_counter() - t0
     U = _codes_matvec(G, np.ascontiguousarray(p[idx], dtype=np.float64))
     if local_codes and len(w):
-        U = demean(U, local_codes, w, plan.fe_tol, plan.fe_maxiter, plan.fe_method)[0]
-    S = _codes_rmatvec(G, np.ascontiguousarray(U * w[:, None]), len(idx))
+        U = demean(U, local_codes, w, plan.fe_tol, plan.fe_maxiter, plan.fe_method, overwrite_x=True)[0]
+    if U.flags.writeable and U.flags.c_contiguous:  # the step's own array: weighted in place
+        U *= w[:, None]
+    else:
+        U = np.ascontiguousarray(U * w[:, None])
+    S = _codes_rmatvec(G, U, len(idx))
     return {
         "shard": shard_id,
         "idx": idx,
@@ -1645,7 +1664,7 @@ def shard_round2(plan: Plan, shard_id: int, files: list[str], lin: dict) -> dict
             blocks += [g["G"], g["GH"]]
         B = np.hstack(blocks)
         if len(w):
-            V = demean(Dm @ B, local_codes, w, plan.fe_tol, plan.fe_maxiter, plan.fe_method)[0]
+            V = demean(Dm @ B, local_codes, w, plan.fe_tol, plan.fe_maxiter, plan.fe_method, overwrite_x=True)[0]
         else:
             V = np.zeros((0, B.shape[1]))
         o = 0
@@ -1658,7 +1677,12 @@ def shard_round2(plan: Plan, shard_id: int, files: list[str], lin: dict) -> dict
         X = _apply(Tm, g["H"])
         if prefix in dterms:
             E = E - dterms[prefix][0]
-            X = X - dterms[prefix][1]
+            D = dterms.pop(prefix)[1]  # X - D~ GH into D~ GH's own columns (V's): no third copy
+            if D.flags.writeable:
+                np.subtract(X, D, out=D)
+                X = D
+            else:
+                X = X - D
         if prefix == "" and plan.predict_dir:
             t_p = time.perf_counter()
             out["predicted"] = _write_prediction(plan, shard_id, files, g, E)

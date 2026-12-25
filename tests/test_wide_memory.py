@@ -26,6 +26,7 @@ def ds(tmp_path_factory):
     n = 60_000
     d = {"c": rng.integers(0, LEVELS, n), "s": rng.integers(0, 300, n), "t": rng.integers(0, 40, n)}
     d["g"] = d["s"] % 2
+    d["v"] = rng.normal(size=n)
     for v in XS:
         d[v] = rng.normal(size=n)
     d["y"] = d["x0"] * (1 + d["c"]) + rng.normal(size=n)
@@ -33,7 +34,7 @@ def ds(tmp_path_factory):
         pl.DataFrame(d),
         shard_dir=tmp_path_factory.mktemp("wide"),
         partition="g",
-        fixed_effects=["c^s", "g^t"],
+        fixed_effects=["c^s", "g^t", "t"],
         clusters=["s"],
         target_rows=n,
     )
@@ -72,6 +73,49 @@ def test_rounds_within_the_estimate(ds, tmp_path, monkeypatch, method):
         assert peak < 3.5 * copy, f"{name}: {peak / copy:.1f} copies of [Y Z]"
 
 
+# The other paths, measured whole at 300,000 rows x 200 columns before they worked in blocks
+# (2026-12-25, the data project's docs/worker_memory_paths.md): one FE 3.1 copies, the sparse
+# crossing-FE path and plan C 6.1 (a CG step 4.1), fe[x] with a second FE 10.1
+OTHER_PATHS = {
+    "one FE": ("g^t", {}),
+    "slope, one FE": ("c^s[v]", {}),
+    "slopes, two FEs": ("c^s[v] + g^t", {}),
+    "sparse": ("c^s + t", {"crossing_fe": "sparse"}),
+    "plan C": ("c^s + t", {"crossing_fe": "iterate"}),
+    "plan C, CG steps": ("c^s + t", {"crossing_fe": "iterate", "level_space_gb": 0}),
+}
+
+
+@pytest.mark.parametrize("path", list(OTHER_PATHS))
+def test_other_paths_within_the_estimate(ds, tmp_path, monkeypatch, path):
+    monkeypatch.setattr(dm, "BLOCK_BYTES", 2e6)
+    peaks = {}
+
+    def traced(name):
+        fn = getattr(est, name)
+
+        def run(*a, **kw):
+            tracemalloc.start()
+            try:
+                return fn(*a, **kw)
+            finally:
+                peaks[name] = max(peaks.get(name, 0), tracemalloc.get_traced_memory()[1])
+                tracemalloc.stop()
+
+        monkeypatch.setattr(est, name, run)
+
+    for name in ("shard_round1", "shard_round2", "shard_matvec"):
+        traced(name)
+    fes, kw = OTHER_PATHS[path]
+    fml = "y ~ " + " + ".join(f"{v}:i(c)" for v in XS) + " | " + fes
+    dfeols.fit(ds, fml, cluster="s", record=False, cache=False, workdir=str(tmp_path / "w"), **kw)
+    assert ("shard_matvec" in peaks) == (path == "plan C, CG steps")
+    rows = max(s["rows"] for s in ds.shards)
+    copy = rows * (1 + LEVELS * SLOPES) * 8
+    for name, peak in peaks.items():
+        assert peak < 3.5 * copy, f"{name}: {peak / copy:.1f} copies of [Y Z]"
+
+
 def test_blocks_do_not_change_the_results(ds, tmp_path, monkeypatch):
     a = _fit(ds, tmp_path, "whole")
     monkeypatch.setattr(dm, "BLOCK_BYTES", 1e5)  # a few rows, and one column, at a time
@@ -81,3 +125,34 @@ def test_blocks_do_not_change_the_results(ds, tmp_path, monkeypatch):
         np.testing.assert_allclose(b.vcov(type=v), a.vcov(type=v), rtol=1e-9, atol=1e-15)
     truth = 1 + np.arange(LEVELS)  # x0's slope for each level of c
     np.testing.assert_allclose(a.coef()[:LEVELS], truth, atol=0.1)
+
+
+def test_the_estimate_is_per_path(ds, monkeypatch):
+    """estimate_worker_gb counts each path's own copies of [Y Z] (estimate.WORKER_COPIES)."""
+    from dataclasses import replace
+
+    rows, n_cols, k = 2_000_000, len(ds.columns), LEVELS * SLOPES
+    base = 1.5 + rows * n_cols * 12 / 1e9
+    copy = rows * (1 + k) * 8 / 1e9
+    plans = {
+        "dense": dfeols.build_plan(ds, FML),
+        "sparse": dfeols.build_plan(ds, FML.replace("g^t", "t"), crossing_fe="sparse"),
+        "plan C": dfeols.build_plan(ds, FML.replace("g^t", "t"), crossing_fe="iterate"),
+    }
+    assert [est.worker_path(p) for p in plans.values()] == ["dense", "sparse", "sparse"]
+    c, fixed = est.WORKER_COPIES["dense"]
+    assert est.estimate_worker_gb(plans["dense"], rows, n_cols) == pytest.approx(base + c * copy + fixed)
+    c, fixed = est.WORKER_COPIES["sparse"]
+    got = est.estimate_worker_gb(plans["plan C"], rows, n_cols)
+    assert got == pytest.approx(base + c * copy + fixed + est.iterate_level_gb(plans["plan C"], rows))
+    assert est.estimate_worker_gb(plans["sparse"], rows, n_cols) >= base + c * copy + fixed
+    glm = replace(plans["dense"], glm_warm=("a", "b"))  # an IRLS step of fit_glm
+    assert est.worker_path(glm) == "glm"
+    c, fixed = est.WORKER_COPIES["glm"]
+    assert est.estimate_worker_gb(glm, rows, n_cols) == pytest.approx(base + c * copy + fixed)
+    monkeypatch.setenv("DFEOLS_DEMEAN", "pyfixest")
+    assert est.worker_path(plans["dense"]) == "dense"  # pyfixest's compiled core
+    monkeypatch.setattr(dm, "_pf_demean", None)
+    assert est.worker_path(plans["dense"]) == "numpy"
+    # the planner's counts give the same figure
+    assert est.worker_gb(rows, n_cols, 1, k, 0) == pytest.approx(base + 3.1 * copy + 0.5)

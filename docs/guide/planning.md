@@ -13,6 +13,55 @@ worker and coordinator memory, checked against the profile. It recommends a
 key (`prep(partition="auto", formula=...)` takes it), and `fit(cells=True)`
 where the data compress.
 
+## Worker memory
+
+Under Slurm every job states its memory, and a worker that passes it is killed. dfeols
+estimates a worker's peak before anything runs, from the fit's path and the largest shard, and
+`plan` reports it for each candidate key. `fit` logs the same figure (`memory: ~X GB a
+worker`), refuses a fit whose largest shard would pass 95% of the profile's `[worker] memory`
+(where Dask kills a worker) and warns past 80%. Each task asks its worker for the estimate
+times 1.25, so a worker runs as many shards at once as fit.
+
+The estimate for a shard of `rows` rows is
+
+```
+1.5 GB                                   the worker process
++ rows × columns read × 8 × 1.5          the Parquet read and the filtered frame
++ rows × dense columns × 8 × copies      [Y Z] and what the path holds beside it
++ fixed                                  the kernels' working blocks
+```
+
+where the dense columns are the outcomes, the endogenous regressors and the regressor columns
+as built (`x:i(c)` counts one per level; crossing FEs count only when they are dense dummies).
+`copies` and `fixed` depend on the path:
+
+| Path | Copies | Fixed |
+|---|---|---|
+| FEs nested in the shards (any `fe_method`), varying slopes, IV, no FE, crossing FEs as dense dummies | 3.1 | 0.5 GB |
+| Crossing FEs as per-level sums (`crossing_fe="sparse"`) and by conjugate gradient (`"iterate"`) | 3.2 | 1.0 GB, plus the level arrays |
+| A step of `fit_glm` | 5.2 | 1.0 GB |
+| `fit(cells=True)` | its own formula: the key and regressor columns and one row of sums per cell | |
+
+The figures are measured, not derived: each path was run alone on shards of 300,000 and
+600,000 rows with 200 regressors, and the peak of its arrays split into the part that grows
+with the shard and the part that does not. The kernels work on 256 MB of columns or rows at a
+time, so most paths hold [Y Z], its demeaned copy and a few blocks: 2.0-2.1 copies plus
+0.3-0.8 GB. Round 2 holds a third copy where it reads the demeaned arrays from the disk cache
+or subtracts the crossing FEs' terms. A `fit_glm` step keeps the warm start and the offsets it
+saves for the next iteration. The table rounds these up.
+
+To size a job: take the largest shard from `dfeols plan` (or `dfeols info <shard_dir>`),
+and choose `target_rows` so the estimate is under 80% of the worker memory you can request.
+A design with many built columns is where this matters: 2.6M rows × 360 regressors is
+7.6 GB a copy, about 26 GB a worker.
+
+Limits: the process and read terms were calibrated on OSCER on narrow designs and are on the
+generous side; the level arrays of a crossing FE with thousands of levels that nearly every
+group touches can exceed their term; with `DFEOLS_DEMEAN=pyfixest` and no compiled pyfixest
+core the fallback demeaner holds 9 copies, which the estimate then counts.
+
+## Wall time
+
 It also estimates **wall time**. Every `fit` appends its path, size, passes,
 seconds and workers to `<scratch>/timings/fits.jsonl`, and the report gives
 each key a range from earlier runs: with a dozen or more (one on the key's path), a regression

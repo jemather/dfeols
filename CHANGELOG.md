@@ -7,7 +7,24 @@ break the API).
 
 ## [Unreleased]
 
+### Changed
+
+- The worker memory estimate is per fit path (`estimate.WORKER_COPIES`; "Worker memory" in the
+  planning guide). It was 4 copies of the outcome and regressor columns on every path; measured
+  path by path, FEs nested in the shards, IV, slopes and dense dummies now count 3.1 copies +
+  0.5 GB, crossing FEs as per-level sums or by conjugate gradient 3.2 + 1.0 GB, and a `fit_glm`
+  step 5.2 + 1.0 GB. Fits on the first group are estimated lower than before (fewer refusals of
+  fits that run); `fit_glm` steps higher. `dfeols plan` uses the same figures and now counts
+  the conjugate-gradient path's arrays over the crossing levels.
+
 ### Fixed
+
+- Worker memory on the paths that still held whole-matrix temporaries: crossing FEs as
+  per-level sums and by conjugate gradient held 6 copies of the outcome and regressor columns
+  in rounds 1 and 2 (now 2.1 and 3.1, plus 0.5 GB of blocks), a conjugate-gradient step 4 (now
+  2), `fe[x]` with a second FE 10 and with one FE 4 (now 2.1 and 2.0), one FE 3.1 flat (now
+  2.0 + 0.5 GB). Results are unchanged; with slopes each block of columns now stops iterating
+  on its own.
 
 - `did2s` (and `did_imputation`) with three or more first-stage FEs: a row whose levels all
   have untreated rows, in one component of the stage-1 FE graph, can still have an FE sum stage
