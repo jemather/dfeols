@@ -9,6 +9,14 @@ break the API).
 
 ### Changed
 
+- Worker jobs are named after the job that starts them: `<coordinator job name>-worker` (for
+  example `taxi2009-worker`, or `dfeols-session-main-worker` for a session) instead of
+  `dfeols-worker` for every run, so `squeue` and `sacct` show which run a worker belongs to.
+  On SLURM the worker log files take the same name (`<name>-worker-<worker job id>.err`, still
+  in `<scratch>/logs/<coordinator job id>/`). Outside a batch job the name stays
+  `dfeols-worker`. Scripts that select workers by the exact name need `*-worker` instead
+  (`cluster.worker_job_name`).
+
 - The worker memory estimate is per fit path (`estimate.WORKER_COPIES`; "Worker memory" in the
   planning guide). It was 4 copies of the outcome and regressor columns on every path; measured
   path by path, FEs nested in the shards, IV, slopes and dense dummies now count 3.1 copies +

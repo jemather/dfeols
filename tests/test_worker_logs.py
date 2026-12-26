@@ -4,7 +4,7 @@ import re
 from dataclasses import replace
 
 import dfeols
-from dfeols.cluster import make_cluster, worker_log_tag
+from dfeols.cluster import make_cluster, worker_job_name, worker_log_tag
 
 
 def test_tag_is_coordinator_job_id(monkeypatch):
@@ -20,6 +20,7 @@ def test_tag_is_coordinator_job_id(monkeypatch):
 def test_slurm_job_script_logs_under_job_id(monkeypatch, tmp_path):
     monkeypatch.setenv("DFEOLS_CONFIG", str(tmp_path / "none.toml"))
     monkeypatch.setenv("SLURM_JOB_ID", "35851711")
+    monkeypatch.delenv("SLURM_JOB_NAME", raising=False)
     p = replace(dfeols.profile("local", scratch=str(tmp_path)), scheduler="slurm", interface=None)
     cl = make_cluster(p)
     try:
@@ -29,6 +30,39 @@ def test_slurm_job_script_logs_under_job_id(monkeypatch, tmp_path):
     ld = tmp_path / "logs" / "35851711"
     assert ld.is_dir()
     assert f"{ld}/dfeols-worker-%J.out" in script or f"{ld}/dfeols-worker-%j.out" in script, script
+
+
+def test_worker_jobs_take_the_coordinator_job_name(monkeypatch, tmp_path):
+    """Workers are named <coordinator job name>-worker (they were all dfeols-worker, so one
+    run's workers could not be told from another's in squeue or sacct)."""
+    names = ("SLURM_JOB_NAME", "PBS_JOBNAME", "JOB_NAME", "LSB_JOBNAME")
+    for k in ("SLURM_JOB_ID", "PBS_JOBID", "JOB_ID", "LSB_JOBID") + names:
+        monkeypatch.delenv(k, raising=False)
+    assert worker_job_name() == "dfeols-worker"
+    monkeypatch.setenv("SLURM_JOB_NAME", "taxi2009")  # a name without a job: not a batch job
+    assert worker_job_name() == "dfeols-worker"
+    monkeypatch.setenv("SLURM_JOB_ID", "35851711")
+    assert worker_job_name() == "taxi2009-worker"
+    monkeypatch.setenv("SLURM_JOB_NAME", "dfeols-session-fpp_main")
+    assert worker_job_name() == "dfeols-session-fpp_main-worker"
+    monkeypatch.setenv("SLURM_JOB_NAME", "my run (2)")
+    assert worker_job_name() == "my_run_2-worker"
+    monkeypatch.setenv("SLURM_JOB_NAME", "byz-worker")  # a coordinator inside a worker job
+    assert worker_job_name() == "byz-worker"
+    monkeypatch.delenv("SLURM_JOB_NAME")
+    monkeypatch.setenv("PBS_JOBNAME", "h_l3")
+    assert worker_job_name() == "h_l3-worker"
+
+    monkeypatch.setenv("SLURM_JOB_NAME", "taxi2009")
+    monkeypatch.setenv("DFEOLS_CONFIG", str(tmp_path / "none.toml"))
+    p = replace(dfeols.profile("local", scratch=str(tmp_path)), scheduler="slurm", interface=None)
+    cl = make_cluster(p)
+    try:
+        script = cl.job_script()
+    finally:
+        cl.close()
+    assert "#SBATCH -J taxi2009-worker\n" in script, script
+    assert f"{tmp_path}/logs/35851711/taxi2009-worker-%J.err" in script, script
 
 
 def test_explicit_log_directory_kept(monkeypatch, tmp_path):

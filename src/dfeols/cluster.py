@@ -332,6 +332,18 @@ def worker_log_tag() -> str:
     return f"local-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
 
 
+def worker_job_name() -> str:
+    """Scheduler job name for this coordinator's worker jobs: `<coordinator job name>-worker`,
+    so `squeue`, `sacct` and the worker log files (`<name>-<worker job id>.out/.err` on SLURM)
+    show which run each worker belongs to. `dfeols-worker` outside a batch job, or when the
+    scheduler gives no name. Characters outside [A-Za-z0-9._-] become `_`."""
+    for k in ("SLURM_JOB_NAME", "PBS_JOBNAME", "JOB_NAME", "LSB_JOBNAME"):
+        name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.environ.get(k, "")).strip("_")
+        if name and _job_id():
+            return name if name.endswith("-worker") else f"{name}-worker"
+    return "dfeols-worker"
+
+
 def retire_spread_seconds(life: float, minutes: float | None = None) -> int:
     """Half-width of the window workers retire in (Dask's --lifetime-stagger): `minutes` if
     given, else 10% of the lifetime, at least 5 min; never more than a quarter of it."""
@@ -405,7 +417,7 @@ def make_cluster(p: Profile, log_directory: str | None = None):
     kw["death_timeout"] = max(int(60 * float(w.get("start_minutes", 10))), 60)
     cls = getattr(dask_jobqueue, _CLASSES[p.scheduler])
     cl = cls(
-        job_name="dfeols-worker",
+        job_name=worker_job_name(),
         local_directory=w.get("local_directory") or "${TMPDIR:-/tmp}",
         job_script_prologue=list(p.prologue)
         + _env_lines(p, w["cores"], w["memory"], worker=True)
