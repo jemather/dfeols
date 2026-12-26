@@ -757,11 +757,14 @@ def _dummy_gram(plan: Plan, local_codes, w, Dm, gcodes, P: int, sparse_out: bool
     return DWD - (C.T @ sp.diags(1.0 / WA) @ C).toarray()
 
 
+_WARM_BLOCK = 16  # columns at a time in the warm start and save
+
+
 def _warm_path(folder: str, shard_id: int) -> Path:
     return Path(folder) / f"warm-{shard_id:05d}.npz"
 
 
-def _warm_start(plan: Plan, shard_id: int | None, df, M: np.ndarray) -> np.ndarray:
+def _warm_start(plan: Plan, shard_id: int | None, df, M: np.ndarray) -> tuple[np.ndarray, bool]:
     """IRLS warm start for the local demeaning: M minus the previous iteration's FE part of
     each column (o = M_prev - M~_prev, saved by _warm_save), matched on raw row position.
 
@@ -770,22 +773,28 @@ def _warm_start(plan: Plan, shard_id: int | None, df, M: np.ndarray) -> np.ndarr
     exactly (to fe_tol): only the alternating projections' starting point moves, close to
     the answer once IRLS settles. fixest's fepois and ppmlhdfe do the same; without it a
     Poisson fit with three high-dimensional FEs restarted every iteration from scratch and
-    hit fe_maxiter as the weights spread (D13 BYZ R0, 2026-11-23)."""
+    hit fe_maxiter as the weights spread (D13 BYZ R0, 2026-11-23).
+
+    Returns (the start, whether it is a new array): a new one is the caller's to overwrite
+    (demean's overwrite_x), M itself is not."""
     if not plan.glm_warm or shard_id is None or "__row" not in df.columns or not len(M):
-        return M
+        return M, False
     path = _warm_path(plan.glm_warm[0], shard_id)
     if not path.exists():
-        return M
+        return M, False
     with np.load(path) as d:
         rows, off = d["rows"], d["off"]
     if off.ndim != 2 or off.shape[1] != M.shape[1] or not len(rows):
-        return M
+        return M, False
     cur = df["__row"].to_numpy().astype(np.int64)
     i = np.minimum(np.searchsorted(rows, cur), len(rows) - 1)
     ok = rows[i] == cur
     out = np.array(M, dtype=np.float64, copy=True)
-    out[ok] -= off[i[ok]]
-    return out
+    ii, rr = np.flatnonzero(ok), i[ok]
+    for j0 in range(0, out.shape[1], _WARM_BLOCK):  # by column blocks: off[i] is never whole
+        j1 = min(j0 + _WARM_BLOCK, out.shape[1])
+        out[ii, j0:j1] -= off[rr, j0:j1]
+    return out, True
 
 
 def _warm_save(plan: Plan, shard_id: int | None, df, M: np.ndarray, Mt: np.ndarray) -> None:
@@ -796,8 +805,13 @@ def _warm_save(plan: Plan, shard_id: int | None, df, M: np.ndarray, Mt: np.ndarr
     order = np.argsort(rows, kind="stable")
     path = _warm_path(plan.glm_warm[1], shard_id)
     tmp = path.with_name(path.name + ".tmp")
+    M = np.asarray(M, np.float64)
+    off = np.empty(M.shape)  # (M - M~)[order], by column blocks: one copy, not two
+    for j0 in range(0, M.shape[1], _WARM_BLOCK):
+        j1 = min(j0 + _WARM_BLOCK, M.shape[1])
+        np.subtract(M[order, j0:j1], Mt[order, j0:j1], out=off[:, j0:j1])
     with open(tmp, "wb") as fh:
-        np.savez(fh, rows=rows[order], off=(np.asarray(M, np.float64) - Mt)[order])
+        np.savez(fh, rows=rows[order], off=off)
     os.replace(tmp, path)
 
 
@@ -850,10 +864,12 @@ def _round1_sparse(
     YX = YX0
     if n:
         keep0 = bool(warm_save and plan.glm_warm)  # _warm_save needs the columns as built
+        start, fresh = _warm_start(plan, shard_id, df, YX0)  # fresh: a copy demean may use up
         YX, converged = demean(
-            _warm_start(plan, shard_id, df, YX0), local_codes, w, plan.fe_tol, plan.fe_maxiter, plan.fe_method,
-            info=T.setdefault("_check", {}), x_ref=YX0, overwrite_x=not keep0,
+            start, local_codes, w, plan.fe_tol, plan.fe_maxiter, plan.fe_method,
+            info=T.setdefault("_check", {}), x_ref=YX0, overwrite_x=fresh or not keep0,
         )
+        del start
         if warm_save:
             _warm_save(plan, shard_id, df, YX0, YX)
     del YX0
@@ -1134,8 +1150,9 @@ def _round1_dense(
     converged = True
     if local_codes and n:
         keep0 = bool(warm_save and plan.glm_warm)  # _warm_save needs the columns as built
+        start, fresh = _warm_start(plan, shard_id, df, YZ0)  # fresh: a copy demean may use up
         YZ, converged = demean(
-            _warm_start(plan, shard_id, df, YZ0),
+            start,
             local_codes,
             w,
             plan.fe_tol,
@@ -1145,8 +1162,9 @@ def _round1_dense(
             intercept=plan.local_intercept,
             info=T.setdefault("_check", {}),
             x_ref=YZ0,
-            overwrite_x=not keep0,
+            overwrite_x=fresh or not keep0,
         )
+        del start
         if warm_save:
             _warm_save(plan, shard_id, df, YZ0, YZ)
     del YZ0

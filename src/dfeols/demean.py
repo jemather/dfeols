@@ -337,18 +337,21 @@ RETRY_FACTOR = 1e-3
 RETRY_FLOOR = 1e-15
 
 
-def accuracy_check(r, v, dense, w, slopes=None, intercept=None) -> np.ndarray:
+def accuracy_check(r, v, dense, w, slopes=None, intercept=None, vnorm=None) -> np.ndarray:
     """fereg's check for each column of r (the demeaned v): the largest, over every level of
     every FE, of |sum_g w r| / sqrt(sum_g w) / s, s = max(||v||_W, ||r||_W) per column. For a
     FE with slopes, also the slope moments sum_g w r S_j, scaled by sqrt(sum_g w S_j^2). Returns
-    an (n_fe, k) array; 0 for an all-zero column."""
+    an (n_fe, k) array; 0 for an all-zero column. v enters only through ||v||_W: `vnorm` gives
+    it instead (v may then be None), so a caller need not keep v."""
     r = r[:, None] if r.ndim == 1 else r
-    v = v[:, None] if v.ndim == 1 else v
     k = r.shape[1]
     out = np.zeros((len(dense), k))
     if not len(r) or not k:
         return out
-    s = np.maximum(np.sqrt(weighted_ss(v, w)), np.sqrt(weighted_ss(r, w)))
+    if vnorm is None:
+        v = v[:, None] if v.ndim == 1 else v
+        vnorm = np.sqrt(weighted_ss(v, w))
+    s = np.maximum(np.asarray(vnorm, dtype=np.float64), np.sqrt(weighted_ss(r, w)))
     s = np.where(s > 0, s, 1.0)
     for q, (g, ng) in enumerate(dense):
         g = g.astype(np.int64)
@@ -383,7 +386,8 @@ PCG_MARGIN = 1e-2
 
 
 def schur_pcg(
-    x, dense, w, tol: float = 1e-10, maxiter: int = PCG_MAXITER, info: dict | None = None, ref=None
+    x, dense, w, tol: float = 1e-10, maxiter: int = PCG_MAXITER, info: dict | None = None, ref=None,
+    ref_norm=None,
 ):
     """Residuals of the columns of x on two or more FEs (dense: (codes, levels) pairs) by the
     fereg paper's route (Schmieder 2026, section 5.4): eliminate the FE with the most levels
@@ -409,7 +413,8 @@ def schur_pcg(
     is converged at once under it, as with the earlier rounding scale.
 
     `ref` (same shape as x): the columns x stands in for when x is a warm start (ref minus a
-    previous FE part, so x~ = ref~): ||v||_W is taken on ref.
+    previous FE part, so x~ = ref~): ||v||_W is taken on ref. `ref_norm` gives those norms
+    (one per column) instead, so the caller need not keep ref.
 
     Returns (x~, converged); `info` receives steps, the final relative residual and setup time.
     """
@@ -469,9 +474,12 @@ def schur_pcg(
     R = np.empty((P, k))
     for J in col_blocks(n, k):
         R[:, J] = DrTw @ Qa(np.ascontiguousarray(X[:, J]))
-    Ref = X if ref is None else np.asarray(ref, dtype=np.float64)
-    Ref = Ref[:, None] if Ref.ndim == 1 else Ref
-    vnorm = np.sqrt(np.clip(weighted_ss(Ref, w), 0.0, None))
+    if ref_norm is not None:
+        vnorm = np.asarray(ref_norm, dtype=np.float64).reshape(-1)
+    else:
+        Ref = X if ref is None else np.asarray(ref, dtype=np.float64)
+        Ref = Ref[:, None] if Ref.ndim == 1 else Ref
+        vnorm = np.sqrt(np.clip(weighted_ss(Ref, w), 0.0, None))
     vnorm = np.where(vnorm > 0, vnorm, 1.0)
     isq = 1.0 / np.sqrt(np.where(Nr > 0, Nr, 1.0))
 
@@ -544,16 +552,18 @@ def demean(
         R = R[:, None] if R.ndim == 1 else R
         if R.shape != X.shape:
             raise ValueError(f"x_ref has shape {R.shape}, x {X.shape}")
-    scale = np.sqrt(weighted_ss(R, ww) / sw) if sw > 0 else np.ones(X.shape[1])
+    rn = np.sqrt(np.clip(weighted_ss(R, ww), 0.0, None))  # ||x_ref||_W: all the reference adds
+    del R
+    scale = rn / np.sqrt(sw) if sw > 0 else np.ones(X.shape[1])
     scale = np.where(np.isfinite(scale) & (scale > 0), scale, 1.0)
     if overwrite_x and X.flags.writeable:
         X /= scale
         Xs = X
     else:
         Xs = X / scale
-    Rs = Xs if x_ref is None else R / scale
-    ref = None if x_ref is None else Rs
-    out, ok = _demean_core(Xs, fe_codes, ww, tol, maxiter, method, slopes, intercept, ref=ref)
+    vn = rn / scale  # the scaled reference's norms (sqrt(sum w) for a nonzero column); no copy of it
+    ref = None if x_ref is None else vn
+    out, ok = _demean_core(Xs, fe_codes, ww, tol, maxiter, method, slopes, intercept, ref_norm=ref)
     out = np.asarray(out, dtype=np.float64)
     out = out[:, None] if out.ndim == 1 else out
     has_slopes = slopes is not None and any(S is not None for S in slopes)
@@ -561,7 +571,7 @@ def demean(
     lim = max(CHECK_TOL, tol)
     if len(fe_codes) >= 2 or has_slopes:
         dense = [densify(c) for c in fe_codes]
-        chk = accuracy_check(out, Rs, dense, ww, slopes, intercept)
+        chk = accuracy_check(out, None, dense, ww, slopes, intercept, vnorm=vn)
         bad = np.flatnonzero(chk.max(0) > lim)
         if len(bad):
             retried = len(bad)
@@ -570,9 +580,9 @@ def demean(
             if method in ("auto", "exact"):  # the retry follows DFEOLS_DEMEAN, as "auto" does
                 m2 = "pcg" if os.environ.get("DFEOLS_DEMEAN", "pcg") == "pcg" else "iterate"
             o2, _ = _demean_core(Xs[:, bad], fe_codes, ww, t2, maxiter, m2, slopes, intercept,
-                                 ref=None if ref is None else ref[:, bad])
+                                 ref_norm=None if ref is None else ref[bad])
             o2 = np.asarray(o2, dtype=np.float64).reshape(len(Xs), len(bad))
-            c2 = accuracy_check(o2, Rs[:, bad], dense, ww, slopes, intercept)
+            c2 = accuracy_check(o2, None, dense, ww, slopes, intercept, vnorm=vn[bad])
             better = c2.max(0) < chk[:, bad].max(0)
             out[:, bad[better]] = o2[:, better]
             chk[:, bad[better]] = c2[:, better]
@@ -598,7 +608,7 @@ def _demean_core(
     method: str = "auto",
     slopes: list | None = None,
     intercept: list[bool] | None = None,
-    ref: np.ndarray | None = None,
+    ref_norm: np.ndarray | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Demean the columns of x by the given FEs (unchecked; demean wraps it).
 
@@ -614,7 +624,8 @@ def _demean_core(
 
     `slopes` (one entry per FE: None, or an (n, s) array of its slope variables) and
     `intercept` (per FE; False for fe[[x]]) give FEs with varying slopes: demean_slopes.
-    `ref`: the un-warm columns for schur_pcg's stopping rule (see demean's x_ref).
+    `ref_norm`: the un-warm columns' weighted norms, for schur_pcg's stopping rule (see
+    demean's x_ref).
     """
     if not fe_codes:
         return x, True
@@ -637,7 +648,7 @@ def _demean_core(
             logging.getLogger("dfeols").debug("exact two-way demeaning: %s; using Schur PCG", e)
     env = os.environ.get("DFEOLS_DEMEAN", "pcg")
     if method == "pcg" or (method == "auto" and env == "pcg"):
-        out, ok = schur_pcg(x, dense, w, tol, min(maxiter, PCG_MAXITER), ref=ref)
+        out, ok = schur_pcg(x, dense, w, tol, min(maxiter, PCG_MAXITER), ref_norm=ref_norm)
         if ok:
             return out, True
         import logging

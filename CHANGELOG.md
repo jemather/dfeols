@@ -368,6 +368,15 @@ break the API).
   demean to the slow fallback and the check's retry (25-30 s per demean instead of 0.4 s).
   `crossing.pcg(keep_best=True)` returns each column's best iterate when it stops early;
   `schur_pcg` uses it.
+- A GLM step's round 1 held two more copies of [Y Z] than it needed: the warm start's
+  subtracted copy was copied again (demean could not overwrite it while the warm save needed
+  the built columns), and demean kept a scaled copy of `x_ref` though it uses only the
+  reference's per-column weighted norms. `_warm_start` now says whether it made a new array
+  (then demean may use it as working space), `demean` keeps `x_ref`'s norms only
+  (`accuracy_check(vnorm=)`, `schur_pcg(ref_norm=)`), and the warm save builds the sorted
+  offsets in one buffer by column blocks. Measured at 300k rows x 200 columns
+  (`scripts/measure_worker_paths.py`): round 1 6.65 -> 4.65 copies (two local FEs), 6.72 ->
+  4.72 (three); maxrss 3.83 -> 2.88 GB; results and time unchanged.
 
 - Iterated demeaning of FEs nested in the partition (three or more, two with `fe_method="iterate"`
   or a too-large Schur block, and varying slopes) stopped far too early on a column with a small
