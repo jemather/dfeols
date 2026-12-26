@@ -21,9 +21,9 @@ break the API).
   planning guide). It was 4 copies of the outcome and regressor columns on every path; measured
   path by path, FEs nested in the shards, IV, slopes and dense dummies now count 3.1 copies +
   0.5 GB, crossing FEs as per-level sums or by conjugate gradient 3.2 + 1.0 GB, and a `fit_glm`
-  step 5.2 + 1.0 GB. Fits on the first group are estimated lower than before (fewer refusals of
-  fits that run); `fit_glm` steps higher. `dfeols plan` uses the same figures and now counts
-  the conjugate-gradient path's arrays over the crossing levels.
+  step 3.2 + 1.0 GB (4.1 + 0.5 GB with crossing FEs as per-level sums or by conjugate gradient). Fits with large shards are estimated lower than before (fewer refusals of
+  fits that run). `dfeols plan` uses the same figures and now counts the conjugate-gradient
+  path's arrays over the crossing levels.
 
 ### Fixed
 

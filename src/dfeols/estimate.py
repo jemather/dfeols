@@ -380,7 +380,8 @@ def _build_text() -> str:
 WORKER_COPIES = {
     "dense": (3.1, 0.5),
     "sparse": (3.2, 1.0),
-    "glm": (5.2, 1.0),
+    "glm": (3.2, 1.0),
+    "glm_sparse": (4.1, 0.5),
     "numpy": (9.2, 0.5),
 }
 
@@ -392,9 +393,10 @@ def worker_path(plan: Plan) -> str:
 
         if _dm._pf_demean is None:
             return "numpy"
+    sparse = plan.sparse_global or plan.crossing_iterate
     if plan.glm_warm:
-        return "glm"
-    return "sparse" if plan.sparse_global or plan.crossing_iterate else "dense"
+        return "glm_sparse" if sparse else "glm"
+    return "sparse" if sparse else "dense"
 
 
 def estimate_worker_gb(plan: Plan, rows: int, n_cols: int, cells: bool = False) -> float:
