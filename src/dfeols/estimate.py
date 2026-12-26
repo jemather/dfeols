@@ -565,6 +565,21 @@ def _check_worker_memory(executor, label: str, rows: int, need_gb: float) -> Non
                     100 * WORKER_PAUSE_SHARE)
 
 
+def tasks_at_once(executor, need_gb: float) -> tuple[int, float] | None:
+    """(shard tasks a worker runs at once, its memory in GB) for tasks of `need_gb`, or None
+    when the executor does not place tasks by memory. Each task reserves its estimate times
+    DaskExecutor.MARGIN of the worker's MEMORY resource, so a 4-core 48 GB worker runs four
+    9.2 GB tasks together and one 20 GB task alone: the check above compares one task with
+    the worker because the others wait for what it reserves."""
+    have = getattr(executor, "worker_memory", None)
+    if not have or need_gb <= 0:
+        return None
+    n = max(int(have // (need_gb * 1e9 * getattr(executor, "MARGIN", 1.0))), 1)
+    prof = getattr(executor, "profile", None)
+    cores = (getattr(prof, "worker", None) or {}).get("cores") if prof is not None else None
+    return (min(n, int(cores)) if cores else n), have / 1e9
+
+
 # Above this many crossing-FE dummies the coordinator's dense solve gives way to conjugate
 # gradient (plan C). Was 30k (about 43 GB): EVE contracts market r1, 28,879 dummies, took 306 s
 # dense (588 s on OSCER) against 15 s by CG in 21 steps; at 5k the dense Gram is 0.2 GB and its
@@ -2222,7 +2237,10 @@ def fit(
 
     biggest = max(s["rows"] for s in ds.shards)
     need_gb = estimate_worker_gb(plan, biggest, len(ds.columns), cells=cells)
-    mem = [f"~{need_gb:.1f} GB a worker (largest shard {biggest:,} rows)"]
+    mem = [f"~{need_gb:.1f} GB a shard task (largest shard {biggest:,} rows)"]
+    together = tasks_at_once(executor, need_gb)
+    if together:  # workers place tasks by memory: say how many share one
+        mem.append(f"up to {together[0]} at once on a {together[1]:.1f} GB worker")
     if plan.crossing_iterate:
         mem.append(f"CG cache {plan.iter_cache_bytes / 1e9:.1f} GB a worker")
     if cache:

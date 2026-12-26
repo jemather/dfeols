@@ -43,6 +43,21 @@ def test_no_profile_no_check():
     _check_worker_memory(object(), "twfe", 10**9, 1e6)  # serial / plain Dask client: nothing known
 
 
+def test_tasks_at_once():
+    # Kilts 2026-12-26: 9.2 GB tasks on 4-core 48 GB workers run four at once (11.5 GB reserved
+    # each); the worker's cores cap it, and a task past half the worker runs alone
+    from dfeols.estimate import tasks_at_once
+    from dfeols.executors import DaskExecutor
+
+    prof = SimpleNamespace(name="site", worker={"memory": "48GB", "cores": 4})
+    ex = SimpleNamespace(worker_memory=int(48e9), profile=prof, MARGIN=DaskExecutor.MARGIN)
+    assert tasks_at_once(ex, 9.2) == (4, 48.0)
+    assert tasks_at_once(ex, 2.0) == (4, 48.0)
+    assert tasks_at_once(ex, 20.0) == (1, 48.0)
+    assert tasks_at_once(ex, 12.0)[0] == 3
+    assert tasks_at_once(object(), 9.2) is None  # serial, or a plain client: no placing by memory
+
+
 def _stamp(i):
     import time
 
