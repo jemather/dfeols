@@ -773,3 +773,52 @@ def test_separation_ir_none_and_cloglog(tmp_path):
     np.testing.assert_allclose(a.coef(), b.coef(), rtol=1e-10)
     with pytest.raises(ValueError, match="poisson"):
         dfeols.fit_glm(ds, "y ~ x | i", "cloglog", separation="ir", workdir=tmp_path / "w3")
+
+
+def test_block_shortened_steps_count_toward_convergence(tmp_path, monkeypatch):
+    """Block halving keeps the step's coefficients, so a block-shortened step counts toward the
+    coefficient rule: a fit can stop on one. Before, it could not, and a fit where some blocks are
+    shortened every step (FE-combination separation: the BYZ jackknife's six subpanels, OSCER
+    37198478 / 37255547, ~150 products every step with b settled to 1e-16) ran to maxiter. Here
+    product 3's FE step overshoots 6x every iteration."""
+    from dfeols import glm as G
+    from dfeols import worker as Wk
+
+    rng = np.random.default_rng(11)
+    nk, ni, nt = 20, 6, 12
+    k, i, j, t = (a.ravel() for a in np.meshgrid(np.arange(nk), np.arange(ni), np.arange(ni), np.arange(nt), indexing="ij"))
+    keep = i != j
+    k, i, j, t = k[keep], i[keep], j[keep], t[keep]
+    x = (rng.random(len(k)) < 0.4).astype(float)
+    v = rng.poisson(np.exp(1.0 + 0.3 * x + rng.normal(0, 0.5, nk)[k] + 0.2 * rng.normal(size=len(k)))).astype(float)
+    src = tmp_path / "src.parquet"
+    pl.DataFrame({"k": k, "i": i, "j": j, "t": t, "x": x, "v": v, "pair": i * 10 + j}).write_parquet(src)
+    ds = dfeols.prep(str(src), shard_dir=tmp_path / "sh", partition="k",
+                     fixed_effects=["i^k^t", "j^k^t", "i^j^k"], clusters=["pair"], target_rows=3000)  # fmt: skip
+    fml = "v ~ x | i^k^t + j^k^t + i^j^k"
+    kw = dict(cluster="pair", log_every=1e9, fe_tol=1e-11, tol=1e-10, maxiter=40)
+    ref = dfeols.fit_glm(ds, fml, "poisson", workdir=tmp_path / "g0", **kw)
+
+    real = Wk._write_glm_step
+    files = {s["id"]: ds.shard_paths(s) for s in ds.shards}
+    seen = {}
+
+    def overshoot(plan, shard_id, df, n0, eta, xb):  # product 3's FE step x 6, every iteration
+        prevp = Wk.sidecar_path(plan.sidecar_dir, shard_id)
+        seen[shard_id] = seen.get(shard_id, 0) + 1
+        if seen[shard_id] > 1 and prevp.exists():
+            prev = pl.read_parquet(prevp, columns=[G.ETA, G.XB])
+            rows = df["__row"].to_numpy()
+            ep, xp = prev[G.ETA].to_numpy()[rows], prev[G.XB].to_numpy()[rows]
+            m = pl.read_parquet(files[shard_id], columns=["k"])["k"].to_numpy()[rows] == 3
+            if np.isfinite(ep[m]).all():
+                eta = eta.copy()
+                eta[m] = xb[m] + (ep[m] - xp[m]) + 6.0 * ((eta[m] - xb[m]) - (ep[m] - xp[m]))
+        return real(plan, shard_id, df, n0, eta, xb)
+
+    monkeypatch.setattr(Wk, "_write_glm_step", overshoot)
+    r = dfeols.fit_glm(ds, fml, "poisson", workdir=tmp_path / "b", **kw)
+    g = r.options["glm"]
+    assert g["converged"] and g["stopped_by"] == "coefficients", g
+    assert g["block_halvings"][-1] > 0 and not any(g["step_halvings"]), g  # stopped on a shortened step
+    np.testing.assert_allclose(r.coef(), ref.coef(), rtol=1e-6)

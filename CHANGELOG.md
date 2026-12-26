@@ -377,6 +377,14 @@ break the API).
   offsets in one buffer by column blocks. Measured at 300k rows x 200 columns
   (`scripts/measure_worker_paths.py`): round 1 6.65 -> 4.65 copies (two local FEs), 6.72 ->
   4.72 (three); maxrss 3.83 -> 2.88 GB; results and time unchanged.
+- `fit_glm` with block halving: a step shortened only by block halving now counts toward the
+  coefficient rule (block halving keeps the step's coefficients; each block's FE part moves by
+  its own fraction, so the point is one of the model). Only full steps counted before, so a fit
+  where some blocks are shortened at every step, as FE-combination separation does, ran to
+  `maxiter` unconverged: 6 of 12 BYZ jackknife subpanels (OSCER 37198478). The d1_AB rerun
+  (37255547) had b at 0.0534864 from iteration 23, moving 1e-9 by 26 and 1e-16 from 34, with
+  ~150 products shortened every step; it now stops there by the coefficients. The deviance-only
+  rule and globally halved steps are unchanged.
 
 - Iterated demeaning of FEs nested in the partition (three or more, two with `fe_method="iterate"`
   or a too-large Schur block, and varying slopes) stopped far too early on a column with a small

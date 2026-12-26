@@ -1111,10 +1111,15 @@ def fit_glm(
         block_halved.append(nblk)
         history.append(dev)
         rel = None if dev_prev is None else abs(dev - dev_prev) / (0.1 + abs(dev))
-        # coefficient rule, on full steps only (a shortened step's r is the fit before it)
+        # coefficient rule, on full steps and on steps shortened only by block halving: that keeps
+        # the step's coefficients (each block's FE part moves by its own fraction), so the point is
+        # one of the model at r's b. A globally halved step's r is the fit before it. Without the
+        # block-shortened steps, a fit where some blocks are shortened every step (FE-combination
+        # separation: BYZ jackknife, 6 of 12 subpanels, 37198478 / 37255547) ran to maxiter with b
+        # settled to 1e-16 from iteration 26 on
         b = np.asarray(r.coef(Z), np.float64)
         db = None
-        if nh == 0 and nblk == 0 and b.size:
+        if nh == 0 and b.size:
             if b_prev is not None and strict:
                 db = float(np.max(np.abs(b - b_prev) / (1.0 + np.abs(b))))
                 small = rel is not None and rel < max(100 * tol, _BETA_DEV_GATE)
