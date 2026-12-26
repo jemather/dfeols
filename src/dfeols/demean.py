@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 
 import numpy as np
+from numba import njit
 
 # pyfixest's compiled (Rust) alternating-projections demeaner. This is a private
 # pyfixest API, so it is imported defensively: if it moves or its signature
@@ -337,6 +338,28 @@ RETRY_FACTOR = 1e-3
 RETRY_FLOOR = 1e-15
 
 
+CHECK_BLOCK = 1 << 22  # most level sums (levels x columns) accuracy_check holds at once
+
+
+@njit(cache=True, nogil=True)
+def _level_abs_max(g, ng, r, wz, den):
+    """For each column of r: the largest over the levels of g of |sum_g wz r| / den."""
+    n, k = r.shape
+    S = np.zeros((ng, k))
+    for i in range(n):
+        gi = g[i]
+        wi = wz[i]
+        for j in range(k):
+            S[gi, j] += wi * r[i, j]
+    out = np.zeros(k)
+    for a in range(ng):
+        for j in range(k):
+            v = abs(S[a, j]) / den[a]
+            if v > out[j]:
+                out[j] = v
+    return out
+
+
 def accuracy_check(r, v, dense, w, slopes=None, intercept=None, vnorm=None) -> np.ndarray:
     """fereg's check for each column of r (the demeaned v): the largest, over every level of
     every FE, of |sum_g w r| / sqrt(sum_g w) / s, s = max(||v||_W, ||r||_W) per column. For a
@@ -365,10 +388,14 @@ def accuracy_check(r, v, dense, w, slopes=None, intercept=None, vnorm=None) -> n
         for z in terms:
             nz = np.bincount(g, weights=w * z * z, minlength=ng)
             den = np.sqrt(np.where(nz > 0, nz, 1.0))
-            wz = w * z
-            for j in range(k):
-                sg = np.bincount(g, weights=r[:, j] * wz, minlength=ng)
-                out[q, j] = max(out[q, j], float((np.abs(sg) / den).max(initial=0.0)) / s[j])
+            wz = np.ascontiguousarray(w * z, dtype=np.float64)
+            # the level sums of a block of columns in one pass over the rows: a bincount per
+            # column took longer than the exact two-way solve it checks on a wide design
+            # (888,836 rows x 171 columns, two FEs: 3.5 s, against 0.5 s)
+            kb = max(1, CHECK_BLOCK // max(ng, 1))
+            for j0 in range(0, k, kb):
+                m = _level_abs_max(g, ng, np.asarray(r[:, j0 : j0 + kb], dtype=np.float64), wz, den)
+                out[q, j0 : j0 + kb] = np.maximum(out[q, j0 : j0 + kb], m / s[j0 : j0 + kb])
     return out
 
 

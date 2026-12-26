@@ -9,6 +9,14 @@ break the API).
 
 ### Changed
 
+- The accuracy check after demeaning sums each FE's levels for a block of columns in one compiled
+  pass over the rows, instead of one `np.bincount` per column. Same statistics. On a wide design
+  the check had cost more than the exact two-way solve it follows: on a synthetic shard of
+  888,836 rows and 171 columns with two nested FEs, 3.5-4.2 s before and about 1.0 s after, which
+  takes a conjugate-gradient step task with a pass per step from about 9.4 s to about 6.3 s.
+- With a pass per step, the crossing-FE CG step line also says how many columns have converged
+  (`step 4 residual 2.1e-05 (to 1e-08), 37 of 171 columns done`). Converged columns are frozen
+  but still carried through every pass, so the count shows what leaving them out would save.
 - Worker jobs are named after the job that starts them: `<coordinator job name>-worker` (for
   example `taxi2009-worker`, or `dfeols-session-main-worker` for a session) instead of
   `dfeols-worker` for every run, so `squeue` and `sacct` show which run a worker belongs to.

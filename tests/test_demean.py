@@ -110,6 +110,36 @@ def test_rescaled_covariate_three_fes(s):
     assert info["check"].shape == (3, 2) and info["check"].max() <= dm.CHECK_TOL
 
 
+def test_accuracy_check_compiled_equals_bincount(monkeypatch):
+    """The compiled level sums give the statistic the per-column bincounts gave: weights, a
+    slope FE's moments, and column blocks (CHECK_BLOCK) of any width."""
+    x, fes, w = _problem(seed=5)
+    r = x - x.mean(0)
+    dense = [dm.densify(c) for c in fes]
+    S = np.random.default_rng(1).normal(size=(len(w), 2))
+    slopes, icpt = [None, S, None], [True, False, True]
+
+    def ref():
+        s = np.maximum(np.sqrt(dm.weighted_ss(x, w)), np.sqrt(dm.weighted_ss(r, w)))
+        out = np.zeros((3, x.shape[1]))
+        for q, (g, ng) in enumerate(dense):
+            terms = ([np.ones(len(g))] if icpt[q] else []) + ([] if slopes[q] is None else list(slopes[q].T))
+            for z in terms:
+                den = np.sqrt(np.bincount(g, weights=w * z * z, minlength=ng))
+                den[den == 0] = 1.0
+                for j in range(x.shape[1]):
+                    sg = np.bincount(g, weights=r[:, j] * w * z, minlength=ng)
+                    out[q, j] = max(out[q, j], (np.abs(sg) / den).max() / s[j])
+        return out
+
+    want = ref()
+    for block in (1 << 22, 250, 1):  # all columns at once, two a block, one a block
+        monkeypatch.setattr(dm, "CHECK_BLOCK", block)
+        np.testing.assert_allclose(dm.accuracy_check(r, x, dense, w, slopes, icpt), want, rtol=1e-12, atol=0)
+    f_order = np.asfortranarray(r)  # a column-major result is read the same
+    np.testing.assert_allclose(dm.accuracy_check(f_order, x, dense, w, slopes, icpt), want, rtol=1e-12)
+
+
 def test_accuracy_check_statistic():
     """~0 on an exact result; large on a result that is not demeaned; for a slope FE also
     the slope moments."""

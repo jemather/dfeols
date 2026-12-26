@@ -1339,13 +1339,18 @@ def _crossing_cg(
         step["t"] = time.time()
         prog.extra_eta = None if left is None else left * dt
         prog.more = more or left is None
-        prog.note = f"step {it} residual {rel.max():.1e} (to {tol:g})" + (
+        # how many columns are done: frozen ones still ride every pass, so the spread says
+        # what a block without them would save
+        n_done = int((rel <= tol).sum())
+        cols = f", {n_done} of {len(rel)} columns done" if len(rel) > 1 else ""
+        prog.note = f"step {it} residual {rel.max():.1e} (to {tol:g}){cols}" + (
             f", about {left} more steps" if left is not None else ""
         )
         # a printed row each time the residual reaches a new power of ten, else the live line
         prog.mark = str(int(np.floor(np.log10(max(min(hist), 1e-300)))))
         if it == 1 or it % (100 if level else 10) == 0:
-            log.debug("fit %s: crossing-FE CG step %d, largest relative residual %.1e", label, it, rel.max())
+            log.debug("fit %s: crossing-FE CG step %d, largest relative residual %.1e, %d of %d columns done",
+                      label, it, rel.max(), n_done, len(rel))
 
     # a pass per step can take hours: its state is kept after each step, and a rerun of the
     # same solve (same right-hand side, tolerance, preconditioner) resumes from it

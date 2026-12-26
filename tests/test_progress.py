@@ -687,3 +687,30 @@ def test_quiet_heartbeat_counts_from_stage_start(monkeypatch):
     clock[0] += pm.HEARTBEAT_S
     p.tick(force=True)
     assert len(lines) == 1  # a long stage still gets its heartbeat
+
+
+def test_cg_step_line_counts_the_columns_done(tmp_path, caplog):
+    """With a pass per step the step line says how many columns have converged: frozen columns
+    still ride every pass, so the count shows what a narrower block would save."""
+    import re
+    import sys
+    from pathlib import Path
+
+    import polars as pl
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    import dfeols
+    from simdata import sim_panel
+
+    d = sim_panel().with_columns(cw=(pl.col("id_f") % 100) * 100 + pl.col("week"))
+    ds = dfeols.prep(
+        d, shard_dir=tmp_path / "s", partition="id_a", fixed_effects=["spell", "cw"], target_rows=3000
+    )
+    with caplog.at_level(logging.DEBUG, logger="dfeols"):
+        dfeols.fit(ds, "eng ~ feat + posts | spell + cw", workdir=tmp_path / "a", crossing_fe="iterate",
+                   level_space_gb=0, iter_tol=1e-10, log_every=1e9)
+    steps = [m for m in (r.getMessage() for r in caplog.records) if "crossing-FE CG step" in m]
+    assert steps, "no CG step line"
+    done = [re.search(r"(\d+) of (\d+) columns done", m) for m in steps]
+    assert all(done), steps
+    assert all(m.group(2) == "3" and 0 <= int(m.group(1)) <= 3 for m in done), steps  # eng, feat, posts
