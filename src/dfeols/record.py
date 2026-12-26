@@ -40,6 +40,7 @@ import estrec as ef
 import numpy as np
 
 from .formula import fe_components, split_fe
+from .vcov import g_factor as _g_factor
 from .vcov import df_k as _df_k
 
 PROFILES = ["inference/0.1", "linear-fe/0.1", "dfeols/0.1"]
@@ -626,7 +627,7 @@ def _ssc(
                 if multiway
                 else "G/(G-1) * (N-1)/(N-K)"
             ),
-            "factors": {"G/(G-1)": G / (G - 1), "(N-1)/(N-K)": (N - 1) / (N - dfk), "settings": settings},
+            "factors": {"G/(G-1)": _g_factor(G), "(N-1)/(N-K)": (N - 1) / (N - dfk), "settings": settings},
             "K_counts": {**K_counts, "fe_nested_in_cluster": nested},
         }
     if vtype == "CCV":
@@ -636,7 +637,7 @@ def _ssc(
             "lambda = 1 - q (mean g)^2 / mean g^2, g = each cluster's treated share times its "
             "control share; the CRV1 factor below",
             "factors": {
-                "G/(G-1)": G / (G - 1),
+                "G/(G-1)": _g_factor(G),
                 "(N-1)/(N-K)": (N - 1) / (N - dfk),
                 "settings": settings,
                 **(design or {}),

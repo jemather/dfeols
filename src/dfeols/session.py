@@ -64,7 +64,7 @@ from .prep import Dataset
 from .progress import Progress, fmt_td
 from .results import Result
 from .vcov import df_k as _df_k
-from .vcov import vcov_crv1, vcov_hetero, vcov_iid
+from .vcov import one_cluster_note, vcov_crv1, vcov_hetero, vcov_iid
 from .worker import (
     Plan,
     _maxrss_gb,
@@ -1759,6 +1759,8 @@ def fit_model(
     dfk_plain = _df_k(k, fe_levels, None)
     dfk_cl = _df_k(k, fe_levels, nested)
     kk = groups[0][2].shape[1]
+    if "CRV1" in vm and one_cluster_note(G):
+        log.warning("%s", one_cluster_note(G))
     for j, y in enumerate(ys):
         bread_j = breads[j]
         V = {}

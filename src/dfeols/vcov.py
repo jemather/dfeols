@@ -7,6 +7,8 @@
   iid:    V = RSS/(N - df_k) * bread
   hetero: V = N/(N - df_k) * bread meat bread
   CRV1:   V = G/(G-1) * (N-1)/(N - df_k) * bread meat bread,  t-dist df = G-1
+          With one cluster there is no CRV1: the factor is nan (g_factor), so the standard
+          errors are nan and the coefficients stand; the fit warns.
 
 Here k counts the reported regressors kept after collinearity checks. FEs
 entered as dummies (low-cardinality global FEs) are counted as FEs, not as k,
@@ -59,5 +61,18 @@ def vcov_hetero(bread, meat, N, dfk):
     return (N / (N - dfk)) * bread @ meat @ bread
 
 
+def g_factor(G: int) -> float:
+    """G/(G-1); nan with fewer than 2 clusters, where CRV1 is not defined (it divided by zero:
+    a fit whose rows are all in one store, 2026-12-26)."""
+    return G / (G - 1) if G > 1 else float("nan")
+
+
+def one_cluster_note(G) -> str | None:
+    """The warning a fit gives when CRV1 has fewer than 2 clusters."""
+    if G is None or G > 1:
+        return None
+    return f"CRV1 needs at least 2 clusters, got {G}: its standard errors are nan (coefficients are unaffected)"
+
+
 def vcov_crv1(bread, meat, N, dfk, G):
-    return (G / (G - 1)) * ((N - 1) / (N - dfk)) * bread @ meat @ bread
+    return g_factor(G) * ((N - 1) / (N - dfk)) * bread @ meat @ bread

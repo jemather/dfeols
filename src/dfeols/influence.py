@@ -50,7 +50,9 @@ class Influence:
 
 
 def crv1_factor(N: int, dfk: int, G: int) -> float:
-    return (G / (G - 1)) * ((N - 1) / (N - dfk))
+    from .vcov import g_factor
+
+    return g_factor(G) * ((N - 1) / (N - dfk))
 
 
 def save(path, codes, psi: dict, coefnames, cluster: str, dataset: str, root: str,
