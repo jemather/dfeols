@@ -822,3 +822,70 @@ def test_block_shortened_steps_count_toward_convergence(tmp_path, monkeypatch):
     assert g["converged"] and g["stopped_by"] == "coefficients", g
     assert g["block_halvings"][-1] > 0 and not any(g["step_halvings"]), g  # stopped on a shortened step
     np.testing.assert_allclose(r.coef(), ref.coef(), rtol=1e-6)
+
+
+def test_block_with_a_huge_step_is_not_stuck(tmp_path, monkeypatch, caplog):
+    """A block whose FE step has a huge entry (rows at the Poisson mean's floor: z - eta =
+    (y - mu) / eps) overflows at every fraction down to 2^-12. With only those it took s = 0,
+    which leaves it where it was, so the next step was the same: stuck for good, and the fit
+    still stopped as converged (BYZ jackknife d1 B x B, 37264370: product 890130 at s = 0 from
+    iteration 6, deviance 3.7% above 9954c4d's fit). Fractions scaled to the step's largest entry
+    (BLOCK_SCALED) move it. Here product 3's FE step is 1e8 times its IRLS step, every iteration."""
+    import logging
+
+    from dfeols import glm as G
+    from dfeols import worker as Wk
+
+    rng = np.random.default_rng(11)
+    nk, ni, nt = 20, 6, 12
+    k, i, j, t = (a.ravel() for a in np.meshgrid(np.arange(nk), np.arange(ni), np.arange(ni), np.arange(nt), indexing="ij"))
+    keep = i != j
+    k, i, j, t = k[keep], i[keep], j[keep], t[keep]
+    x = (rng.random(len(k)) < 0.4).astype(float)
+    v = rng.poisson(np.exp(1.0 + 0.3 * x + rng.normal(0, 0.5, nk)[k] + 0.2 * rng.normal(size=len(k)))).astype(float)
+    src = tmp_path / "src.parquet"
+    pl.DataFrame({"k": k, "i": i, "j": j, "t": t, "x": x, "v": v, "pair": i * 10 + j}).write_parquet(src)
+    ds = dfeols.prep(str(src), shard_dir=tmp_path / "sh", partition="k",
+                     fixed_effects=["i^k^t", "j^k^t", "i^j^k"], clusters=["pair"], target_rows=3000)  # fmt: skip
+    fml = "v ~ x | i^k^t + j^k^t + i^j^k"
+    kw = dict(cluster="pair", log_every=1e9, fe_tol=1e-11, tol=1e-10, maxiter=40)
+    ref = dfeols.fit_glm(ds, fml, "poisson", workdir=tmp_path / "g0", **kw)
+
+    real = Wk._write_glm_step
+    files = {s["id"]: ds.shard_paths(s) for s in ds.shards}
+    seen = {}
+
+    def huge(plan, shard_id, df, n0, eta, xb):
+        prevp = Wk.sidecar_path(plan.sidecar_dir, shard_id)
+        seen[shard_id] = seen.get(shard_id, 0) + 1
+        if seen[shard_id] > 1 and prevp.exists():
+            prev = pl.read_parquet(prevp, columns=[G.ETA, G.XB])
+            rows = df["__row"].to_numpy()
+            ep, xp = prev[G.ETA].to_numpy()[rows], prev[G.XB].to_numpy()[rows]
+            m = pl.read_parquet(files[shard_id], columns=["k"])["k"].to_numpy()[rows] == 3
+            if np.isfinite(ep[m]).all():
+                eta = eta.copy()
+                eta[m] = xb[m] + (ep[m] - xp[m]) + 1e8 * ((eta[m] - xb[m]) - (ep[m] - xp[m]))
+        return real(plan, shard_id, df, n0, eta, xb)
+
+    monkeypatch.setattr(Wk, "_write_glm_step", huge)
+    # the ladder alone (as before): product 3 is stuck at iteration 1's FEs, and the fit says so
+    monkeypatch.setattr(G, "BLOCK_SCALED", (0, 1))
+    with caplog.at_level(logging.WARNING, logger="dfeols"):
+        old = dfeols.fit_glm(ds, fml, "poisson", workdir=tmp_path / "old", **kw)
+    go = old.options["glm"]
+    assert [h["k"] for h in go["frozen_blocks"]] == [3], go["frozen_blocks"]
+    assert go["deviance"] > ref.options["glm"]["deviance"] * (1 + 1e-6), (go["deviance"], ref.options["glm"])
+    assert any("took no FE step" in m and "k=3" in m for m in caplog.messages), caplog.messages
+
+    seen.clear()
+    monkeypatch.setattr(G, "BLOCK_SCALED", (5, -40))
+    r = dfeols.fit_glm(ds, fml, "poisson", workdir=tmp_path / "new", **kw)
+    g = r.options["glm"]
+    path = json.loads((tmp_path / "new" / G.PATH_FILE).read_text())["iterations"]
+    assert any(p["block_scaled"] for p in path), path
+    s3 = [h["s"] for p in path for h in p["blocks"] if h["k"] == 3]
+    assert len(s3) == g["iterations"] - 1 and all(0 < s < 0.5**G.BLOCK_HALVINGS for s in s3), s3
+    assert g["converged"] and not g["frozen_blocks"], g
+    assert g["deviance"] == pytest.approx(ref.options["glm"]["deviance"], rel=1e-9)
+    np.testing.assert_allclose(r.coef(), ref.coef(), rtol=1e-6)

@@ -35,6 +35,19 @@ break the API).
 
 ### Fixed
 
+- `fit_glm` with block halving: a block whose FE step has a huge entry is no longer stuck. With
+  rows at the Poisson mean's floor (eta < -36, weight eps) the working response is
+  (y - mu) / eps away from eta, and the FE levels those rows carry can move by 1e7 or more. Every
+  fraction down to 2^-12 then overflowed. The block took s = 0, which left it where it was, so the
+  next step was the same one, at every later iteration. The fit then stopped as "converged" by
+  the coefficients short of the optimum: BYZ jackknife d1 B x B (OSCER 37264370) had product
+  890130 at s = 0 from iteration 6 to 24, at a deviance of 7.86e8: the whole 3.7% by which that
+  fit ended above 9954c4d's (b differed by 7e-6). When no fraction of the ladder works, the block
+  now also tries the fractions that move its eta by at most 2^5, 2^4, ..., 2^-40 and takes the one
+  with the lowest deviance (`BLOCK_SCALED`). The iteration row reads `shorter (N blocks, M scaled)`.
+- `fit_glm` warns when blocks took no FE step in each of the last 3 iterations, naming them with
+  their deviance and its share of the total. `options["glm"]["frozen_blocks"]` lists them, and
+  `glm_path.json` records `block_scaled` per iteration.
 - Writing a prediction (`fit(predict=)`, every `fit_glm` step, `fixef`) rebuilt the reported
   regressors as one matrix and then selected the estimated columns from it: two more copies of
   the regressors on the worker, on top of round 2's own. The product with the coefficients is

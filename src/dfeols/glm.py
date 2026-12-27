@@ -92,6 +92,9 @@ MAX_HALVINGS = 20
 _BETA_STREAK = 3  # full IRLS steps in a row under beta_tol before the coefficient rule stops
 _BETA_DEV_GATE = 1e-6  # ... each with the deviance changing by less than max(100 * tol, this)
 BLOCK_HALVINGS = 12  # a block's FE step is tried at 1, 1/2, ..., 2^-12 and 0 (shard_glm_block_halve)
+# ... and if none of those lowers its deviance, at the fractions that move its eta by at most
+# 2^5, 2^4, ..., 2^-40 (the step's largest entry scaled to each)
+BLOCK_SCALED = (5, -40)
 _WARM = True  # IRLS warm start of the local demeaning (tests switch it off to compare)
 _LOCAL_SEPARATION = True  # separation over FEs nested in the partition within each shard (tests compare)
 # adaptive_tol: an IRLS step's inner tolerances (fe_tol, iter_tol) are
@@ -442,8 +445,17 @@ def shard_glm_block_halve(sid: int, files: list[str], spec: dict) -> dict:
         eta = xb_new + d_prev + s_b (d_new - d_prev),   d = eta - xb (the FE part)
 
     s_b = 1 if the block's deviance did not rise, else the largest of 1/2, ..., 2^-BLOCK_HALVINGS
-    that brings it back to its previous deviance, else the s (0 included) with the lowest one.
-    Rows whose previous eta is missing keep the full step. Rewrites spec["cur"] as
+    that brings it back to its previous deviance. Failing those, s_b is the fraction, among
+    2^h / max|step| for h = BLOCK_SCALED[0], ..., BLOCK_SCALED[1], with the lowest deviance below
+    the previous one, else the s (0 included) with the lowest deviance. Rows whose previous eta
+    is missing keep the full step.
+
+    The scaled fractions are for steps with a huge entry: rows at the Poisson mean's floor
+    (eta < -36, w = eps) get z - eta = (y - mu) / eps, and the FE levels they carry move by up to
+    1e7 or more. Every fraction down to 2^-12 then overflows, the block takes s = 0, and since
+    that leaves its eta as it was, the next step is the same one: the block is stuck for good
+    (BYZ jackknife d1 B x B, 37264370: product 890130 at s = 0 from iteration 6 to 24, deviance
+    7.86e8, the whole 3.7% by which that fit ended above 9954c4d's). Rewrites spec["cur"] as
     shard_glm_halve does; the coordinator still halves the whole step if the total rose."""
     from .worker import sidecar_path
 
@@ -480,6 +492,26 @@ def shard_glm_block_halve(sid: int, files: list[str], spec: dict) -> dict:
     ok = devs <= ref * (1 + 1e-12) + 1e-12
     pick = np.where(ok.any(axis=0), ok.argmax(axis=0), np.nanargmin(np.where(np.isfinite(devs), devs, np.inf), axis=0))
     s = np.asarray(fracs)[pick]
+    best = devs[pick, np.arange(nb)]
+    stuck = (s == 0) | ~ok.any(axis=0)  # no fraction > 0 of the ladder keeps the block's deviance down
+    n_scaled = 0
+    if stuck.any():
+        sub = np.flatnonzero(stuck[blk])
+        big = np.zeros(nb)
+        np.maximum.at(big, blk[sub], np.abs(step[sub]))
+        cand = stuck & (big > 0) & np.isfinite(big)
+        bs, ss, scaled = blk[sub], step[sub], np.zeros(nb, bool)
+        for h in range(BLOCK_SCALED[0], BLOCK_SCALED[1] - 1, -1):
+            sh = np.where(cand, np.ldexp(1.0, h) / np.where(cand, big, 1.0), 0.0)
+            sh = np.where(sh < fracs[BLOCK_HALVINGS], sh, 0.0)  # only fractions below the ladder's
+            if not sh.any():
+                continue
+            with np.errstate(over="ignore", invalid="ignore"):
+                d = fam.deviance(yb[sub], fam.linkinv(np.clip(base[sub] + sh[bs] * ss, *fam.eta_bounds)))
+            dv = np.bincount(bs, weights=np.where(np.isfinite(d), d, np.inf), minlength=nb)
+            better = (sh > 0) & (dv < ref) & (dv < best)
+            s, best, scaled = np.where(better, sh, s), np.where(better, dv, best), scaled | better
+        n_scaled = int(scaled.sum())
     eta = en.copy()
     eta[idx] = np.clip(base + s[blk] * step, *fam.eta_bounds)
     mu = fam.linkinv(eta[on])
@@ -493,6 +525,7 @@ def shard_glm_block_halve(sid: int, files: list[str], spec: dict) -> dict:
     stats["max_abs_eta"] = float(np.abs(eta[on]).max(initial=0.0))
     stats["blocks"], stats["blocks_halved"] = nb, int((s < 1).sum())
     stats["blocks_zero"] = int((s == 0).sum())
+    stats["blocks_scaled"] = n_scaled
     # which blocks (their partition key) and by how much: fit_glm's glm_path.json lists them
     # (BYZ jackknife 37198478: 6-9 products at a 1e26-1e224 full-step deviance, then 200-2,000
     # a step, and no record of which)
@@ -509,6 +542,32 @@ def shard_glm_block_halve(sid: int, files: list[str], spec: dict) -> dict:
                            for kv, b in zip(keyvals, order)]
     (Path(spec["cur"]) / f"glm-{sid:05d}.json").write_text(json.dumps(stats))
     return {"shard": sid, "n": stats["n"], "timing": {"total": time.perf_counter() - t0}}
+
+
+_BLOCK_STATS = ("s", "dev_before", "dev_full")
+
+
+def _block_name(h: dict) -> str:
+    return ", ".join(f"{k}={v}" for k, v in h.items() if k not in _BLOCK_STATS)
+
+
+def _frozen_blocks(coef_path: list) -> list:
+    """The blocks that took no FE step (s = 0) in each of the last _BETA_STREAK iterations, as
+    their last record in coef_path (partition key, s, dev_before, dev_full), largest deviance
+    first. Such a block is where it was then: a fit can stop with it short of its optimum
+    (37264370, product 890130 at 7.86e8 from iteration 6), and "converged" does not show it."""
+    if len(coef_path) < _BETA_STREAK:
+        return []
+    last = coef_path[-_BETA_STREAK:]
+
+    def zero(p):
+        return {_block_name(h): h for h in p.get("blocks") or [] if h["s"] == 0}
+
+    keys = set(zero(last[0]))
+    for p in last[1:]:
+        keys &= set(zero(p))
+    now = zero(last[-1])
+    return sorted((now[k] for k in keys), key=lambda h: -(h["dev_before"] or 0.0))
 
 
 def _halve_diag(spec, sid, y, ep, en, fam, top=200):
@@ -1071,7 +1130,7 @@ def fit_glm(
         dev_full = dev
         # step halving (fixest, ppmlhdfe): a step that raises the deviance, or makes it
         # non-finite, goes halfway back toward the previous linear predictor until it doesn't
-        nh, nblk, halved_now = 0, 0, []
+        nh, nblk, nscaled, halved_now = 0, 0, 0, []
 
         def rose(dev):
             return not np.isfinite(dev) or (dev_prev is not None and (dev - dev_prev) / (0.1 + abs(dev)) > tol)
@@ -1084,6 +1143,7 @@ def fit_glm(
             dev = _deviance(write)
             gst = [json.loads(p.read_text()) for p in sorted(write.glob("glm-*.json"))]
             nblk = sum(g.get("blocks_halved", 0) for g in gst)
+            nscaled = sum(g.get("blocks_scaled", 0) for g in gst)
             halved_now = [h for g in gst for h in g.get("halved", [])]
 
             def rise(h):  # a non-finite full step first
@@ -1140,13 +1200,15 @@ def fit_glm(
         coef_path.append({"iteration": it, "deviance": float(dev) if np.isfinite(dev) else None,
                           "full_step_deviance": float(dev_full) if np.isfinite(dev_full) else None,
                           "change": rel, "b": [float(v) for v in b], "b_moved": b_any,
-                          "block_halved": nblk, "step_halvings": nh, "fe_tol": step_tol["fe_tol"],
+                          "block_halved": nblk, "block_scaled": nscaled, "step_halvings": nh,
+                          "fe_tol": step_tol["fe_tol"],
                           "blocks": halved_now})
         _write_path(wd, label, list(getattr(r, "coefnames", []) or []), coef_path)
         # one table row an iteration (Ted 2026-12-22: the same design as OLS, less prose)
         step = "full"
         if nblk:
-            step = f"shorter ({nblk} block{'s' if nblk != 1 else ''})"
+            step = f"shorter ({nblk} block{'s' if nblk != 1 else ''}"
+            step += f", {nscaled} scaled)" if nscaled else ")"
         if nh:
             step = (step + ", " if nblk else "") + f"halved {nh}x"
         if not at_target:
@@ -1182,6 +1244,15 @@ def fit_glm(
     if not converged:
         log.warning("fit_glm %s: not converged after %d iterations (last deviances %s)", label, it,
                     ", ".join(f"{d:.10g}" for d in history[-3:]))
+    frozen = _frozen_blocks(coef_path)
+    if frozen:
+        fdev = sum(h["dev_before"] or 0.0 for h in frozen)
+        log.warning(
+            "fit_glm %s: %d block%s took no FE step in the last %d iterations (%s); no fraction of the IRLS "
+            "step lowered their deviance, %.4g (%.2g of the total), so the fit may be short of the optimum "
+            "in them", label, len(frozen), "s" if len(frozen) != 1 else "", _BETA_STREAK,
+            ", ".join(_block_name(h) for h in frozen[:5]) + (", ..." if len(frozen) > 5 else ""),
+            fdev, fdev / history[-1] if np.isfinite(history[-1]) and history[-1] else float("nan"))  # fmt: skip
     fixef_values, fixef_info, fixef_dir = {}, {}, None
     if want_fixef:  # before the sidecars go: the FE part of the last eta is in them
         fixef_dir = (wd / "fixef") if fixef is True else Path(fixef)
@@ -1226,6 +1297,7 @@ def fit_glm(
         "step_halvings": halvings,
         "halving": "block" if blocks else "global",
         "block_halvings": block_halved,
+        "frozen_blocks": frozen[:BLOCK_RECORD_MAX],
         "tol": tol,
         "adaptive_tol": adaptive_tol,
         "adaptive_tol_used": bool(adaptive_on and fe_part),
