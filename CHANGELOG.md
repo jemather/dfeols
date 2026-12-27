@@ -7,80 +7,6 @@ break the API).
 
 ## [Unreleased]
 
-### Changed
-
-- The accuracy check after demeaning sums each FE's levels for a block of columns in one compiled
-  pass over the rows, instead of one `np.bincount` per column. Same statistics. On a wide design
-  the check had cost more than the exact two-way solve it follows: on a synthetic shard of
-  888,836 rows and 171 columns with two nested FEs, 3.5-4.2 s before and about 1.0 s after, which
-  takes a conjugate-gradient step task with a pass per step from about 9.4 s to about 6.3 s.
-- With a pass per step, the crossing-FE CG step line also says how many columns have converged
-  (`step 4 residual 2.1e-05 (to 1e-08), 37 of 171 columns done`). Converged columns are frozen
-  but still carried through every pass, so the count shows what leaving them out would save.
-- Worker jobs are named after the job that starts them: `<coordinator job name>-worker` (for
-  example `taxi2009-worker`, or `dfeols-session-main-worker` for a session) instead of
-  `dfeols-worker` for every run, so `squeue` and `sacct` show which run a worker belongs to.
-  On SLURM the worker log files take the same name (`<name>-worker-<worker job id>.err`, still
-  in `<scratch>/logs/<coordinator job id>/`). Outside a batch job the name stays
-  `dfeols-worker`. Scripts that select workers by the exact name need `*-worker` instead
-  (`cluster.worker_job_name`).
-
-- The worker memory estimate is per fit path (`estimate.WORKER_COPIES`; "Worker memory" in the
-  planning guide). It was 4 copies of the outcome and regressor columns on every path; measured
-  path by path, FEs nested in the shards, IV, slopes and dense dummies now count 3.1 copies +
-  0.5 GB, crossing FEs as per-level sums or by conjugate gradient 3.2 + 1.0 GB, and a `fit_glm`
-  step 3.2 + 1.0 GB, plus the level arrays where it has crossing FEs. Fits with large shards are
-  estimated lower than before (fewer refusals of fits that run). `dfeols plan` uses the same
-  figures and now counts the conjugate-gradient path's arrays over the crossing levels.
-
-### Fixed
-
-- `fit_glm` with block halving: a block whose FE step has a huge entry is no longer stuck. With
-  rows at the Poisson mean's floor (eta < -36, weight eps) the working response is
-  (y - mu) / eps away from eta, and the FE levels those rows carry can move by 1e7 or more. Every
-  fraction down to 2^-12 then overflowed. The block took s = 0, which left it where it was, so the
-  next step was the same one, at every later iteration. The fit then stopped as "converged" by
-  the coefficients short of the optimum: BYZ jackknife d1 B x B (OSCER 37264370) had product
-  890130 at s = 0 from iteration 6 to 24, at a deviance of 7.86e8: the whole 3.7% by which that
-  fit ended above 9954c4d's (b differed by 7e-6). When no fraction of the ladder works, the block
-  now also tries the fractions that move its eta by at most 2^5, 2^4, ..., 2^-40 and takes the one
-  with the lowest deviance (`BLOCK_SCALED`). The iteration row reads `shorter (N blocks, M scaled)`.
-- `fit_glm` warns when blocks took no FE step in each of the last 3 iterations, naming them with
-  their deviance and its share of the total. `options["glm"]["frozen_blocks"]` lists them, and
-  `glm_path.json` records `block_scaled` per iteration.
-- Writing a prediction (`fit(predict=)`, every `fit_glm` step, `fixef`) rebuilt the reported
-  regressors as one matrix and then selected the estimated columns from it: two more copies of
-  the regressors on the worker, on top of round 2's own. The product with the coefficients is
-  now taken in blocks as the columns are built. A `fit_glm` step with crossing FEs as per-level
-  sums or by conjugate gradient held 4.0 copies in round 2 because of it (now 3.1, as round 1).
-
-- Worker memory on the paths that still held whole-matrix temporaries: crossing FEs as
-  per-level sums and by conjugate gradient held 6 copies of the outcome and regressor columns
-  in rounds 1 and 2 (now 2.1 and 3.1, plus 0.5 GB of blocks), a conjugate-gradient step 4 (now
-  2), `fe[x]` with a second FE 10 and with one FE 4 (now 2.1 and 2.0), one FE 3.1 flat (now
-  2.0 + 0.5 GB). Results are unchanged; with slopes each block of columns now stops iterating
-  on its own.
-
-- `did2s` (and `did_imputation`) with three or more first-stage FEs: a row whose levels all
-  have untreated rows, in one component of the stage-1 FE graph, can still have an FE sum stage
-  1 doesn't identify. The dense and sparse paths imputed it with whatever normalisation the
-  solver returned (on a 290-row synthetic panel, 7 such rows moved the estimate from 1.036 to
-  between 0.75 and 1.91 by the choice of stage-1 solution), and the conjugate-gradient path
-  stalled at stage 1 ("crossing-FE CG stalled", residual 0.25), its Gamma system having no
-  solution. A null-space check now finds these rows exactly on every path (a random vector in
-  the null space of stage 1's design: on the dense paths from its own matrix, on the CG path
-  from one more CG solve of the same system, before Gamma's right-hand side, so about twice
-  stage 1's CG steps). They leave stage 2 and are counted in `run["n_not_identified"]` and
-  `run["n_fe_sum_not_identified"]` (details in `run["did2s"]["fe_sum_check"]`). With one or two
-  FEs the component check is already exact and nothing changes. Note: R's did2s keeps such rows,
-  with fixest's normalisation. Levels with no untreated row were already handled on every path.
-
-- `fit` holds the worker pool again while it runs (`cluster.PoolHold`), as `prep`, `fit_glm`
-  and `lpm_dthazard` do. Since dd106a4 (2026-12-04) its `@holds_pool` decorator sat on
-  `_save_influence` instead, so in a fit Dask withdrew queued worker jobs whenever its own
-  target dipped below the pool asked for: on OSCER (H L3, job 37006892) ~19 queued jobs were
-  cancelled and asked for again, some after 13 h in the queue, and round 1 sat with no workers.
-
 ### Added
 
 - `fit_glm` writes `glm_path.json` in its workdir after every iteration (atomically): the
@@ -370,7 +296,209 @@ break the API).
   (`Calibration.near_copies`, `.spread`). On the Medicare Part D example two control sets give
   -0.80 and -1.09 for the same estimate of -0.79.
 
+
+### Changed
+
+- Limitations page brought up to date: `fit_glm`'s unsupported options and separation
+  checks, `did2s` / `did_imputation` limits, event-study estimators, design-based and
+  permutation inference, and session IV fits without per-cluster influence (no `suest`).
+
+- The accuracy check after demeaning sums each FE's levels for a block of columns in one compiled
+  pass over the rows, instead of one `np.bincount` per column. Same statistics. On a wide design
+  the check had cost more than the exact two-way solve it follows: on a synthetic shard of
+  888,836 rows and 171 columns with two nested FEs, 3.5-4.2 s before and about 1.0 s after, which
+  takes a conjugate-gradient step task with a pass per step from about 9.4 s to about 6.3 s.
+- With a pass per step, the crossing-FE CG step line also says how many columns have converged
+  (`step 4 residual 2.1e-05 (to 1e-08), 37 of 171 columns done`). Converged columns are frozen
+  but still carried through every pass, so the count shows what leaving them out would save.
+- Worker jobs are named after the job that starts them: `<coordinator job name>-worker` (for
+  example `taxi2009-worker`, or `dfeols-session-main-worker` for a session) instead of
+  `dfeols-worker` for every run, so `squeue` and `sacct` show which run a worker belongs to.
+  On SLURM the worker log files take the same name (`<name>-worker-<worker job id>.err`, still
+  in `<scratch>/logs/<coordinator job id>/`). Outside a batch job the name stays
+  `dfeols-worker`. Scripts that select workers by the exact name need `*-worker` instead
+  (`cluster.worker_job_name`).
+
+- The worker memory estimate is per fit path (`estimate.WORKER_COPIES`; "Worker memory" in the
+  planning guide). It was 4 copies of the outcome and regressor columns on every path; measured
+  path by path, FEs nested in the shards, IV, slopes and dense dummies now count 3.1 copies +
+  0.5 GB, crossing FEs as per-level sums or by conjugate gradient 3.2 + 1.0 GB, and a `fit_glm`
+  step 3.2 + 1.0 GB, plus the level arrays where it has crossing FEs. Fits with large shards are
+  estimated lower than before (fewer refusals of fits that run). `dfeols plan` uses the same
+  figures and now counts the conjugate-gradient path's arrays over the crossing levels.
+
+- Durable CG sums (`DFEOLS_DURABLE_CG=1`): each worker now writes one file a pass. A flush
+  (every `DFEOLS_DURABLE_FLUSH_S`, 30 min) replaces the worker's file with its sums so far,
+  through a temporary name and a rename, so a worker killed while writing leaves its last
+  whole file; before, every flush added a file. H L3 on OSCER (job 36853632) summed 100-137
+  files of up to 2.7 GB a step on the coordinator, in up to 15 min, while the workers waited;
+  now about one file a worker. When two files share a task (Dask ran it again after its worker
+  had written it), the smaller file is left out and its tasks run again, the fewest reruns,
+  since a file is now a worker's whole pass (`select_sum_files`).
+
+- `fit_glm(separation="ir")` (Poisson): after the group check, the iterative rectifier of
+  Correia, Guimaraes & Zylkin (arXiv:1903.01633; ppmlhdfe's `sep(ir)`, which fereg and ppmlhdfe
+  run by default) drops every row separated by any combination of regressors and FEs,
+  including a regressor nonzero only on some y = 0 rows, which the group check and the LP miss
+  (fixest and pyfixest keep such rows and report a coefficient). Each step is a weighted dfeols
+  fit, so it works with crossing FEs and at any size. The paper's weighting method needs a
+  weight K > N0 / eps^2 on y > 0 rows, which leaves the y = 0 rows solved only to sqrt(K) x the
+  FE tolerance (in memory at 87k rows, K = 1e12 found none of 10 separated rows); dfeols keeps
+  K = 1e4 and removes the leak by deferred correction. Rows are classified by a threshold
+  tau = 1e-4 apart from the iteration's eps = 1e-8: on real data (D13 BACI) non-separated rows
+  settle at 1-2.4 x eps rather than 0, and eps as the classifier flagged 3 rows a chain that an
+  exact LP shows are not separated. On BACI chains 0-2 the fit then equals separation="lp" (N and
+  b), but took 346-424 rectifier steps (31-70 s against 1-2 s), and on chain 3 it had not settled
+  after 400; it raises at IR_MAXSTEPS rather than return a partial answer. Where every FE is
+  nested, "lp" is the faster exact check. `options["glm"]["ir_separated_rows"]`. Opt-in.
+- `fit_glm(adaptive_tol="auto")`: the early IRLS steps solve the FEs loosely, as ppmlhdfe and
+  fereg do: a step's `fe_tol` and `iter_tol` are max(target, min(1e-4, 1e-4 x the last relative
+  deviance change)). Only a step solved at the targets, whose weights came from another such
+  step, can stop the loop, so the standard errors come from a fit as strict as before. It pays
+  only where the FE solve dominates a step, crossing FEs by CG with a pass over the shards per
+  step (600k-row Poisson: 921 s -> 555 s); with nested FEs or CG in level space the extra IRLS
+  steps cost more (63 -> 73 s, 19 -> 25 s). "auto" solves the first step loosely and stays on
+  only if that step's CG ran with a pass per step; `True` and `False` force it.
+  `options["glm"]["inner_tols"]` lists each step's tolerances.
+- Schur PCG: a column the FEs nearly absorb converges at the rounding level of its sums, as
+  crossing CG does (crossing.pcg's `scale`), instead of stalling and falling back to alternating
+  projections (40x slower, failing the accuracy check). Found on the rectifier's columns.
+- Within-shard demeaning with two or more FEs (`fe_method="auto"`) eliminates the FE with
+  the most levels and solves for the others by block-preconditioned conjugate gradient
+  (`demean.schur_pcg`; the route of the fereg paper, Schmieder 2026, section 5.4), with
+  fixest's alternating projections as the fallback. Each remaining FE's Schur block is
+  solved per connected component (pinned; exact when small, AMG when large), as for crossing
+  FEs. Two FEs keep the exact dense solve only while every component has at most 2,000
+  levels: its Cholesky is cubic (10,000 firms in one component: 145 s on 1M rows). On 1M-row
+  synthetic panels: worker x firm 145 s -> 1.3 s (10% movers) and 60 s -> 4 s (1%); with
+  year 222 s -> 6 s (1% movers); four FEs like D2's taxi spec 2,001 s -> 55 s.
+  `fe_method="pcg"` forces it; `"iterate"` keeps fixest's algorithm; `DFEOLS_DEMEAN=fixest`
+  makes `"auto"` skip the PCG.
+
+- `prep`'s source checksum no longer reads every file on the coordinator, one at a time,
+  before the work starts (H's 901 files: 4.1 h, longer than its distributed scan; ZTF's 125:
+  ~7 min). With an executor, the scan tasks hash their own files on the workers. And each
+  file's sha256 is cached by resolved path, size and modification time
+  (`$DFEOLS_HASH_CACHE`, default `~/.cache/dfeols/sha256`; `off` disables it), so re-prepping
+  an unchanged source reads nothing for it. The checksum itself is unchanged.
+- pyfixest is no longer a dependency, only the `compare` extra (also in `test`). dfeols
+  never needed it to fit: demeaning is its own (one-way, exact two-way, and fixest's
+  algorithm in `demean_fx`); pyfixest served `dfeols bench`'s baseline, which now skips
+  with a warning without it, and `DFEOLS_DEMEAN=pyfixest`, which falls back to NumPy. A
+  fresh install loses 42 packages (seaborn, matplotlib, maketables, ...).
+- Progress output is quieter on long runs. By default (`dfeols.set_verbosity(1)`, or
+  `DFEOLS_VERBOSITY=1`) the log gets a line when the stage, CG step or worker state changes,
+  and otherwise once the stage has moved 5% or 10 minutes have passed, whichever comes first.
+  Between those, a live line shows the latest status, updated every `log_every` seconds (30)
+  and replaced by the next log line. In a terminal it is redrawn in place. In a log file
+  (Slurm's `.out`) it is the last line, overwritten in place, so `tail`, `cat`, `less` and
+  `grep` see the log lines plus one current live line, with no control codes; `tail -f` shows
+  only appended lines, so use `watch -n 30 tail <file>` or `dfeols status --watch` to see it
+  move. Pipes and files opened to append (`>>`) get no live line.
+- A short stage no longer scrolls: a line for 5% more rows also waits until a minute has
+  passed since the last one, so a stage of a minute or two gets its first line and the live
+  line rather than one row every few seconds. In a session client (`Session.fit`,
+  `add_variable`, `attach`) the live line now looks exactly like the printed rows (no time in
+  front), the `[session <name>]` prefix is gone from its messages, and the server refreshes
+  the status every 0.5 s (was 2 s), so the live line moves as tasks finish.
+- A session client on another node shows a model's progress from its first shard. It
+  opened the new `status.json` by name, which OSCER's `/scratch` can report missing for
+  about 30 s, so a short fit showed its first row late or not at all. It now lists the
+  folder first, as it already did for responses.
+- A session's estimate for a model counts the columns its pass reads that were not read in
+  the last 15 minutes. Those cost several times more than recently read ones (on OSCER about
+  6-12 s against 1.3 s a column), and the estimate fits both costs to the session's passes
+  instead of applying the last pass's rate to the next model, which put estimates off by up
+  to 9x. Replayed over fpp_eng3's seven passes, they now fall within or near their range.
+  Its passes also show "calibrating" for their first 10% of shards (at most 5 minutes),
+  where the first, quickest shards made the rate run high.
+- A session client prints less: on a terminal the column header and the latest row are
+  redrawn in place, a row is printed for good only at a milestone after the first status (a
+  new stage, waiting for workers, 5% more after a minute, the heartbeat), and the live rows
+  are erased when the request ends. A short fit leaves only its estimate and `done in`.
+- A fit resumed from its CG checkpoint knows the CG steps left at once (the residual history
+  is kept beside the checkpoint, `cg_checkpoint.hist.json`), and one resumed from round 1's
+  checkpoint projects round 2's time from round 1's saved rate, so "all left" and "done at"
+  show after a resume. Checkpoints written by earlier versions resume as before. Verbosity 2 restores a line
+  every `log_every` seconds; 0 prints no progress lines. `status.json` is still written every
+  `log_every` seconds.
+- Workers report Dask's "Event loop was unresponsive" only for stalls over 30 s
+  (`DASK_DISTRIBUTED__ADMIN__TICK__LIMIT=30s`; it was 3 s and filled about 95% of a worker's
+  `.err` on OSCER). A profile's `env` can set it lower.
+- Public docstrings are in NumPy style, and every parameter of the public API is described.
+- The README is a short landing page; its sections moved to the docs site. `HOWTO.md` moved to
+  `docs/guide/workflow.md` ("Workflow on a cluster").
+- The benchmarks page compares dfeols with pyfixest, fixest and reghdfe in speed and memory on
+  four public datasets (9.5M to 1.6B rows), and dfeols on one large-memory node with dfeols on
+  10-80 cluster workers.
+- User-facing text no longer uses the internal names "plan B" and "plan C": `dfeols plan`'s
+  report, `fit`'s and `plan`'s docstrings, `--level-space-gb`'s help and the docs say "the
+  sparse path" and "conjugate gradient" (the CG solve, `crossing_fe="iterate"`). The JSON
+  report's `path` keys (`"B"`, `"C"`) are unchanged.
+- Faster crossing-FE solves on the coordinator (EVE contracts market r1-r4: 42 to 8 minutes
+  locally, results equal to 1e-10):
+  - `crossing_fe="auto"` takes conjugate gradient above 5,000 crossing-FE dummies (was 30,000).
+    Between the two, the dense solve's Gram (up to 43 GB) took minutes where CG took seconds
+    (28,879 dummies: 306 s dense, 15 s by CG). `crossing_fe="sparse"` still forces the dense
+    solve. Fits in that range now meet `iter_tol` rather than being exact.
+  - In level space, `crossing_precond="auto"` runs a short trial of Jacobi and of the
+    block-structure choice (block-Jacobi or the AP-sweep) and keeps the one that reaches the
+    tolerance sooner by the clock. The block preconditioner can cut steps 7-30x (DB1B, NFIP)
+    or barely at all at 4-5x the cost a step (EVE). The trial is in the run record
+    (`crossing_cg.precond_trial`).
+  - The product with A in level space runs on up to 16 threads (`DFEOLS_MATVEC_THREADS`), with
+    the same result to the bit.
+- An acknowledgement of OSCER, where the computing for this project was performed, and of
+  the OSCER staff who supported it.
+
+
 ### Fixed
+
+- `fit_glm` with block halving: a block whose FE step has a huge entry is no longer stuck. With
+  rows at the Poisson mean's floor (eta < -36, weight eps) the working response is
+  (y - mu) / eps away from eta, and the FE levels those rows carry can move by 1e7 or more. Every
+  fraction down to 2^-12 then overflowed. The block took s = 0, which left it where it was, so the
+  next step was the same one, at every later iteration. The fit then stopped as "converged" by
+  the coefficients short of the optimum: BYZ jackknife d1 B x B (OSCER 37264370) had product
+  890130 at s = 0 from iteration 6 to 24, at a deviance of 7.86e8: the whole 3.7% by which that
+  fit ended above 9954c4d's (b differed by 7e-6). When no fraction of the ladder works, the block
+  now also tries the fractions that move its eta by at most 2^5, 2^4, ..., 2^-40 and takes the one
+  with the lowest deviance (`BLOCK_SCALED`). The iteration row reads `shorter (N blocks, M scaled)`.
+- `fit_glm` warns when blocks took no FE step in each of the last 3 iterations, naming them with
+  their deviance and its share of the total. `options["glm"]["frozen_blocks"]` lists them, and
+  `glm_path.json` records `block_scaled` per iteration.
+- Writing a prediction (`fit(predict=)`, every `fit_glm` step, `fixef`) rebuilt the reported
+  regressors as one matrix and then selected the estimated columns from it: two more copies of
+  the regressors on the worker, on top of round 2's own. The product with the coefficients is
+  now taken in blocks as the columns are built. A `fit_glm` step with crossing FEs as per-level
+  sums or by conjugate gradient held 4.0 copies in round 2 because of it (now 3.1, as round 1).
+
+- Worker memory on the paths that still held whole-matrix temporaries: crossing FEs as
+  per-level sums and by conjugate gradient held 6 copies of the outcome and regressor columns
+  in rounds 1 and 2 (now 2.1 and 3.1, plus 0.5 GB of blocks), a conjugate-gradient step 4 (now
+  2), `fe[x]` with a second FE 10 and with one FE 4 (now 2.1 and 2.0), one FE 3.1 flat (now
+  2.0 + 0.5 GB). Results are unchanged; with slopes each block of columns now stops iterating
+  on its own.
+
+- `did2s` (and `did_imputation`) with three or more first-stage FEs: a row whose levels all
+  have untreated rows, in one component of the stage-1 FE graph, can still have an FE sum stage
+  1 doesn't identify. The dense and sparse paths imputed it with whatever normalisation the
+  solver returned (on a 290-row synthetic panel, 7 such rows moved the estimate from 1.036 to
+  between 0.75 and 1.91 by the choice of stage-1 solution), and the conjugate-gradient path
+  stalled at stage 1 ("crossing-FE CG stalled", residual 0.25), its Gamma system having no
+  solution. A null-space check now finds these rows exactly on every path (a random vector in
+  the null space of stage 1's design: on the dense paths from its own matrix, on the CG path
+  from one more CG solve of the same system, before Gamma's right-hand side, so about twice
+  stage 1's CG steps). They leave stage 2 and are counted in `run["n_not_identified"]` and
+  `run["n_fe_sum_not_identified"]` (details in `run["did2s"]["fe_sum_check"]`). With one or two
+  FEs the component check is already exact and nothing changes. Note: R's did2s keeps such rows,
+  with fixest's normalisation. Levels with no untreated row were already handled on every path.
+
+- `fit` holds the worker pool again while it runs (`cluster.PoolHold`), as `prep`, `fit_glm`
+  and `lpm_dthazard` do. Since dd106a4 (2026-12-04) its `@holds_pool` decorator sat on
+  `_save_influence` instead, so in a fit Dask withdrew queued worker jobs whenever its own
+  target dipped below the pool asked for: on OSCER (H L3, job 37006892) ~19 queued jobs were
+  cancelled and asked for again, some after 13 h in the queue, and round 1 sat with no workers.
 
 - Local demeaning in IRLS (`fit_glm` with nested FEs) was 2-5x slower with the Schur PCG than
   without, and the accuracy check retried. Both measured a warm-started column (the input minus
@@ -570,132 +698,6 @@ break the API).
   25% (other jobs on the filesystem ended), or when a new fit starts. Sessions (`hold`) keep
   their pool and are unaffected. On for testing, to see how often it sets and how close the
   ceiling is.
-
-### Changed
-
-- Durable CG sums (`DFEOLS_DURABLE_CG=1`): each worker now writes one file a pass. A flush
-  (every `DFEOLS_DURABLE_FLUSH_S`, 30 min) replaces the worker's file with its sums so far,
-  through a temporary name and a rename, so a worker killed while writing leaves its last
-  whole file; before, every flush added a file. H L3 on OSCER (job 36853632) summed 100-137
-  files of up to 2.7 GB a step on the coordinator, in up to 15 min, while the workers waited;
-  now about one file a worker. When two files share a task (Dask ran it again after its worker
-  had written it), the smaller file is left out and its tasks run again, the fewest reruns,
-  since a file is now a worker's whole pass (`select_sum_files`).
-
-- `fit_glm(separation="ir")` (Poisson): after the group check, the iterative rectifier of
-  Correia, Guimaraes & Zylkin (arXiv:1903.01633; ppmlhdfe's `sep(ir)`, which fereg and ppmlhdfe
-  run by default) drops every row separated by any combination of regressors and FEs,
-  including a regressor nonzero only on some y = 0 rows, which the group check and the LP miss
-  (fixest and pyfixest keep such rows and report a coefficient). Each step is a weighted dfeols
-  fit, so it works with crossing FEs and at any size. The paper's weighting method needs a
-  weight K > N0 / eps^2 on y > 0 rows, which leaves the y = 0 rows solved only to sqrt(K) x the
-  FE tolerance (in memory at 87k rows, K = 1e12 found none of 10 separated rows); dfeols keeps
-  K = 1e4 and removes the leak by deferred correction. Rows are classified by a threshold
-  tau = 1e-4 apart from the iteration's eps = 1e-8: on real data (D13 BACI) non-separated rows
-  settle at 1-2.4 x eps rather than 0, and eps as the classifier flagged 3 rows a chain that an
-  exact LP shows are not separated. On BACI chains 0-2 the fit then equals separation="lp" (N and
-  b), but took 346-424 rectifier steps (31-70 s against 1-2 s), and on chain 3 it had not settled
-  after 400; it raises at IR_MAXSTEPS rather than return a partial answer. Where every FE is
-  nested, "lp" is the faster exact check. `options["glm"]["ir_separated_rows"]`. Opt-in.
-- `fit_glm(adaptive_tol="auto")`: the early IRLS steps solve the FEs loosely, as ppmlhdfe and
-  fereg do: a step's `fe_tol` and `iter_tol` are max(target, min(1e-4, 1e-4 x the last relative
-  deviance change)). Only a step solved at the targets, whose weights came from another such
-  step, can stop the loop, so the standard errors come from a fit as strict as before. It pays
-  only where the FE solve dominates a step, crossing FEs by CG with a pass over the shards per
-  step (600k-row Poisson: 921 s -> 555 s); with nested FEs or CG in level space the extra IRLS
-  steps cost more (63 -> 73 s, 19 -> 25 s). "auto" solves the first step loosely and stays on
-  only if that step's CG ran with a pass per step; `True` and `False` force it.
-  `options["glm"]["inner_tols"]` lists each step's tolerances.
-- Schur PCG: a column the FEs nearly absorb converges at the rounding level of its sums, as
-  crossing CG does (crossing.pcg's `scale`), instead of stalling and falling back to alternating
-  projections (40x slower, failing the accuracy check). Found on the rectifier's columns.
-- Within-shard demeaning with two or more FEs (`fe_method="auto"`) eliminates the FE with
-  the most levels and solves for the others by block-preconditioned conjugate gradient
-  (`demean.schur_pcg`; the route of the fereg paper, Schmieder 2026, section 5.4), with
-  fixest's alternating projections as the fallback. Each remaining FE's Schur block is
-  solved per connected component (pinned; exact when small, AMG when large), as for crossing
-  FEs. Two FEs keep the exact dense solve only while every component has at most 2,000
-  levels: its Cholesky is cubic (10,000 firms in one component: 145 s on 1M rows). On 1M-row
-  synthetic panels: worker x firm 145 s -> 1.3 s (10% movers) and 60 s -> 4 s (1%); with
-  year 222 s -> 6 s (1% movers); four FEs like D2's taxi spec 2,001 s -> 55 s.
-  `fe_method="pcg"` forces it; `"iterate"` keeps fixest's algorithm; `DFEOLS_DEMEAN=fixest`
-  makes `"auto"` skip the PCG.
-
-- `prep`'s source checksum no longer reads every file on the coordinator, one at a time,
-  before the work starts (H's 901 files: 4.1 h, longer than its distributed scan; ZTF's 125:
-  ~7 min). With an executor, the scan tasks hash their own files on the workers. And each
-  file's sha256 is cached by resolved path, size and modification time
-  (`$DFEOLS_HASH_CACHE`, default `~/.cache/dfeols/sha256`; `off` disables it), so re-prepping
-  an unchanged source reads nothing for it. The checksum itself is unchanged.
-- pyfixest is no longer a dependency, only the `compare` extra (also in `test`). dfeols
-  never needed it to fit: demeaning is its own (one-way, exact two-way, and fixest's
-  algorithm in `demean_fx`); pyfixest served `dfeols bench`'s baseline, which now skips
-  with a warning without it, and `DFEOLS_DEMEAN=pyfixest`, which falls back to NumPy. A
-  fresh install loses 42 packages (seaborn, matplotlib, maketables, ...).
-- Progress output is quieter on long runs. By default (`dfeols.set_verbosity(1)`, or
-  `DFEOLS_VERBOSITY=1`) the log gets a line when the stage, CG step or worker state changes,
-  and otherwise once the stage has moved 5% or 10 minutes have passed, whichever comes first.
-  Between those, a live line shows the latest status, updated every `log_every` seconds (30)
-  and replaced by the next log line. In a terminal it is redrawn in place. In a log file
-  (Slurm's `.out`) it is the last line, overwritten in place, so `tail`, `cat`, `less` and
-  `grep` see the log lines plus one current live line, with no control codes; `tail -f` shows
-  only appended lines, so use `watch -n 30 tail <file>` or `dfeols status --watch` to see it
-  move. Pipes and files opened to append (`>>`) get no live line.
-- A short stage no longer scrolls: a line for 5% more rows also waits until a minute has
-  passed since the last one, so a stage of a minute or two gets its first line and the live
-  line rather than one row every few seconds. In a session client (`Session.fit`,
-  `add_variable`, `attach`) the live line now looks exactly like the printed rows (no time in
-  front), the `[session <name>]` prefix is gone from its messages, and the server refreshes
-  the status every 0.5 s (was 2 s), so the live line moves as tasks finish.
-- A session client on another node shows a model's progress from its first shard. It
-  opened the new `status.json` by name, which OSCER's `/scratch` can report missing for
-  about 30 s, so a short fit showed its first row late or not at all. It now lists the
-  folder first, as it already did for responses.
-- A session's estimate for a model counts the columns its pass reads that were not read in
-  the last 15 minutes. Those cost several times more than recently read ones (on OSCER about
-  6-12 s against 1.3 s a column), and the estimate fits both costs to the session's passes
-  instead of applying the last pass's rate to the next model, which put estimates off by up
-  to 9x. Replayed over fpp_eng3's seven passes, they now fall within or near their range.
-  Its passes also show "calibrating" for their first 10% of shards (at most 5 minutes),
-  where the first, quickest shards made the rate run high.
-- A session client prints less: on a terminal the column header and the latest row are
-  redrawn in place, a row is printed for good only at a milestone after the first status (a
-  new stage, waiting for workers, 5% more after a minute, the heartbeat), and the live rows
-  are erased when the request ends. A short fit leaves only its estimate and `done in`.
-- A fit resumed from its CG checkpoint knows the CG steps left at once (the residual history
-  is kept beside the checkpoint, `cg_checkpoint.hist.json`), and one resumed from round 1's
-  checkpoint projects round 2's time from round 1's saved rate, so "all left" and "done at"
-  show after a resume. Checkpoints written by earlier versions resume as before. Verbosity 2 restores a line
-  every `log_every` seconds; 0 prints no progress lines. `status.json` is still written every
-  `log_every` seconds.
-- Workers report Dask's "Event loop was unresponsive" only for stalls over 30 s
-  (`DASK_DISTRIBUTED__ADMIN__TICK__LIMIT=30s`; it was 3 s and filled about 95% of a worker's
-  `.err` on OSCER). A profile's `env` can set it lower.
-- Public docstrings are in NumPy style, and every parameter of the public API is described.
-- The README is a short landing page; its sections moved to the docs site. `HOWTO.md` moved to
-  `docs/guide/workflow.md` ("Workflow on a cluster").
-- The benchmarks page compares dfeols with pyfixest, fixest and reghdfe in speed and memory on
-  four public datasets (9.5M to 1.6B rows), and dfeols on one large-memory node with dfeols on
-  10-80 cluster workers.
-- User-facing text no longer uses the internal names "plan B" and "plan C": `dfeols plan`'s
-  report, `fit`'s and `plan`'s docstrings, `--level-space-gb`'s help and the docs say "the
-  sparse path" and "conjugate gradient" (the CG solve, `crossing_fe="iterate"`). The JSON
-  report's `path` keys (`"B"`, `"C"`) are unchanged.
-- Faster crossing-FE solves on the coordinator (EVE contracts market r1-r4: 42 to 8 minutes
-  locally, results equal to 1e-10):
-  - `crossing_fe="auto"` takes conjugate gradient above 5,000 crossing-FE dummies (was 30,000).
-    Between the two, the dense solve's Gram (up to 43 GB) took minutes where CG took seconds
-    (28,879 dummies: 306 s dense, 15 s by CG). `crossing_fe="sparse"` still forces the dense
-    solve. Fits in that range now meet `iter_tol` rather than being exact.
-  - In level space, `crossing_precond="auto"` runs a short trial of Jacobi and of the
-    block-structure choice (block-Jacobi or the AP-sweep) and keeps the one that reaches the
-    tolerance sooner by the clock. The block preconditioner can cut steps 7-30x (DB1B, NFIP)
-    or barely at all at 4-5x the cost a step (EVE). The trial is in the run record
-    (`crossing_cg.precond_trial`).
-  - The product with A in level space runs on up to 16 threads (`DFEOLS_MATVEC_THREADS`), with
-    the same result to the bit.
-- An acknowledgement of OSCER, where the computing for this project was performed, and of
-  the OSCER staff who supported it.
 
 ## [0.9.0] - 2026-11-18
 
