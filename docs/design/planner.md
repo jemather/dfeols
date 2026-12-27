@@ -348,9 +348,10 @@ in `fit`'s check and in `plan`, which now also counts plan C's level arrays. *De
 because a truthful figure before the job is queued is what a Slurm user needs and other tools
 do not give; the 1.25 margin on each task's request stays. The GLM step's two avoidable copies
 (the warm start copied twice, demean's scaled reference) went in b52bf0d: 3.1 + 0.8 GB measured
-with local FEs and dense dummies, so GLM steps are 3.2 + 1.0; with per-level sums or plan C
-round 2 holds 4.0 (a fourth copy while the crossing FEs' terms come out), so 4.1 + 0.5
-(`glm_sparse`; 2026-12-26). Not done: the read and process terms (not re-measured under Dask).
+on every FE path, so GLM steps are 3.2 + 1.0 (2026-12-26). With per-level sums or plan C round 2
+first measured 4.0: writing the step's prediction stacked the reported regressors and then
+selected the estimated ones, two copies next to round 2's two (`worker._reported_xb` takes x'b
+in blocks instead; `fit(predict=)` and `fixef` had the same). Not done: the read and process terms (not re-measured under Dask).
 
 **Fitting from cells.** Every FE and the cluster are constant within a cell (a distinct
 combination of their keys), so the fit, CRV1 included, can run on per-cell sums and

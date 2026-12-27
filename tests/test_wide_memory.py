@@ -118,8 +118,9 @@ def test_other_paths_within_the_estimate(ds, tmp_path, monkeypatch, path):
 
 
 # A fit_glm step: 6.65 copies at 300,000 rows x 200 columns with two local FEs (the warm start
-# copied twice, demean's scaled reference); 3.1 + 0.8 GB since, 4.0 with crossing FEs as
-# per-level sums or by conjugate gradient (2026-12-26)
+# copied twice, demean's scaled reference); 3.1 + 0.8 GB since. With crossing FEs as
+# per-level sums or by conjugate gradient round 2 held 4.0 until the prediction's x'b was taken
+# in blocks (worker._reported_xb; 2026-12-26)
 @pytest.mark.parametrize("path", ["two FEs", "sparse", "plan C"])
 def test_glm_steps_within_the_estimate(ds, tmp_path, monkeypatch, path):
     monkeypatch.setattr(dm, "BLOCK_BYTES", 2e6)
@@ -146,10 +147,9 @@ def test_glm_steps_within_the_estimate(ds, tmp_path, monkeypatch, path):
     rows = max(s["rows"] for s in ds.shards)
     copy = rows * (1 + LEVELS * SLOPES) * 8
     for name, peak in peaks.items():
-        # 3.5 here (3.1 with 401 columns: the step's row-length vectors are a larger share with
-        # 81); round 2 with crossing FEs 4.1 (4.0), the copy that takes their terms out
-        bound = 4.5 if name == "shard_round2" and path != "two FEs" else 4.0
-        assert peak < bound * copy, f"{name}: {peak / copy:.1f} copies of [Y Z]"
+        # 3.5-3.6 here (3.1 with 401 columns: the step's row-length vectors are a larger share
+        # with 81)
+        assert peak < 3.8 * copy, f"{name}: {peak / copy:.1f} copies of [Y Z]"
 
 
 def test_blocks_do_not_change_the_results(ds, tmp_path, monkeypatch):
@@ -187,8 +187,7 @@ def test_the_estimate_is_per_path(ds, monkeypatch):
     c, fixed = est.WORKER_COPIES["glm"]
     assert est.estimate_worker_gb(glm, rows, n_cols) == pytest.approx(base + c * copy + fixed)
     glm = replace(plans["plan C"], glm_warm=("a", "b"))
-    assert est.worker_path(glm) == "glm_sparse"
-    c, fixed = est.WORKER_COPIES["glm_sparse"]
+    assert est.worker_path(glm) == "glm"
     got = est.estimate_worker_gb(glm, rows, n_cols)
     assert got == pytest.approx(base + c * copy + fixed + est.iterate_level_gb(glm, rows))
     monkeypatch.setenv("DFEOLS_DEMEAN", "pyfixest")

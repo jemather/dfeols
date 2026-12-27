@@ -26,6 +26,7 @@ reported regressors, before the dummies.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import threading
@@ -1524,6 +1525,44 @@ def _reported_columns(plan: Plan, df, n: int) -> np.ndarray:
     return X
 
 
+def _reported_xb(plan: Plan, df, n: int, idx, beta) -> np.ndarray:
+    """_reported_columns(plan, df, n)[:, idx] @ beta without the matrix: the columns are built
+    a term at a time and multiplied in blocks of demean.BLOCK_BYTES. Stacking them and then
+    selecting idx held two copies of the regressors next to round 2's own (a fit_glm step
+    with crossing FEs as sums: 4.0 copies of [Y Z] where the rest of round 2 holds 3.0)."""
+    from .demean import BLOCK_BYTES  # read here: tests shrink it
+
+    beta = np.asarray(beta, dtype=np.float64)
+    beta = beta.reshape(len(idx), -1)
+    row = {int(j): r for r, j in enumerate(idx)}
+    xb = np.zeros((n, beta.shape[1]))
+    step = max(1, int(BLOCK_BYTES // (8 * max(n, 1))))
+    buf: list[np.ndarray] = []
+    rows: list[int] = []
+
+    def flush():
+        if buf:
+            xb[...] += np.column_stack(buf) @ beta[rows]
+            buf.clear()
+            rows.clear()
+
+    j = 0
+    terms = ([[np.ones(n)]] if "Intercept" in plan.colnames else [])
+    for cols in itertools.chain(terms, (_term_columns(t, df, plan.cat_levels) for t in plan.formula.terms)):
+        for c in cols:
+            for q in range(1 if c.ndim == 1 else c.shape[1]):
+                if j in row:
+                    buf.append(c if c.ndim == 1 else c[:, q])
+                    rows.append(row[j])
+                    if len(buf) >= step:
+                        flush()
+                j += 1
+    flush()
+    if j != len(plan.colnames):
+        raise RuntimeError(f"predict: rebuilt {j} regressor columns, expected {len(plan.colnames)}")
+    return xb
+
+
 def _write_prediction(plan: Plan, shard_id: int, files: list[str], lin: dict, E: np.ndarray) -> int:
     """In-sample prediction for the shard's estimation rows: xb (reported regressors times
     their coefficients), resid (round 2's residual, net of every FE, local and crossing) and
@@ -1534,8 +1573,10 @@ def _write_prediction(plan: Plan, shard_id: int, files: list[str], lin: dict, E:
         raise RuntimeError(f"predict: shard {shard_id} has {n} rows, round 2 had {E.shape[0]}")
     ys = list(plan.formula.depvars)
     Y = _outcome_block(plan, df, n)[:, : len(ys)]
-    X = _reported_columns(plan, df, n)
-    xb = X[:, lin["xb_idx"]] @ lin["xb_beta"] if len(lin["xb_idx"]) else np.zeros((n, len(ys)))
+    if len(lin["xb_idx"]):
+        xb = _reported_xb(plan, df, n, lin["xb_idx"], lin["xb_beta"])
+    else:
+        xb = np.zeros((n, len(ys)))
     resid = E[:, : len(ys)]
     d = Y - xb - resid
     if plan.glm:

@@ -195,7 +195,7 @@ def _shard_graph(nodes: list[np.ndarray]) -> tuple[np.ndarray, list[np.ndarray]]
 
 def shard_fixef(plan, shard_id: int, files: list[str], st: dict) -> dict:
     """The shard's nested FEs and its part of the FE graph (module docstring)."""
-    from .worker import _maxrss_gb, _outcome_block, _prepare, _reported_columns
+    from .worker import _maxrss_gb, _outcome_block, _prepare, _reported_xb
 
     t0 = time.perf_counter()
     names = [fe_components(k) for k, _ in plan.local_fes]
@@ -211,7 +211,7 @@ def shard_fixef(plan, shard_id: int, files: list[str], st: dict) -> dict:
     # r = y - x'b - the crossing FEs
     r = _outcome_block(plan, df, n)[:, :m].copy()
     if len(st["xb_idx"]):
-        r -= _reported_columns(plan, df, n)[:, st["xb_idx"]] @ st["xb_beta"]
+        r -= _reported_xb(plan, df, n, st["xb_idx"], st["xb_beta"])
     gcodes = {}
     for name, col, _ in plan.global_fes:
         codes = df[col].to_numpy().astype(np.int64)
@@ -515,7 +515,7 @@ def shard_resid(plan, shard_id: int, files: list[str], st: dict) -> dict:
     are named as the outcomes, so the refit reads them in their place."""
     import pyarrow.parquet as pq
 
-    from .worker import ROW, _load, _outcome_block, _reported_columns
+    from .worker import ROW, _load, _outcome_block, _reported_xb
 
     t0 = time.perf_counter()
     df = _load(plan, files, extra=(ROW,), shard_id=shard_id)
@@ -525,7 +525,7 @@ def shard_resid(plan, shard_id: int, files: list[str], st: dict) -> dict:
     Yb = _outcome_block(plan, df, n)
     r = Yb[:, :m].copy()
     if len(st["xb_idx"]):
-        r -= _reported_columns(plan, df, n)[:, st["xb_idx"]] @ st["xb_beta"]
+        r -= _reported_xb(plan, df, n, st["xb_idx"], st["xb_beta"])
     if st.get("endog_beta") is not None:
         r -= Yb[:, m:] @ st["endog_beta"]
     n0 = sum(pq.ParquetFile(f).metadata.num_rows for f in files)
