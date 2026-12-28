@@ -1064,7 +1064,14 @@ class DaskExecutor:
         fed = bool(affinity) or (not local_help and bool(self._shared_ids(ordered)))
         threads = self._threads() if fed else {}
         rates = self._rates if affinity else {}
-        feeder = _Feeder(ordered, where, threads, self.queue_depth, rates) if threads else None
+        # fed with no worker connected yet: the feeder starts empty and hands tasks out as
+        # workers join (the tick's feeder.workers), rather than submitting every task, part and
+        # rest at once: OSCER 37287568 and 37297838 (27,139 shards, about 81k submits with
+        # 0 workers) lost the client's scheduler stream 7-13 s into round 1 each time, every
+        # future cancelled (scheduler-connection-lost); with workers connected the feeder paced
+        # the same pass (37276062). local_help keeps its own way of using an empty pool.
+        feeder = (_Feeder(ordered, where, threads, self.queue_depth, rates)
+                  if threads or (fed and not local_help) else None)
         shared = self._scatter_shared(ordered, run_id, spread=feeder is not None, workers=sorted(threads))
         # finished futures arrive here from their done callbacks (run off the event loop), once
         # each: distributed.wait(FIRST_COMPLETED) over every pending future, called again after

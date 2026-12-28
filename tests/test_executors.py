@@ -1531,3 +1531,44 @@ def test_life_left_hushes_the_workers_run_lines(caplog):
     finally:
         for f in [f for f in lg.filters if isinstance(f, _RunLineFilter)]:
             lg.removeFilter(f)
+
+
+def _n_tasks(dask_scheduler):
+    return len(dask_scheduler.tasks)
+
+
+def test_fed_pass_started_with_no_workers_waits_for_them():
+    """A fed pass (affinity) started while no worker is connected submits nothing until one
+    joins, then feeds the tasks as workers free up: with the feeder off at 0 workers, OSCER
+    jobs 37287568 and 37297838 submitted 27,139 tasks with their parts and rests at once and
+    lost the client's scheduler stream within seconds, every future cancelled."""
+    import threading
+
+    distributed = pytest.importorskip("distributed")
+    n = 30
+    got, seen, before = {}, [], []
+    red = Reduce(
+        get=lambda r: r["part"],
+        strip=lambda r: {k: v for k, v in r.items() if k != "part"},
+        combine=_combine,
+        done=lambda p: got.setdefault("sum", p),
+    )
+    prog = Progress(None, label="t", every=1e9)
+    prog.add_stage("s", {i: 1 for i in range(n)})
+    prog.start("s")
+    with (
+        distributed.LocalCluster(n_workers=0, threads_per_worker=1, dashboard_address=None) as lc,
+        distributed.Client(lc) as c,
+    ):
+        def join():
+            before.append(c.run_on_scheduler(_n_tasks))
+            lc.scale(2)
+
+        threading.Timer(2.0, join).start()
+        DaskExecutor(c, max_workers=2, tick=0.05).run(
+            _task, [(i, 1, (i,)) for i in range(n)], lambda tid, r: seen.append(tid), prog, "s",
+            reduce=red, affinity="fit",
+        )
+    assert before == [0]  # nothing on the scheduler while no worker was there
+    assert sorted(got["sum"]) == list(range(n))  # every part once
+    assert sorted(seen) == list(range(n))

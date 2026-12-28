@@ -459,6 +459,13 @@ break the API).
 
 ### Fixed
 
+- A pass whose tasks go through the feeder (a crossing-FE fit's round 1 and CG steps, or tasks
+  sharing a large argument) that starts with no worker connected waits for workers and hands
+  the tasks out as they join. Before, it submitted every task, with its parts and rest, at once:
+  a 27,139-shard fit on OSCER (jobs 37287568, 37297838) lost the client's connection to the
+  scheduler 7-13 s into round 1 each time, and failed with FutureCancelledError
+  (scheduler-connection-lost). The fit header's "CG cache" now shows `DFEOLS_ITER_CACHE_GB`
+  when it is set, as the workers and the memory check use it.
 - Session IV fits clustered one way keep their per-cluster influence (`influence.npz`,
   `Result.influence()`) as OLS fits do, so `suest` and `calibrate` take them: the second
   stage's, with the 2SLS, LIML or Fuller bread, equal to `dfeols.fit(..., scores=True)`'s.

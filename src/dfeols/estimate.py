@@ -2286,8 +2286,10 @@ def fit(
     together = tasks_at_once(executor, need_gb)
     if together:  # workers place tasks by memory: say how many share one
         mem.append(f"up to {together[0]} at once on a {together[1]:.1f} GB worker")
-    if plan.crossing_iterate:
-        mem.append(f"CG cache {plan.iter_cache_bytes / 1e9:.1f} GB a worker")
+    if plan.crossing_iterate:  # DFEOLS_ITER_CACHE_GB when set, as the workers and the check use
+        from .worker import _iter_cache_bytes
+
+        mem.append(f"CG cache {_iter_cache_bytes(plan) / 1e9:.1f} GB a worker")
     if cache:
         mem.append(f"disk cache ~{ds.n_rows * (m + k_tot + 2) * 8 / 1e9:.1f} GB")
     say("memory: %s", "; ".join(mem))
