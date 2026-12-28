@@ -30,7 +30,9 @@ python -m dfeols.bench --rows 1e7 1e8 --profile cluster
 | `test_iv.py`, `test_iv_iterate.py` | 2SLS, LIML and Fuller equal pyfixest, fixest, linearmodels and ivreghdfe on every FE path |
 | `test_crossing.py` | the conjugate-gradient solve's pieces: block pseudo-inverses, the bounded sum of the shards' parts of A, the preconditioner choice, CG |
 | `test_fit_twoway.py` | two-way clustering equals pyfixest for each kind of cluster pair on every crossing-FE path, and for IV |
-| `test_session*.py` | session models equal `fit` (OLS, IV, created variables, `i()`, two-way clustering); the R client equals Python |
+| `test_session*.py` | session models equal `fit` (OLS, IV, created variables, `i()`, two-way clustering, varying slopes); IV permutation and placebo dates equal pyfixest; the R client equals Python |
+| `test_cells_hc1.py` | `cells=True` HC1 equals the row path's, with regressors constant within the cells (from the cells' sums) and varying in them (a pass over the rows) |
+| `test_glm.py`, `test_glm_cells.py` | `fit_glm` equals pyfixest's `fepois` and R fixest's `feglm` (weights, predictions); `cells=True` equals the row fit |
 | `test_dthazard.py` | `lpm_dthazard` equals hand-built IV samples fitted with pyfixest and `fit` |
 | `test_record.py` | every record and collection validates against estrec's schemas |
 

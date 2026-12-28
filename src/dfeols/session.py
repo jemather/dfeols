@@ -3442,7 +3442,8 @@ class Session:
         data : str or path
             The prepared dataset (its shard directory).
         fe : str or list of str
-            The session's FEs, e.g. `"route + carrier^quarter"`.
+            The session's FEs, e.g. `"route + carrier^quarter"`; varying slopes as in `fit`
+            (`"unit[t] + year"`, `fe[[x]]`, `fe[x, z]`).
         variables : str or list of str
             The variables to demean, e.g. `"lfare,hhi,dist"`; models can use these and
             variables added later.

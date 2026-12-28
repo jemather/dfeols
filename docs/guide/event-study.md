@@ -68,6 +68,9 @@ round 1 also sums each cell's `w^2`. `sunab_aggregate(r, agg, share_variance=)` 
 without refitting. The shares' rows are the estimation sample's; Stata's are the rows before
 reghdfe drops singletons, so the two differ only where singletons are dropped.
 
+`cells=True` (the cohort x period cell is one of the cell keys, so the shares and
+`share_variance=` stay exact) and `predict=` work as in `fit`.
+
 The workdir holds the regression (`fit/`), its result under the cells' names (`cells.json`),
 `result.json` and the record. `run["sunab"]` lists each cell with its weight, the shares
 behind each aggregate, and the never- and always-treated cohorts.

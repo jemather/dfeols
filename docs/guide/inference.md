@@ -163,6 +163,12 @@ p.p_value         # {outcome: two-sided randomization p}
   `test=` picks the term whose statistic is tested; every term's p-value is kept in
   `p.terms`. Interaction terms written with `i()` on the treatment are found
   automatically. A created regressor built on the treatment but not listed is refused.
+- **IV models** (`y ~ x | d ~ z`): permute an excluded instrument, as when the instrument was
+  randomized (an encouragement, a lottery). The test is then on the endogenous regressor's
+  coefficient by default (Imbens and Rosenbaum 2005); `test=` picks another. An exogenous
+  regressor can be permuted too and is tested on its own coefficient. Each draw refits the
+  model's estimator (2SLS, LIML, Fuller). The endogenous regressor itself cannot be permuted,
+  since its draws would need instruments of their own.
 - **`stat="t"`** (the default) uses the placebo's t statistic under the model's vcov.
   This test stays valid when effects are heterogeneous (Chung and Romano 2013). `stat="coef"`
   needs only cross-products: no SE pass, but it is an exact test only of the sharp null of
@@ -230,6 +236,13 @@ whatever the gaps:
 pl = s.placebo(m, "D", unit="generic", time="year", shifts=[-1, -2, -3],
                expression="year >= entry")
 ```
+
+In an IV model, shift an instrument or an exogenous regressor. Each lead enters the model as
+one more exogenous regressor next to the real instrument, so its coefficient is the
+reduced-form lead, fitted with the model's own estimator. `estimate=` names the coefficient the
+shifts are negative controls for (`Placebo.estimate`). It defaults to the endogenous
+regressor when an instrument is shifted; with several endogenous regressors you name one.
+Shifting the endogenous regressor is refused.
 
 In the synthetic panel at 8 million rows (200 × 2,000 × 20), all three leads pick up the pre-trend:
 
@@ -303,7 +316,7 @@ what happens when they aren't.
   them may know as much as one. From their per-cluster scores `calibrate` sees this; from
   `(name, coef, se)` numbers it can't, and takes them as independent. It then says so, and
   warns when they vary less than their own SEs. Scores are kept for one-way clustered
-  session fits; two-way clustered, IV and hetero fits give numbers only.
+  session fits, IV included; two-way clustered and hetero fits give numbers only.
 - **Controls must share the outcome's scale and its confounding.** In Parsons, the only
   candidates are the pitch situation before the call (`top`, `score_adv`, `inning`). They are
   balance checks on different scales, not negative controls for strike calls: calibrating on
@@ -718,6 +731,9 @@ folder; each has a `summary()`.
   standard errors for clustering? *Quarterly Journal of Economics* 138(1), 1–35.
 - Chung, E. and Romano, J. P. (2013). Exact and asymptotically robust permutation tests.
   *Annals of Statistics* 41(2), 484–507.
+- Imbens, G. W. and Rosenbaum, P. R. (2005). Robust, accurate confidence intervals with a weak
+  instrument: quarter of birth and education. *Journal of the Royal Statistical Society A*
+  168(1), 109–126.
 - Parsons, C. A., Sulaeman, J., Yates, M. C. and Hamermesh, D. S. (2011). Strike three:
   discrimination, incentives, and evaluation. *American Economic Review* 101(4), 1410–1435.
 - Schuemie, M. J., Ryan, P. B., DuMouchel, W., Suchard, M. A. and Madigan, D. (2014).

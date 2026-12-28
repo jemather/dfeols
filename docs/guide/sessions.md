@@ -4,7 +4,9 @@ A session demeans a set of declared variables on its FEs once, keeps the
 residualised columns on scratch, and fits models from them while it runs:
 coefficients and iid SEs from their Gram matrix with no pass over the data,
 hetero and CRV1 (one- or two-way) with one pass. Results equal `dfeols.fit`
-on the same sample.
+on the same sample. The FEs can carry varying slopes (`--fe "unit[t] + year"`, `fe[[x]]`,
+`fe[x, z]`), as in `fit`: crossing FEs with slopes are dense dummies, and with only slope-only
+FEs every model reports `Intercept`.
 
 ```bash
 dfeols session start flags --data /scratch/me/shards/db1b --fe "route + carrier^quarter" \
