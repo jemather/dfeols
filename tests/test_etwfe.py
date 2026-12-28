@@ -364,6 +364,8 @@ def test_poisson_errors(ppanel, tmp_path):
         dfeols.etwfe(ds, "y ~ x | unit + year", cohort="g", period="year", family="poisson", workdir=str(tmp_path))
     with pytest.raises(NotImplementedError, match="weights"):
         dfeols.etwfe(ds, "y ~ x", cohort="g", period="year", family="poisson", weights="state", workdir=str(tmp_path))
+    with pytest.raises(NotImplementedError, match="cells= or predict="):
+        dfeols.etwfe(ds, "y ~ x", cohort="g", period="year", family="poisson", cells=True, workdir=str(tmp_path))
 
 
 @pytest.mark.skipif(not _has_r(), reason="needs Rscript with etwfe, marginaleffects and jsonlite")
@@ -405,3 +407,29 @@ def test_poisson_vs_r_etwfe(ppanel, formula, tmp_path):
         assert all(ref[n][0] == 0 for n in ref if n not in a.coefnames)
         np.testing.assert_allclose(a.coef(), [ref[n][0] for n in a.coefnames], rtol=1e-8, atol=1e-10)
         np.testing.assert_allclose(np.sqrt(np.diag(a.vcov())), [ref[n][1] for n in a.coefnames], rtol=1e-5)
+
+
+@pytest.mark.parametrize("agg", [None, "simple", "event"])
+@pytest.mark.parametrize("kw", [dict(cluster="unit"), dict(vcov="iid", weights="w")])
+def test_cells_equals_rows(panel, kw, agg, tmp_path):
+    df, ds = panel
+    a = dfeols.etwfe(ds, "y ~ x | unit + year", cohort="g", period="year", agg=agg, workdir=str(tmp_path / "r"),
+                     log_every=1e9, record=False, **kw)  # fmt: skip
+    b = dfeols.etwfe(ds, "y ~ x | unit + year", cohort="g", period="year", agg=agg, workdir=str(tmp_path / "c"),
+                     log_every=1e9, record=False, cells=True, **kw)  # fmt: skip
+    assert a.N == b.N and a.coefnames == b.coefnames
+    np.testing.assert_allclose(b.coef(), a.coef(), rtol=1e-9, atol=1e-12)
+    np.testing.assert_allclose(b.vcov(), a.vcov(), rtol=1e-9, atol=1e-12 * np.abs(a.vcov()).max())
+
+
+def test_predict(panel, tmp_path):
+    """predict=: x'b + FE part + residual is y on every row of the sample."""
+    df, ds = panel
+    keep = ["unit", "year"]
+    r = dfeols.etwfe(ds, "y ~ x | unit + year", cohort="g", period="year", cluster="unit",
+                     workdir=str(tmp_path / "e"), log_every=1e9, record=False,
+                     predict=str(tmp_path / "p"), predict_keep=keep)  # fmt: skip
+    P = pl.read_parquet(tmp_path / "p" / "*.parquet")
+    assert P.height == r.N
+    y = P.join(df.select(*keep, "y"), on=keep)
+    np.testing.assert_allclose((y["xb"] + y["d"] + y["resid"]).to_numpy(), y["y"].to_numpy(), atol=1e-9)

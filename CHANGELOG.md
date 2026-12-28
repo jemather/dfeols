@@ -296,6 +296,11 @@ break the API).
   (`Calibration.near_copies`, `.spread`). On the Medicare Part D example two control sets give
   -0.80 and -1.09 for the same estimate of -0.79.
 
+- `sunab`, `eventstudy` and `etwfe` (Gaussian) take `cells=True` and `predict=`, as `fit`. On the
+  cell path the cohort x period cell is one of the cell keys, so each cell's weight and sum of
+  w^2 give the aggregation shares and `share_variance=` exactly; coefficients, vcovs and cell
+  weights equal the row path's to 1e-9, and sunab's predictions equal those of the same fit
+  with the dummies built by hand.
 
 ### Changed
 

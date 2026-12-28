@@ -1396,6 +1396,8 @@ def shard_cells(plan: Plan, shard_id: int, files: list[str]) -> dict:
         keys["cl"] = df[plan.cluster[1]].to_numpy().astype(np.int64)
     if plan.cluster2:  # two-way: the second cluster is constant within a cell too
         keys["cl2"] = df[plan.cluster2[1]].to_numpy().astype(np.int64)
+    if plan.factor:  # each cell in one dummy, so its sum of w^2 is the dummy's (sunab's shares)
+        keys["fac"] = df[plan.factor["name"]].to_numpy().astype(np.int64)
     kn = list(keys)
     frame = pl.DataFrame({**keys, "w": w, **{f"z{j}": Z[:, j] for j in range(p)}})
     W = pl.col("w").sum().over(kn)
@@ -1411,6 +1413,7 @@ def shard_cells(plan: Plan, shard_id: int, files: list[str]) -> dict:
         .agg(
             pl.len().alias("n"),
             pl.col("w").sum().alias("W"),
+            (pl.col("w") * pl.col("w")).sum().alias("W2"),
             *[((pl.col(f"z{j}") * pl.col("w")).sum() / pl.col("w").sum()).alias(f"m{j}") for j in range(p)],
             *[(pl.col("w") * pl.col(f"d{i}") * pl.col(f"d{j}")).sum().alias(f"c{i}_{j}") for i, j in pairs],
         )
@@ -1425,6 +1428,7 @@ def shard_cells(plan: Plan, shard_id: int, files: list[str]) -> dict:
         "key_names": kn,
         "n": cells["n"].to_numpy().astype(np.int64),
         "W": cells["W"].to_numpy(),
+        "W2": cells["W2"].to_numpy(),
         "m": cells.select([f"m{j}" for j in range(p)]).to_numpy(),
         "c": cells.select([f"c{i}_{j}" for i, j in pairs]).to_numpy(),
         "timing": {"read": 0.0, "total": time.perf_counter() - t0, "maxrss_gb": _maxrss_gb()},

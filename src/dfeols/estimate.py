@@ -408,7 +408,7 @@ def estimate_worker_gb(plan: Plan, rows: int, n_cols: int, cells: bool = False) 
     temporaries, Dask worker overhead ~1 GB)."""
     m = len(plan.formula.depvars) + len(plan.endog_names)
     if cells:
-        return cells_worker_gb(rows, n_cols, m + plan.k_x, len(plan.local_fes) + len(plan.global_fes) + 1)
+        return cells_worker_gb(rows, n_cols, m + plan.k_x, len(plan.local_fes) + len(plan.global_fes) + 1 + bool(plan.factor))
     path = worker_path(plan)
     scores = cluster_scores_gb(plan, rows)
     if plan.crossing_iterate:
@@ -528,7 +528,7 @@ def cells_worker_gb(rows: int, n_cols: int, p: int, n_keys: int) -> float:
     OSCER: 494k rows, p 4, 4 keys -> 1.1 GB observed (job 35624287)."""
     gb = 1.5 + rows * n_cols * 8 * 1.5 / 1e9
     gb += rows * (n_keys + 1 + 2 * p) * 8 * 2 / 1e9  # frame and the deviations
-    gb += rows * (2 + p + p * (p + 1) // 2 + n_keys) * 8 / 1e9  # the cells
+    gb += rows * (3 + p + p * (p + 1) // 2 + n_keys) * 8 / 1e9  # the cells (n, W, sum of w^2)
     return gb
 
 
@@ -1616,6 +1616,13 @@ def _fit_cells(
         info["steps"],
         fmt_td(time.time() - t1),
     )
+    # the regressors' weighted sums on the sample, and each factor level's sum of w^2: what
+    # the row path's round 1 gives dfeols.sunab and eventstudy (_internals)
+    Mx = df.select([f"m{j}" for j in range(mY, mY + plan.k_x)]).to_numpy()
+    acc["raw_s1"] = (a["W"][:, None] * Mx).sum(axis=0) if len(Mx) else np.zeros(plan.k_x)
+    if plan.factor:
+        acc["factor_w2"] = np.bincount(df["fac"].to_numpy(), weights=df["W2"].to_numpy(),
+                                       minlength=int(plan.factor["n"]) + 1)  # fmt: skip
     st = prog.stages["cells"]
     return {
         "acc": acc,
@@ -2326,6 +2333,9 @@ def fit(
         if dropped:
             log.info("dropped collinear regressors: %s", dropped)
         cross_values = {}  # fixef with cells=True: a second fit (_fixef_refit)
+        if _internals is not None:  # sunab and eventstudy: the cells' weights and layout
+            _internals.update(plan=plan, lin=sol.lin, coefnames=list(sol.coefnames), coef=np.asarray(sol.coef),
+                              raw_s1=acc["raw_s1"], load=dict(acc["load"]), factor_w2=acc.get("factor_w2"))  # fmt: skip
         peak = {"rss": cres["peak_rss"]}
         timing = cres["timing"]
     else:

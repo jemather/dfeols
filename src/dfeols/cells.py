@@ -63,12 +63,12 @@ def combine(
         p = r["m"].shape[1]
         cols = {k: r["keys"][:, i] for i, k in enumerate(r["key_names"])}
         cols["shard"] = np.full(len(r["n"]), r["shard"], np.int64)
-        cols.update(n=r["n"], W=r["W"])
+        cols.update(n=r["n"], W=r["W"], W2=r.get("W2", r["W"]))
         cols.update({f"m{j}": r["m"][:, j] for j in range(p)})
         cols.update({f"c{q}": r["c"][:, q] for q in range(r["c"].shape[1])})
         frames.append(pl.DataFrame(cols))
     df = pl.concat(frames)
-    keys = [c for c in df.columns if c[0] in "lg" or c in ("cl", "cl2")]
+    keys = [c for c in df.columns if c[0] in "lg" or c in ("cl", "cl2", "fac")]
     if n_local or cluster_local or cluster2_local:
         return df
     # merge cells that span shards
@@ -79,6 +79,7 @@ def combine(
     tot = df.group_by(keys).agg(
         pl.col("n").sum(),
         pl.col("W").sum().alias("Wt"),
+        pl.col("W2").sum(),
         *[((pl.col(m) * pl.col("W")).sum() / pl.col("W").sum()).alias("M" + m[1:]) for m in ms],
     )
     j = df.join(tot.select(keys + ["M" + m[1:] for m in ms]), on=keys)

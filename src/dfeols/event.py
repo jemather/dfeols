@@ -494,8 +494,6 @@ def sunab(
         of the fit; `run["sunab"]` has the cells, their weights and shares, and the never- and
         always-treated cohorts.
     """
-    if "cells" in fit_kw or "predict" in fit_kw:
-        raise NotImplementedError("sunab: not with cells= or predict=")
     record_kw = dict(publication=publication, redact=redact, record_level=record_level, purpose=purpose)
     cells = _event_fit("sunab", ds, formula, cohort, period, ref_p=ref_p, ref_c=ref_c, window=None,
                        executor=executor, workdir=workdir, label=label, record=record, record_kw=record_kw,
@@ -544,8 +542,6 @@ def eventstudy(
         One coefficient per relative period, named `<period>::<k>`, and the formula's other
         regressors; `run["eventstudy"]` has the dummies and their rows.
     """
-    if "cells" in fit_kw or "predict" in fit_kw:
-        raise NotImplementedError("eventstudy: not with cells= or predict=")
     record_kw = dict(publication=publication, redact=redact, record_level=record_level, purpose=purpose)
     res = _event_fit("eventstudy", ds, formula, cohort, period, ref_p=ref_p, ref_c=None, window=window,
                      executor=executor, workdir=workdir, label=label, record=record, record_kw=record_kw,

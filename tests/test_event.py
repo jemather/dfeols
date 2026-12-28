@@ -397,3 +397,51 @@ def test_vs_eventstudyinteract(panel, weights, tmp_path):
     assert r.N == N
     np.testing.assert_allclose(r.coef()[i], [b for b, _ in est], rtol=1e-5)
     np.testing.assert_allclose(np.sqrt(np.diag(r.vcov()))[i], [s for _, s in est], rtol=1e-6)
+
+
+@pytest.mark.parametrize("kw", [dict(agg=None, cluster="unit"),
+                                dict(agg="att", cluster="state", weights="w", share_variance=True),
+                                dict(agg="cohort", vcov="iid")])  # fmt: skip
+def test_sunab_cells_equals_rows(panel, kw, tmp_path):
+    """cells=True: the same coefficients, vcov, cell weights and sums of w^2 (share variance)."""
+    df, ds = panel
+    a = dfeols.sunab(ds, "y ~ x | unit + year", cohort="g", period="year", workdir=str(tmp_path / "r"),
+                     log_every=1e9, record=False, **kw)  # fmt: skip
+    b = dfeols.sunab(ds, "y ~ x | unit + year", cohort="g", period="year", workdir=str(tmp_path / "c"),
+                     log_every=1e9, record=False, cells=True, **kw)  # fmt: skip
+    assert a.N == b.N and a.coefnames == b.coefnames
+    _close(b, a.coefnames, a.coef(), a.vcov(), rtol=1e-9)
+    ca, cb = a.run["sunab"]["cells"], b.run["sunab"]["cells"]
+    np.testing.assert_allclose([c["weight"] for c in cb], [c["weight"] for c in ca], rtol=1e-12)
+    np.testing.assert_allclose([c["weight2"] for c in cb], [c["weight2"] for c in ca], rtol=1e-12)
+    assert b.run["sunab"]["n_always_treated_dropped"] == a.run["sunab"]["n_always_treated_dropped"] > 0
+
+
+def test_eventstudy_cells_equals_rows(panel, tmp_path):
+    df, ds = panel
+    kw = dict(cluster="state", weights="w", window=(-3, 3), log_every=1e9, record=False)
+    a = dfeols.eventstudy(ds, "y ~ x | unit + year", cohort="g", period="year", workdir=str(tmp_path / "r"), **kw)
+    b = dfeols.eventstudy(ds, "y ~ x | unit + year", cohort="g", period="year", workdir=str(tmp_path / "c"),
+                          cells=True, **kw)  # fmt: skip
+    assert a.N == b.N
+    _close(b, a.coefnames, a.coef(), a.vcov(), rtol=1e-9)
+
+
+def test_sunab_predict_equals_manual(panel, tmp_path):
+    """predict=: each row's x'b, FE part and residual, as the hand-built dummies' fit."""
+    df, ds = panel
+    mdf, cols = _manual(df)
+    keep = ["unit", "year"]
+    _reference(mdf, cols, tmp_path, cluster="unit", predict=str(tmp_path / "pm"), predict_keep=keep)
+    for fn, extra in ((dfeols.sunab, {"agg": None}), (dfeols.eventstudy, {})):
+        r = fn(ds, "y ~ x | unit + year", cohort="g", period="year", cluster="unit",
+               workdir=str(tmp_path / fn.__name__), log_every=1e9, record=False,
+               predict=str(tmp_path / f"p_{fn.__name__}"), predict_keep=keep, **extra)  # fmt: skip
+        P = pl.read_parquet(tmp_path / f"p_{fn.__name__}" / "*.parquet").sort(keep)
+        assert P.height == r.N
+        if fn is dfeols.sunab:
+            Q = pl.read_parquet(tmp_path / "pm" / "*.parquet").sort(keep)
+            for c in ("xb", "d", "resid"):
+                np.testing.assert_allclose(P[c].to_numpy(), Q[c].to_numpy(), rtol=1e-9, atol=1e-10)
+        y = P.join(df.select(*keep, "y"), on=keep)
+        np.testing.assert_allclose((y["xb"] + y["d"] + y["resid"]).to_numpy(), y["y"].to_numpy(), atol=1e-9)

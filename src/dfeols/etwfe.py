@@ -379,8 +379,6 @@ def etwfe(
         ds = Dataset.open(ds)
     executor = executor or SerialExecutor()
     t_start = _time.time()
-    if "cells" in fit_kw or "predict" in fit_kw:
-        raise NotImplementedError("etwfe: not with cells= or predict=")
     lhs_, _, rhs_ = formula.partition("~")
     if "|" not in rhs_ and intercept_written(rhs_):  # `y ~ 1` with no FEs (family="poisson"): no covariates
         f = replace(parse(f"{lhs_} ~ __none__"), terms=(), intercept=rhs_.strip() == "1")
@@ -391,6 +389,8 @@ def etwfe(
     if family not in ("gaussian", "poisson"):
         raise ValueError(f"etwfe: family={family!r}: 'gaussian' or 'poisson'")
     poisson = family == "poisson"
+    if poisson and (fit_kw.get("cells") or fit_kw.get("predict") is not None):
+        raise NotImplementedError("etwfe(family='poisson'): not with cells= or predict= (fit_glm takes neither)")
     if poisson and f.fes:
         raise ValueError("etwfe(family='poisson'): no FE part; cohort and period enter as dummies (R's fe = 'none')")
     if poisson and fit_kw.get("weights"):
