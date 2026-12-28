@@ -296,6 +296,14 @@ break the API).
   (`Calibration.near_copies`, `.spread`). On the Medicare Part D example two control sets give
   -0.80 and -1.09 for the same estimate of -0.79.
 
+- `did2s` and `did_imputation` cluster two ways (`cluster="a + b"`): the GMM meat is
+  M_a + M_b - M_ab (Cameron, Gelbach and Miller 2011), each from the rows' scores by a, b and
+  a&b; equal to the dense estimator's on the row and CG paths, nested and crossing clusters.
+  The record lists both clusters and their counts.
+- `did2s` and `did_imputation` take several first-stage FEs nested in the partition (unit +
+  state-by-year with shards by state): one, the unit, is still solved per unit, and the others
+  are absorbed as crossing FEs (`build_plan(as_crossing=)`); equal to the dense estimator. A
+  hash-coded FE (distributed prep) is refused there.
 - `fit_glm(..., weights=)`: prior weights, as fixest's `feglm(weights =)`. They multiply each
   row's working weight and deviance in every IRLS step and in the step control (global and
   block halving), and the log-likelihood is the weighted sum; rows of weight 0 are left out.
@@ -469,6 +477,9 @@ break the API).
 
 ### Fixed
 
+- `fit` with two-way `cluster=` and a vcov other than CRV1 (`vcov="iid"` or `"hetero"`) no longer
+  fails in round 2 (KeyError 'c1_') when a cluster crosses the partition, and the workers skip
+  the cluster sums nothing uses.
 - A pass whose tasks go through the feeder (a crossing-FE fit's round 1 and CG steps, or tasks
   sharing a large argument) that starts with no worker connected waits for workers and hands
   the tasks out as they join. Before, it submitted every task, with its parts and rest, at once:

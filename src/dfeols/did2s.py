@@ -136,13 +136,15 @@ def did2s(
     treatment : str
         0/1 (or boolean) column; the first stage uses the rows where it is 0.
     cluster : str
-        Cluster variable (encoded in prep), required as in pyfixest, R and Stata.
+        Cluster variable (encoded in prep), required as in pyfixest, R and Stata; `"a + b"`
+        clusters two ways, B (M_a + M_b - M_ab) B (Cameron, Gelbach and Miller 2011).
     weights : str, optional
         Analytic weights, used in both stages.
     unit, time : str, optional
         The first-stage FEs that are the panel's unit and period, for the record's design and
         unit and period counts. Default: with two FEs, the one nested in the partition is the
-        unit and the other the period.
+        unit and the other the period. Of several FEs nested in the partition, stage 1 solves the
+        unit (else the first) per unit and absorbs the others as crossing FEs.
     executor, workdir, label, crossing_fe, max_dummy_levels, drop_singletons, collin_tol, \
 iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
         As `fit`, for stage 1. The workdir holds stage 1's fit (`stage1/`) and predictions
@@ -186,12 +188,17 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
                   drop_singletons=drop_singletons, crossing_fe=crossing_fe)  # fmt: skip
 
     p1 = build_plan(ds, f1_text, vcov="iid", executor=executor, subset=subset, **fit_kw)
-    if len(p1.local_fes) > 1:
-        raise NotImplementedError(
-            f"did2s: at most one first-stage FE nested in the partition, not {[n for n, _ in p1.local_fes]}"
-        )
-    if p1.cluster2:
-        raise NotImplementedError("did2s: one-way clustering only")
+    # one FE nested in the partition is solved in closed form per unit (module notes): the unit
+    # if given and nested, else the first; any other nested FE is absorbed as a crossing one
+    nested_fes = [n for n, _ in p1.local_fes]
+    keep_local = unit if unit in nested_fes else (nested_fes[0] if nested_fes else None)
+    as_crossing = tuple(n for n in nested_fes if n != keep_local)
+    if as_crossing:
+        p1 = build_plan(ds, f1_text, vcov="iid", executor=executor, subset=subset, as_crossing=as_crossing,
+                        **fit_kw)  # fmt: skip
+        log.info("did2s: first-stage FE%s %s nested in the partition but absorbed as crossing (one, %s, "
+                 "is solved per unit)", "s" if len(as_crossing) > 1 else "", ", ".join(as_crossing),
+                 keep_local)  # fmt: skip
     unit, time_ = _unit_time(p1, unit, time)
     # three or more FEs: rows whose FE sum isn't identified, by a null-space test (module notes)
     check_sums = len(p1.local_fes) + len(p1.global_fes) >= 3
@@ -254,7 +261,7 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
              label=f"{label}:stage1", collin_tol=collin_tol, iter_tol=iter_tol, iter_maxiter=iter_maxiter,
              level_space_gb=level_space_gb, crossing_precond=crossing_precond, log_every=log_every,
              record=False, predict=pred_dir, predict_keep=(ROW,), _fixef_crossing=True, _internals=internals,
-             _cg_rhs=cg_rhs if p1.crossing_iterate else None, **fit_kw)  # fmt: skip
+             _cg_rhs=cg_rhs if p1.crossing_iterate else None, _as_crossing=as_crossing, **fit_kw)  # fmt: skip
     plan1, lin = internals["plan"], internals["lin"]
     iterate = plan1.crossing_iterate
     if iterate != p1.crossing_iterate:
@@ -320,9 +327,17 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
             g_const = gamma[k_tot - 1]
 
     # ---------------- pass C: scores ----------------
+    locals_ = (bool(plan1.cluster_local),) + (
+        (bool(plan1.cluster2_local), bool(plan1.cluster_local or plan1.cluster2_local)) if plan1.cluster2 else ()
+    )
     out = _run_pass(executor, prog, ds, rows, spec, "scores", (beta2, g_x, g_lev, g_const, acc.get("tau")),
-                    "did2s_scores", "did2s scores", cluster_local=plan1.cluster_local)  # fmt: skip
+                    "did2s_scores", "did2s scores", cluster_local=locals_)  # fmt: skip
     meat, G = out["meat"], out["G"]
+    n_clusters = {plan1.cluster[0]: G}
+    if plan1.cluster2:  # two-way (Cameron, Gelbach and Miller 2011): M_a + M_b - M_ab, G the smaller
+        meat = meat + out["meat2"] - out["meat12"]
+        n_clusters[plan1.cluster2[0]] = out["G2"]
+        G = min(G, out["G2"])
     V = bread @ meat[np.ix_(k2i, k2i)] @ bread
     tss = acc["sum_y2"] - acc["sum_y"] ** 2 / acc["sumw2"] if acc["sumw2"] else float("nan")
     names = [x2_names[i] for i in k2i]
@@ -355,7 +370,7 @@ iter_tol, iter_maxiter, level_space_gb, crossing_precond, log_every
         n_cross_component=int(acc["n_cross"]),
         n_fe_sum_not_identified=fe_sum_check["rows"] if fe_sum_check else 0,
         rows_read=int(acc["rows"]),
-        n_clusters={cluster: G},
+        n_clusters=n_clusters,
         did2s={
             "unit": unit,
             "time": time_,
@@ -543,7 +558,7 @@ def _null_iterate(plan, acc, present, ds, executor, prog, rows, wd, label, tol, 
     return {"x": np.zeros((len(plan.colnames), 2)), "lev": nv, "const": np.zeros(2), "cg": sub.get("cg")}  # fmt: skip
 
 
-def _run_pass(executor, prog, ds, rows, spec, mode, state, stage, title, cluster_local=False) -> dict:
+def _run_pass(executor, prog, ds, rows, spec, mode, state, stage, title, cluster_local=(False,)) -> dict:
     """One did2s pass over the shards (shard_did2s), its results summed."""
     P = _global_layout(spec["plan"])[2]
     k2 = spec["k2"]
@@ -552,9 +567,13 @@ def _run_pass(executor, prog, ds, rows, spec, mode, state, stage, title, cluster
         acc["c_lev"] = np.zeros((P, k2))
     scores: list = []
 
+    sfxs = ("", "2", "12")[: 1 if len(cluster_local) == 1 else 3]
+    scores: dict = {sfx: [] for sfx in sfxs}
+
     def on(tid, r):
-        if "codes" in r:
-            scores.append((r.pop("codes"), r.pop("scores")))
+        for sfx in sfxs:
+            if f"codes{sfx}" in r:
+                scores[sfx].append((r.pop(f"codes{sfx}"), r.pop(f"scores{sfx}")))
         if "c_idx" in r:
             acc["c_lev"][r.pop("c_idx")] += r.pop("c_vals")
         for k in ("edges", "levels"):
@@ -592,16 +611,18 @@ def _run_pass(executor, prog, ds, rows, spec, mode, state, stage, title, cluster
             "a tighter iter_tol makes the null vector exact enough"
         )
     if mode == "scores":
-        if cluster_local:
-            acc.setdefault("meat", np.zeros((k2, k2)))
-            acc["G"] = int(acc.get("G", 0))
-        else:
-            allc = np.concatenate([c for c, _ in scores]) if scores else np.zeros(0, np.int64)
-            uniq, inv = np.unique(allc, return_inverse=True)
-            S = np.zeros((len(uniq), k2))
-            if len(allc):
-                np.add.at(S, inv, np.concatenate([s for _, s in scores]))
-            acc["meat"], acc["G"] = S.T @ S, len(uniq)
+        for sfx, local in zip(sfxs, cluster_local):
+            if local:
+                acc.setdefault(f"meat{sfx}", np.zeros((k2, k2)))
+                acc[f"G{sfx}"] = int(acc.get(f"G{sfx}", 0))
+            else:
+                sc = scores[sfx]
+                allc = np.concatenate([c for c, _ in sc]) if sc else np.zeros(0, np.int64)
+                uniq, inv = np.unique(allc, return_inverse=True)
+                S = np.zeros((len(uniq), k2))
+                if len(allc):
+                    np.add.at(S, inv, np.concatenate([s for _, s in sc]))
+                acc[f"meat{sfx}"], acc[f"G{sfx}"] = S.T @ S, len(uniq)
     return acc
 
 
@@ -833,16 +854,29 @@ def shard_did2s(spec: dict, shard_id: int, files: list[str], mode: str, state) -
         np.add.at(sz, u[s1], w[s1, None] * zg[s1])
         g_r = g_r + (bbar - np.divide(sz, n_i[:, None], out=np.zeros_like(sz), where=n_i[:, None] > 0))[u]
     s = w2[:, None] * X2 * e2[:, None] - np.where(s1, w * e1, 0.0)[:, None] * g_r
-    cl = df[plan.cluster[1]].to_numpy()
     use = s1 | st2
-    uq, inv = np.unique(cl[use], return_inverse=True)
-    S = np.zeros((len(uq), k2))
-    np.add.at(S, inv, s[use])
     out = {"rss": float((w2 * e2 * e2).sum())}
-    if plan.cluster_local:
-        out.update(meat=S.T @ S, G=len(uq))
-    else:
-        out.update(codes=uq, scores=S)
+    for sfx, cl, local in _score_clusters(plan, df):
+        uq, inv = np.unique(cl[use], return_inverse=True)
+        S = np.zeros((len(uq), k2))
+        np.add.at(S, inv, s[use])
+        if local:
+            out.update({f"meat{sfx}": S.T @ S, f"G{sfx}": len(uq)})
+        else:
+            out.update({f"codes{sfx}": uq, f"scores{sfx}": S})
+    return out
+
+
+def _score_clusters(plan, df: pl.DataFrame) -> list:
+    """The clusterings the GMM meat sums over: (suffix, codes, nested in the shard). One-way:
+    the cluster; two-way: a, b and their intersection, coded a * levels_b + b (as sessions
+    code it), nested in the shard when either is."""
+    a = df[plan.cluster[1]].to_numpy().astype(np.int64)
+    out = [("", a, bool(plan.cluster_local))]
+    if plan.cluster2:
+        b = df[plan.cluster2[1]].to_numpy().astype(np.int64)
+        out += [("2", b, bool(plan.cluster2_local)),
+                ("12", a * int(plan.cluster2[2]) + b, bool(plan.cluster_local or plan.cluster2_local))]  # fmt: skip
     return out
 
 

@@ -597,7 +597,7 @@ def _first_stage_vcov_tables(iv: dict) -> list[dict]:
 
 def _clusters(r) -> list[str]:
     """The cluster variables: one, or two for two-way clustering ("a+b")."""
-    return r.cluster.split("+") if r.cluster else []
+    return [c.strip() for c in r.cluster.split("+")] if r.cluster else []
 
 
 def _ssc(
@@ -1329,8 +1329,8 @@ def _did2s_estimation(r, y, *, publication=None, title=None, tags=None, notes=No
         "labels": list(r.coefnames),
         "data": V,
         "type": "two_stage_gmm",
-        "cluster": [r.cluster],
-        "n_clusters": {r.cluster: r.G},
+        "cluster": _clusters(r),
+        "n_clusters": (r.run or {}).get("n_clusters") or {r.cluster: r.G},
         "n_clusters_min": r.G,
         "ssc": {
             "convention": "dfeols",

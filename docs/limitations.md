@@ -27,9 +27,10 @@
   avoids them). Above it they take the sparse path, which needs each connected
   component of the local FEs within a shard to have at most 20,000 levels outside
   its largest FE.
-- **`did2s` and `did_imputation`** take at most one first-stage FE nested in the partition
-  and one-way clustering. With three or more first-stage FEs, rows whose FE sum stage 1
-  does not identify are dropped and counted (Borusyak, Jaravel & Spiess 2024, Prop. A1).
+- **`did2s` and `did_imputation`** solve one first-stage FE nested in the partition per unit;
+  any other nested FE is absorbed as a crossing FE, so it needs dense codes (a hash-coded FE
+  from distributed prep is refused). With three or more first-stage FEs, rows whose FE sum
+  stage 1 does not identify are dropped and counted (Borusyak, Jaravel & Spiess 2024, Prop. A1).
 - **`etwfe`, `sunab` and `eventstudy`** have no IV part; `etwfe(family="poisson")` takes no
   `cells=True` (as `fit_glm`) and no weights.
 - **Inference tools:** design-based variances (AAIW) are for unweighted OLS; permutation and

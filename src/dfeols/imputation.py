@@ -82,7 +82,7 @@ def did_imputation(
     first_stage : str
         `"~ 0 | unit + year"`, optionally with covariates, as `dfeols.did2s`.
     cluster : str
-        Cluster variable.
+        Cluster variable; `"a + b"` clusters two ways, as `did2s`.
     horizon : None, True or list of int
         None: one estimate, the average effect on the treated rows (`ATT`). True: one per
         horizon (periods since treatment, from 0). A list: those horizons.

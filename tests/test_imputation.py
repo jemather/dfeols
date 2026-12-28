@@ -66,13 +66,17 @@ def _exact(d, horizons=None, weights=None, cluster="unit", covs=(), r_weights=Fa
         v = -(w[:, None] * Z) @ np.linalg.lstsq(Z[s1].T @ (w[s1, None] * Z[s1]), Z[D].T @ wtr[D], rcond=None)[0]
     v[D] = wtr[D]
     grp = pd.factorize(pd.Series(list(zip(g, rel))))[0]
-    cl = pd.factorize(d[cluster])[0]
+    if "+" in cluster:  # two-way: the squared cluster sums of a and b less those of a&b
+        a, b_ = (d[c.strip()].astype(str) for c in cluster.split("+"))
+        cls = [(pd.factorize(a)[0], 1), (pd.factorize(b_)[0], 1), (pd.factorize(a + "|" + b_)[0], -1)]
+    else:
+        cls = [(pd.factorize(d[cluster])[0], 1)]
     se = []
     for j in range(v.shape[1]):
         num = np.bincount(grp, weights=v[:, j] ** 2 * adj * D)
         den = np.bincount(grp, weights=v[:, j] ** 2 * D)
         e = adj - np.where(den > 0, num / np.where(den > 0, den, 1), 0.0)[grp] * D
-        se.append(np.sqrt((np.bincount(cl, weights=v[:, j] * e) ** 2).sum()))
+        se.append(np.sqrt(sum(sg * (np.bincount(cl, weights=v[:, j] * e) ** 2).sum() for cl, sg in cls)))
     return wtr.T @ adj, np.array(se), n, noid, [h for h, k in zip(hs, keep) if k]
 
 
@@ -80,7 +84,7 @@ def _exact(d, horizons=None, weights=None, cluster="unit", covs=(), r_weights=Fa
 def panel(tmp_path_factory):
     df = _panel()
     ds = dfeols.prep(df, shard_dir=tmp_path_factory.mktemp("imp"), partition="unit",
-                     fixed_effects=["unit", "year"], clusters=["unit", "state"], target_rows=1200)  # fmt: skip
+                     fixed_effects=["unit", "year"], clusters=["unit", "state", "year"], target_rows=1200)  # fmt: skip
     return df, ds
 
 
@@ -89,6 +93,8 @@ CASES = [
     dict(horizon=True),
     dict(horizon=True, weights="w", cluster="state"),  # a cluster crossing the partition
     dict(horizon=[0, 1, 2], first_stage="~ x | unit + year"),
+    dict(horizon=True, cluster="unit + year"),  # two-way
+    dict(weights="w", cluster="state + year"),  # two-way, both crossing the partition
 ]
 
 

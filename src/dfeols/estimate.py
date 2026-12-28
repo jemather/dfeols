@@ -184,6 +184,7 @@ def build_plan(
     extra_columns: tuple[str, ...] = (),
     subset: str | None = None,
     factor: dict | None = None,
+    as_crossing: tuple[str, ...] = (),
 ) -> Plan:
     """Resolve a specification against a dataset into the plan `fit` runs.
 
@@ -200,6 +201,10 @@ def build_plan(
         `fit`'s row condition (`i()` levels are the subset's).
     factor : dict, optional
         A cell column made at load time (`Plan.factor`; `dfeols.sunab`).
+    as_crossing : tuple of str
+        FEs nested in the partition to absorb as crossing ones (dummies, sparse sums or CG;
+        `dfeols.did2s` keeps one nested FE, its unit). Their codes must be dense (not hash
+        ids from distributed prep).
 
     Returns
     -------
@@ -212,7 +217,12 @@ def build_plan(
         if key not in ds.fes:
             raise KeyError(f"FE {t.base!r} was not encoded by prep(); available: {list(ds.fes)}")
         m = ds.fes[key]
-        if m["nested_in_partition"]:
+        if m["nested_in_partition"] and key in as_crossing and (m.get("id") == "hash" or not m.get("n_levels")):
+            raise NotImplementedError(
+                f"FE {key!r} has hash ids (distributed prep, {m.get('n_levels') or '?'} levels): it can only "
+                "be absorbed nested in the partition"
+            )
+        if m["nested_in_partition"] and key not in as_crossing:
             local.append((key, m["column"]))
         else:
             glob.append((key, m["column"], m["n_levels"]))
@@ -1966,6 +1976,7 @@ def fit(
     _internals: dict | None = None,
     _cg_rhs=None,
     _factor: dict | None = None,
+    _as_crossing: tuple[str, ...] = (),
 ) -> Result:
     """Estimate an HDFE OLS or IV model on a prepared, sharded dataset.
 
@@ -2137,7 +2148,8 @@ def fit(
         # expensive: iterative (3+ local FEs, or 2 with fe_method="iterate"). With one local FE the
         # exact one-pass demean is cheaper than writing and re-reading
         # n x k doubles on shared scratch.
-        n_local = sum(1 for t in probe.fe_terms if ds.fes.get(t.base, {}).get("nested_in_partition"))
+        n_local = sum(1 for t in probe.fe_terms
+                      if ds.fes.get(t.base, {}).get("nested_in_partition") and t.base not in _as_crossing)  # fmt: skip
         cache = n_local >= 3 or (n_local == 2 and fe_method in ("iterate", "pcg"))
     cache = bool(cache)
     iv_opts = {"estimator": estimator, "fuller": fuller} if probe.iv else {}
@@ -2156,6 +2168,7 @@ def fit(
         cluster=cluster_key(cluster), weights=weights, singletons=drop_singletons, **iv_opts,
         **({"subset": _expr.canonical(subset)} if subset is not None else {}),
         **({"factor": repr(sorted(_factor.items()))} if _factor else {}),
+        **({"as_crossing": sorted(_as_crossing)} if _as_crossing else {}),
     )
     wd = Path(workdir) if workdir else ds.root / "runs" / spec_id
     wd.mkdir(parents=True, exist_ok=True)
@@ -2176,6 +2189,7 @@ def fit(
         extra_columns=tuple(_glm["cols"]) if _glm else tuple(_sidecar["cols"]) if _sidecar else (),
         subset=subset,
         factor=_factor,
+        as_crossing=tuple(_as_crossing),
     )
     if _sidecar:  # fixef with IV or cells: the residual, fitted on the FEs alone (dfeols.fixef)
         plan = dataclasses.replace(plan, sidecar_dir=str(_sidecar["read"]), sidecar_cols=tuple(_sidecar["cols"]))
@@ -2676,6 +2690,8 @@ def fit(
                 acc2[pre + "rss"] += r[pre + "rss"]
                 if acc2[pre + "hetero"] is not None:
                     acc2[pre + "hetero"] += r[pre + "meat_hetero"]
+                if "CRV1" not in plan.vcov_types:  # two-way: workers sum the clusters anyway
+                    continue
                 for cp, *_ in cps:
                     px = pre + cp
                     if px + "meat_crv" in r:

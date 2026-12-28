@@ -93,9 +93,12 @@ the cohorts. Validation warns about it, and that is its only message.
 
 ## Limits (for now)
 
-- At most one first-stage FE nested in the partition (typically the unit), and no varying
-  slopes. Any number of crossing FEs is fine, on any path.
-- One-way clustering, one outcome.
+- One first-stage FE nested in the partition is solved per unit (the `unit=` FE if it is
+  nested, else the first); any other nested FE is absorbed as a crossing one (dummies,
+  sparse sums or CG, as `crossing_fe=` chooses), which needs dense codes (not hash ids from
+  distributed prep). No varying slopes. Any number of crossing FEs is fine, on any path.
+- One- or two-way clustering (`cluster="a + b"`: B (M_a + M_b - M_ab) B, Cameron, Gelbach
+  and Miller 2011, no small-sample factor). One outcome.
 
 ## Validation
 

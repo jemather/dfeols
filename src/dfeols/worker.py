@@ -1753,8 +1753,8 @@ def shard_round2(plan: Plan, shard_id: int, files: list[str], lin: dict) -> dict
             t_p = time.perf_counter()
             out["predicted"] = _write_prediction(plan, shard_id, files, g, E)
             T["predict"] = time.perf_counter() - t_p
-        if plan.cluster2 is None:
-            _meat(plan, X, E, w, cl, out, prefix)
+        if plan.cluster2 is None or "CRV1" not in plan.vcov_types:  # no CRV1: no cluster sums
+            _meat(plan, X, E, w, cl if plan.cluster2 is None else cl[:, 0], out, prefix)
             continue
         # two-way (Cameron, Gelbach and Miller): the meats of a, b and the intersection a&b
         # (codes a * levels_b + b, nested in the partition if either is), combined on the

@@ -4,6 +4,7 @@ own FE-recovery error (about 1e-6: pyfixest's fixef() is iterative)."""
 
 import functools
 import importlib
+import json
 import warnings
 
 import numpy as np
@@ -105,10 +106,18 @@ def _exact(pdf, x2, cluster, weights=None, covs=(), drop_singletons=False, fes=(
     X10 = X1 * s1[:, None]
     Gam = np.linalg.lstsq(X10.T @ (w[:, None] * X10), X1.T @ (w[:, None] * x2), rcond=None)[0]
     s = w[:, None] * x2 * e2[:, None] - (w * np.where(s1, yt, 0.0))[:, None] * (X10 @ Gam)
-    cl = pd.factorize(pdf[cluster])[0]
-    S = np.zeros((cl.max() + 1, x2.shape[1]))
-    np.add.at(S, cl, s)
-    return b, B @ (S.T @ S) @ B, n, int((~imp).sum())
+    def meat(codes):
+        cl = pd.factorize(codes)[0]
+        S = np.zeros((cl.max() + 1, x2.shape[1]))
+        np.add.at(S, cl, s)
+        return S.T @ S
+
+    if "+" in cluster:  # two-way: M_a + M_b - M_ab
+        a, b_ = (pdf[c.strip()].astype(str) for c in cluster.split("+"))
+        M = meat(a) + meat(b_) - meat(a + "|" + b_)
+    else:
+        M = meat(pdf[cluster])
+    return b, B @ M @ B, n, int((~imp).sum())
 
 
 def _split_panel(seed=13, n_units=200, periods=10):
@@ -130,7 +139,7 @@ def _x2(pdf, second):
 
 def _prep(df, path, partition="unit"):
     return dfeols.prep(
-        df, shard_dir=path, partition=partition, fixed_effects=["unit", "time"], clusters=["unit", "state"],
+        df, shard_dir=path, partition=partition, fixed_effects=["unit", "time"], clusters=["unit", "state", "time"],
         target_rows=1200,
     )  # fmt: skip
 
@@ -408,3 +417,61 @@ def test_constant_untreated_outcome_no_warning(unbalanced, tmp_path):
                          log_every=1e9)  # fmt: skip
     s1 = __import__("json").loads((tmp_path / "fit" / "stage1" / "result.json").read_text())
     assert np.isnan(next(iter(s1["outcomes"].values()))["r2_within"]) and np.isfinite(r.coef()).all()
+
+
+@pytest.mark.parametrize("cluster", ["unit + time", "state + time"])  # nested + crossing; both crossing
+@pytest.mark.parametrize("crossing_fe", ["dense", "iterate"])
+def test_two_way_clustering(unbalanced, cluster, crossing_fe, tmp_path):
+    """Two-way clustering: B (M_a + M_b - M_ab) B, against the dense estimator's own scores."""
+    df, ds = unbalanced
+    kw = dict(crossing_fe=crossing_fe, iter_tol=1e-13, workdir=str(tmp_path), log_every=1e9)
+    r = dfeols.did2s(ds, "y", "~ 0 | unit + time", "~ i(rel, ref=-1.0)", "D", cluster, weights="w", **kw)
+    _check(r, df.to_pandas(), "~ 0 | unit + time", "~ i(rel, ref=-1.0)", cluster, "w",
+           rtol=1e-10 if crossing_fe == "dense" else 1e-7)  # fmt: skip
+    a, b = (c.strip() for c in cluster.split("+"))
+    assert set(r.run["n_clusters"]) == {a, b} and r.G == min(r.run["n_clusters"].values())
+    import estrec
+
+    rec = json.loads((tmp_path / "result.estrec.json").read_text())
+    assert not [i for i in estrec.validate(rec, base_dir=tmp_path) if i.level == "error"]
+    vc = rec["structures"]["vcov"][0]
+    assert vc["cluster"] == [a, b] and vc["n_clusters"] == r.run["n_clusters"] and vc["n_clusters_min"] == r.G
+
+
+
+@pytest.mark.parametrize("crossing_fe", ["dense", "iterate"])
+@pytest.mark.parametrize("unit", [None, "unit"])
+def test_second_nested_fe_absorbed_as_crossing(crossing_fe, unit, tmp_path):
+    """unit + time + state^time with shards by state: unit and state^time are both nested in
+    the partition; the unit is solved per unit, state^time as a crossing FE. Equal to the
+    dense estimator (any number of FEs: the null-space test)."""
+    df = _panel(seed=7, unbalanced=True).with_columns(st=pl.col("state") * 100 + pl.col("time"))
+    ds = dfeols.prep(df, shard_dir=tmp_path / "sh", partition="state", fixed_effects=["unit", "time", "st"],
+                     clusters=["unit", "state"], target_rows=1200)  # fmt: skip
+    assert ds.fes["unit"]["nested_in_partition"] and ds.fes["st"]["nested_in_partition"]
+    first = "~ 0 | unit + time + st"
+    r = dfeols.did2s(ds, "y", first, "~ i(rel, ref=-1.0)", "D", "state", weights="w", unit=unit, time="time",
+                     crossing_fe=crossing_fe, iter_tol=1e-13, workdir=str(tmp_path / "r"), log_every=1e9)  # fmt: skip
+    pdf = df.to_pandas()
+    b, V, N, noid = _exact(pdf, _x2(pdf, "~ i(rel, ref=-1.0)"), "state", "w", fes=("unit", "time", "st"))
+    assert r.N == N and r.run["n_not_identified"] == noid
+    rtol = 1e-9 if crossing_fe == "dense" else 1e-7
+    np.testing.assert_allclose(r.coef(), b, rtol=rtol, atol=1e-10)
+    np.testing.assert_allclose(r.vcov(), V, rtol=rtol, atol=1e-10 * np.abs(V).max())
+    ab = r.run["did2s"]["stage1"]["absorption"]
+    assert ab["unit"]["nested_in_partition"] and not ab["st"]["nested_in_partition"]
+    assert ab["st"]["method"].startswith("crossing")
+
+
+def test_second_nested_fe_with_hash_ids_refused(tmp_path):
+    """A nested FE with hash ids (distributed prep) has no dense codes for the crossing paths."""
+    df = _panel(seed=7, n_units=100).with_columns(st=pl.col("state") * 100 + pl.col("time"))
+    src = tmp_path / "src.parquet"
+    df.write_parquet(src)
+    ds = dfeols.prep(str(src), shard_dir=tmp_path / "sh", partition="state", fixed_effects=["unit", "time", "st"],
+                     clusters=["state"], target_rows=1200, executor=dfeols.SerialExecutor(), hash_levels=0)  # fmt: skip
+    if ds.fes["st"].get("id") != "hash":
+        pytest.skip("prep did not hash st")
+    with pytest.raises(NotImplementedError, match="hash ids"):
+        dfeols.did2s(ds, "y", "~ 0 | unit + time + st", "~ D", "D", "state", workdir=str(tmp_path / "r"),
+                     log_every=1e9)  # fmt: skip

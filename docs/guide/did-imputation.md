@@ -62,7 +62,8 @@ factor; the pre-trend test is in `tests`; stage 1's facts are in
 
 ## Limits (for now)
 
-As did2s: at most one first-stage FE nested in the partition, one-way clustering, one outcome.
+As did2s: one first-stage FE nested in the partition is solved per unit, any other nested FE
+as a crossing one; one- or two-way clustering; one outcome.
 The packages' custom weights (`wtr`) and other groupings for the treated rows' average
 (`avgeffectsby`) are not there.
 

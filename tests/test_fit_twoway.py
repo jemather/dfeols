@@ -133,3 +133,13 @@ def test_refusals(ds, tmp_path):
         _fit(ds, tmp_path, "eng ~ posts | spell + week", cluster="id_a+nope")
     with pytest.raises(ValueError, match="HC1 needs each row"):
         _fit(ds, tmp_path, "eng ~ posts | spell + week", cluster="id_a+week", vcov="hetero", cells=True)
+
+
+@pytest.mark.parametrize("cluster", ["id_a + week", "week + id_f"])  # nested + crossing; both crossing
+def test_twoway_cluster_without_crv1(ds, tmp_path, cluster):
+    """cluster="a+b" with vcov="iid" or "hetero" (did2s's stage 1 asks for iid): no cluster sums,
+    the vcov as with no cluster (round 2 raised KeyError 'c1_' on a crossing cluster before)."""
+    for v in ("iid", "hetero"):
+        a = _fit(ds, tmp_path / v, "eng ~ posts | spell + week", cluster=cluster, vcov=v)
+        b = _fit(ds, tmp_path / f"{v}0", "eng ~ posts | spell + week", vcov=v)
+        np.testing.assert_allclose(a.vcov(type=v), b.vcov(type=v), rtol=1e-12)
