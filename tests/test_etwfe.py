@@ -364,8 +364,23 @@ def test_poisson_errors(ppanel, tmp_path):
         dfeols.etwfe(ds, "y ~ x | unit + year", cohort="g", period="year", family="poisson", workdir=str(tmp_path))
     with pytest.raises(NotImplementedError, match="weights"):
         dfeols.etwfe(ds, "y ~ x", cohort="g", period="year", family="poisson", weights="state", workdir=str(tmp_path))
-    with pytest.raises(NotImplementedError, match="cells= or predict="):
+    with pytest.raises(NotImplementedError, match="cells="):
         dfeols.etwfe(ds, "y ~ x", cohort="g", period="year", family="poisson", cells=True, workdir=str(tmp_path))
+
+
+def test_poisson_predict(ppanel, tmp_path):
+    """predict= with family="poisson": fit_glm's prediction files; mu = exp(xb + d), and with the
+    cohort and period dummies in the model each cohort's and each period's y - mu sums to 0."""
+    df, ds = ppanel
+    r = dfeols.etwfe(ds, "y ~ x", cohort="g", period="year", family="poisson", workdir=str(tmp_path / "e"),
+                     log_every=1e9, record=False, predict=str(tmp_path / "p"), predict_keep=["g", "year"])  # fmt: skip
+    P = pl.read_parquet(tmp_path / "p" / "*.parquet")
+    assert P.height == r.N
+    np.testing.assert_allclose(np.exp((P["xb"] + P["d"]).to_numpy()), P["mu"].to_numpy(), rtol=1e-12)
+    e = P["resid"].to_numpy()
+    for c in ("g", "year"):
+        _, g = np.unique(P[c].to_numpy(), return_inverse=True)
+        assert np.abs(np.bincount(g, weights=e)).max() < 1e-6 * np.abs(e).sum()
 
 
 @pytest.mark.skipif(not _has_r(), reason="needs Rscript with etwfe, marginaleffects and jsonlite")

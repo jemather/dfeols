@@ -389,12 +389,12 @@ def etwfe(
     if family not in ("gaussian", "poisson"):
         raise ValueError(f"etwfe: family={family!r}: 'gaussian' or 'poisson'")
     poisson = family == "poisson"
-    if poisson and (fit_kw.get("cells") or fit_kw.get("predict") is not None):
-        raise NotImplementedError("etwfe(family='poisson'): not with cells= or predict= (fit_glm takes neither)")
+    if poisson and fit_kw.get("cells"):
+        raise NotImplementedError("etwfe(family='poisson'): not with cells= (fit_glm has no cell path)")
     if poisson and f.fes:
         raise ValueError("etwfe(family='poisson'): no FE part; cohort and period enter as dummies (R's fe = 'none')")
     if poisson and fit_kw.get("weights"):
-        raise NotImplementedError("etwfe(family='poisson'): no weights (fit_glm takes none)")
+        raise NotImplementedError("etwfe(family='poisson'): no weights yet (the effects' averages are unweighted)")
     if any(t.cat is not None or len(t.conts) != 1 for t in f.terms):
         raise NotImplementedError("etwfe: covariates are plain variables (no i() terms or products)")
     xs = [t.conts[0] for t in f.terms]

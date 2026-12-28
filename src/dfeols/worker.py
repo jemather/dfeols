@@ -1612,11 +1612,14 @@ def _write_glm_step(plan: Plan, shard_id: int, df, n0: int, eta: np.ndarray, xb:
     eta = np.clip(eta, *fam.eta_bounds)
     mu = fam.linkinv(eta)
     z, w = fam.working(y, eta, mu)
-    dev = float(fam.deviance(y, mu).sum())
     rows = df["__row"].to_numpy()
     import pyarrow.parquet as pq
 
     n0 = pq.ParquetFile(sidecar_path(plan.sidecar_dir, shard_id)).metadata.num_rows  # raw rows
+    pw = _glm._prior(g, shard_id, n0)  # fit_glm(weights=): w and the deviance carry them
+    pw = pw[rows] if pw is not None else 1.0
+    w = w * pw
+    dev = float((pw * fam.deviance(y, mu)).sum())
     zf = np.full(n0, np.nan)
     wf = np.full(n0, np.nan)
     zf[rows], wf[rows] = z, w

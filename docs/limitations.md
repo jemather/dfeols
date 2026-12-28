@@ -9,7 +9,7 @@
   varying slopes.
 - **FE values** (`fixef=True`) with IV, `cells=True` or `fit_glm` take a second fit, of the
   residual (GLM: the linear predictor's FE part) on the FEs alone, on the row path.
-- **`fit_glm`** (Poisson and the other families) takes no weights, `predict=`, `cells=True`,
+- **`fit_glm`** (Poisson and the other families) takes no `cells=True`,
   varying slopes or IV part (no IV-PPML). Its default separation check (FE groups whose
   outcome never varies, as fixest and pyfixest) does not find rows separated by a
   combination of FEs or regressors. `separation="lp"` finds those separated by the FEs when
@@ -31,7 +31,7 @@
   and one-way clustering. With three or more first-stage FEs, rows whose FE sum stage 1
   does not identify are dropped and counted (Borusyak, Jaravel & Spiess 2024, Prop. A1).
 - **`etwfe`, `sunab` and `eventstudy`** have no IV part; `etwfe(family="poisson")` takes no
-  `cells=True` or `predict=` (as `fit_glm`).
+  `cells=True` (as `fit_glm`) and no weights.
 - **Inference tools:** design-based variances (AAIW) are for unweighted OLS; permutation and
   placebo-date inference are not built for IV models.
 - **Sessions** take no varying slopes.

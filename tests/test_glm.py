@@ -92,8 +92,10 @@ def test_cloglog_equals_fixest(ds, data, tmp_path):
 def test_bad_outcome_and_options(ds, tmp_path):
     with pytest.raises(ValueError, match="0 or 1"):
         dfeols.fit_glm(ds, "cnt ~ feat | spell", "cloglog", workdir=tmp_path, log_every=1e9)
-    with pytest.raises(NotImplementedError):
-        dfeols.fit_glm(ds, "cnt ~ feat | spell", "poisson", weights="wt", workdir=tmp_path)
+    with pytest.raises(KeyError, match="weights"):
+        dfeols.fit_glm(ds, "cnt ~ feat | spell", "poisson", weights="nope", workdir=tmp_path)
+    with pytest.raises(ValueError, match="negative"):
+        dfeols.fit_glm(ds, "cnt ~ feat | spell", "poisson", weights="feat", workdir=tmp_path, log_every=1e9)
     with pytest.raises(ValueError, match="family"):
         dfeols.fit_glm(ds, "cnt ~ feat | spell", "logit", workdir=tmp_path)
 
@@ -889,3 +891,176 @@ def test_block_with_a_huge_step_is_not_stuck(tmp_path, monkeypatch, caplog):
     assert g["converged"] and not g["frozen_blocks"], g
     assert g["deviance"] == pytest.approx(ref.options["glm"]["deviance"], rel=1e-9)
     np.testing.assert_allclose(r.coef(), ref.coef(), rtol=1e-6)
+
+
+@pytest.fixture(scope="module")
+def wdata(data):
+    rng = np.random.default_rng(4)
+    fw = rng.integers(1, 4, data.height).astype(float)
+    cw = rng.uniform(0.3, 3.0, data.height)
+    cw[rng.uniform(size=data.height) < 0.02] = 0.0  # weight 0: not in the sample
+    return data.with_columns(fw=pl.Series(fw), cw=pl.Series(cw))
+
+
+def _wprep(df, path):
+    return dfeols.prep(df, shard_dir=path, partition="id_a", fixed_effects=["spell", "week", "id_a"],
+                       clusters=["id_a"], target_rows=3000)  # fmt: skip
+
+
+def test_weights_equal_repeated_rows(wdata, tmp_path):
+    """Whole-number weights: the coefficients, deviance and log-likelihood of the same fit on
+    each row repeated that many times (singletons kept: a row of weight 2 is not one, its two
+    copies are), on the global and the block halving paths."""
+    dup = wdata.select(pl.all().repeat_by(pl.col("fw").cast(pl.Int64)).explode())
+    ds, dd = _wprep(wdata, tmp_path / "w"), _wprep(dup, tmp_path / "d")
+    for fml in ("cnt ~ feat + posts | spell + week", "cnt ~ feat + posts | id_a"):
+        kw = dict(cluster="id_a", tol=1e-12, drop_singletons=False, log_every=1e9)
+        rw = dfeols.fit_glm(ds, fml, "poisson", weights="fw", workdir=tmp_path / "rw", **kw)
+        rd = dfeols.fit_glm(dd, fml, "poisson", workdir=tmp_path / "rd", **kw)
+        gw, gd = rw.options["glm"], rd.options["glm"]
+        assert gw["converged"] and rw.options["weights"] == "fw"
+        np.testing.assert_allclose(rw.coef(), rd.coef(), rtol=1e-9)
+        np.testing.assert_allclose(gw["deviance"], gd["deviance"], rtol=1e-9)
+        np.testing.assert_allclose(gw["log_lik"], gd["log_lik"], rtol=1e-9)
+        # one-way CRV1: the copies share their cluster, so only the small-sample factor's N differs
+        k = len(rw.coefnames)
+        ratio = rw.vcov(type="CRV1") / rd.vcov(type="CRV1")
+        np.testing.assert_allclose(ratio, ratio[0, 0], rtol=1e-6)
+        assert 1 <= ratio[0, 0] < 1 + 50 * k / rw.N
+
+
+@pytest.mark.skipif(shutil.which("Rscript") is None, reason="needs R with fixest")
+@pytest.mark.parametrize("family,y,rfam", [("poisson", "cnt", "poisson()"),
+                                           ("cloglog", "exit", 'binomial(link = "cloglog")')])  # fmt: skip
+def test_weights_equal_fixest(wdata, tmp_path, family, y, rfam):
+    """Non-integer weights (and some 0): coefficients, deviance and the CRV1, hetero and iid
+    SEs equal fixest's feglm(weights =); Poisson's log-likelihood too (R's binomial takes
+    weights as trial counts, so its log-likelihood is not comparable)."""
+    ds = _wprep(wdata, tmp_path / "w")
+    fml = f"{y} ~ feat + posts | spell + week"
+    vc = ["CRV1", "hetero", "iid"]
+    r = dfeols.fit_glm(ds, fml, family, cluster="id_a", vcov=vc, weights="cw", workdir=tmp_path / "r",
+                       tol=1e-12, log_every=1e9)  # fmt: skip
+    csv = tmp_path / "d.csv"
+    wdata.select("cnt", "exit", "feat", "posts", "spell", "week", "id_a", "cw").write_csv(csv)
+    code = f"""
+suppressMessages(library(fixest)); suppressMessages(library(jsonlite))
+d <- read.csv("{csv}")
+m <- feglm({fml}, data = d, family = {rfam}, weights = ~cw, glm.tol = 1e-12, fixef.tol = 1e-11)
+cat(toJSON(list(b = unname(coef(m)), n = nobs(m), dev = deviance(m), ll = as.numeric(logLik(m)),
+  CRV1 = unname(se(m, cluster = ~id_a)), hetero = unname(se(m, vcov = "hetero")),
+  iid = unname(se(m, vcov = "iid"))), digits = NA))
+"""
+    out = subprocess.run(["Rscript", "-e", code], capture_output=True, text=True, timeout=300)
+    if out.returncode:
+        pytest.skip(f"R fixest not usable: {out.stderr[-300:]}")
+    ref = json.loads(out.stdout.strip().splitlines()[-1])
+    assert r.N == ref["n"][0] < wdata.height
+    np.testing.assert_allclose(r.coef(), ref["b"], **TOL)
+    np.testing.assert_allclose(r.options["glm"]["deviance"], ref["dev"][0], rtol=1e-8)
+    if family == "poisson":
+        np.testing.assert_allclose(r.options["glm"]["log_lik"], ref["ll"][0], rtol=1e-8)
+    for v in vc:
+        np.testing.assert_allclose(np.sqrt(np.diag(r.vcov(type=v))), ref[v], rtol=1e-5)
+
+
+@pytest.mark.parametrize("halving", ["block", "global"])
+def test_weights_step_control_equals_repeated_rows(tmp_path, monkeypatch, halving):
+    """The step control with weights: a forced overshoot (as test_block_halving) takes the same
+    path as on each row repeated its weight's times: deviance every iteration, the blocks
+    shortened, the halvings, and the estimate."""
+    from dfeols import glm as G
+    from dfeols import worker as Wk
+
+    rng = np.random.default_rng(7)
+    nk, ni, nt = 20, 5, 12
+    k, i, j, t = (a.ravel() for a in np.meshgrid(np.arange(nk), np.arange(ni), np.arange(ni), np.arange(nt), indexing="ij"))
+    keep = i != j
+    k, i, j, t = k[keep], i[keep], j[keep], t[keep]
+    x = (rng.random(len(k)) < 0.4).astype(float)
+    mu = np.exp(1.0 + 0.3 * x + rng.normal(0, 0.5, nk)[k] + 0.2 * rng.normal(size=len(k)))
+    df = pl.DataFrame({"k": k, "i": i, "j": j, "t": t, "x": x, "v": rng.poisson(mu).astype(float),
+                       "pair": i * 10 + j, "fw": rng.integers(1, 4, len(k)).astype(float)})  # fmt: skip
+    dup = df.select(pl.all().repeat_by(pl.col("fw").cast(pl.Int64)).explode())
+    fes = ["i^k^t", "j^k^t", "i^j^k"]
+    dss = [dfeols.prep(d_, shard_dir=tmp_path / n, partition="k", fixed_effects=fes, clusters=["pair"],
+                       target_rows=3000) for d_, n in ((df, "w"), (dup, "d"))]  # fmt: skip
+    fml = "v ~ x | i^k^t + j^k^t + i^j^k"
+    # every step solved at the target (adaptive_tol's loose early steps stop at different points
+    # on the two layouts)
+    kw = dict(cluster="pair", log_every=1e9, fe_tol=1e-12, tol=1e-10, halving=halving, drop_singletons=False,
+              adaptive_tol=False)  # fmt: skip
+    real, done, bad_k = Wk._write_glm_step, set(), {3, 11}
+
+    def overshoot(plan, shard_id, df_, n0, eta, xb):  # iteration 2 overshoots in two products' FE part
+        if plan.glm["out"].endswith("side0") and (plan.sidecar_dir, shard_id) not in done:
+            done.add((plan.sidecar_dir, shard_id))
+            prev = pl.read_parquet(Wk.sidecar_path(plan.sidecar_dir, shard_id), columns=[G.ETA, G.XB])
+            rows = df_["__row"].to_numpy()
+            ep, xp = prev[G.ETA].to_numpy()[rows], prev[G.XB].to_numpy()[rows]
+            m = np.isin(df_["k"].to_numpy(), list(bad_k)) if "k" in df_.columns else None
+            if m is None:
+                return real(plan, shard_id, df_, n0, eta, xb)
+            eta = eta.copy()
+            eta[m] = xb[m] + (ep[m] - xp[m]) + 6.0 * ((eta[m] - xb[m]) - (ep[m] - xp[m]))
+        return real(plan, shard_id, df_, n0, eta, xb)
+
+    monkeypatch.setattr(Wk, "_write_glm_step", overshoot)
+    rw = dfeols.fit_glm(dss[0], fml, "poisson", weights="fw", workdir=tmp_path / "rw", **kw)
+    rd = dfeols.fit_glm(dss[1], fml, "poisson", workdir=tmp_path / "rd", **kw)
+    gw, gd = rw.options["glm"], rd.options["glm"]
+    assert gw["halving"] == halving and gw["converged"] and gd["converged"]
+    assert any(gw["step_halvings"]) if halving == "global" else any(gw["block_halvings"])
+    assert gw["step_halvings"] == gd["step_halvings"] and gw["block_halvings"] == gd["block_halvings"]
+    np.testing.assert_allclose(gw["deviance_history"], gd["deviance_history"], rtol=1e-9)
+    np.testing.assert_allclose(rw.coef(), rd.coef(), rtol=1e-9)
+
+
+@pytest.mark.parametrize("weights", [None, "cw"])
+def test_predict_scores_vanish_and_equal_fixest(wdata, tmp_path, weights):
+    """predict=: xb + d = eta, mu = exp(eta), resid = y - mu on the estimation rows; the
+    (weighted) Poisson first-order conditions hold (each FE level's and each regressor's sum
+    of w (y - mu) is 0); and eta and mu equal fixest's predict()."""
+    ds = _wprep(wdata, tmp_path / "w")
+    fml = "cnt ~ feat + posts | spell + week"
+    keep = ["__row", "spell", "week", "feat", "posts", "cnt", "cw"]
+    r = dfeols.fit_glm(ds, fml, "poisson", cluster="id_a", weights=weights, workdir=tmp_path / "r", tol=1e-12,
+                       fe_tol=1e-12, predict=str(tmp_path / "p"), predict_keep=keep, log_every=1e9)  # fmt: skip
+    P = pl.read_parquet(tmp_path / "p" / "*.parquet")
+    assert P.height == r.N and {"xb", "d", "eta", "mu", "resid"} <= set(P.columns)
+    np.testing.assert_allclose(P["xb"] + P["d"], P["eta"], rtol=1e-12)
+    np.testing.assert_allclose(np.exp(P["eta"].to_numpy()), P["mu"].to_numpy(), rtol=1e-12)
+    np.testing.assert_allclose((P["cnt"] - P["mu"]).to_numpy(), P["resid"].to_numpy(), atol=1e-12)
+    b = dict(zip(r.coefnames, r.coef()))
+    np.testing.assert_allclose(P["xb"].to_numpy(), b["feat"] * P["feat"] + b["posts"] * P["posts"], rtol=1e-10)
+    w = P["cw"].to_numpy() if weights else np.ones(P.height)
+    s = w * P["resid"].to_numpy()
+    scale = np.abs(s).sum()
+    for fe in ("spell", "week"):
+        _, g = np.unique(P[fe].to_numpy(), return_inverse=True)
+        assert np.abs(np.bincount(g, weights=s)).max() < 1e-7 * scale
+    for x in ("feat", "posts"):
+        assert abs((s * P[x].to_numpy()).sum()) < 1e-7 * scale
+    if shutil.which("Rscript") is None:
+        return
+    csv = tmp_path / "d.csv"
+    wdata.with_row_index("rid").select("rid", "cnt", "feat", "posts", "spell", "week", "cw").write_csv(csv)
+    wt = ", weights = ~cw" if weights else ""
+    code = f"""
+suppressMessages(library(fixest)); suppressMessages(library(jsonlite))
+d <- read.csv("{csv}")
+m <- fepois({fml}, data = d{wt}, glm.tol = 1e-12, fixef.tol = 1e-11)
+o <- obs(m)
+cat(toJSON(list(rid = d$rid[o], eta = unname(predict(m, type = "link")), mu = unname(predict(m))), digits = NA))
+"""
+    out = subprocess.run(["Rscript", "-e", code], capture_output=True, text=True, timeout=300)
+    if out.returncode:
+        pytest.skip(f"R fixest not usable: {out.stderr[-300:]}")
+    ref = json.loads(out.stdout.strip().splitlines()[-1])
+    # the rows by their position: the shards hold data's rows in order within each id_a
+    ids = wdata.with_row_index("rid").select("rid", "spell", "week", "feat", "cnt")
+    R = pl.DataFrame({"rid": ref["rid"], "eta_r": ref["eta"], "mu_r": ref["mu"]}).join(ids, on="rid")
+    J = P.join(R, on=["spell", "week", "feat", "cnt"], how="inner")
+    assert J.height == P.height == R.height
+    np.testing.assert_allclose(J["eta"], J["eta_r"], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(J["mu"], J["mu_r"], rtol=1e-6)

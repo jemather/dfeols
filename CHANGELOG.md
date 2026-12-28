@@ -296,6 +296,16 @@ break the API).
   (`Calibration.near_copies`, `.spread`). On the Medicare Part D example two control sets give
   -0.80 and -1.09 for the same estimate of -0.79.
 
+- `fit_glm(..., weights=)`: prior weights, as fixest's `feglm(weights =)`. They multiply each
+  row's working weight and deviance in every IRLS step and in the step control (global and
+  block halving), and the log-likelihood is the weighted sum; rows of weight 0 are left out.
+  Coefficients, deviance, Poisson log-likelihood and CRV1, hetero and iid SEs equal fixest's
+  (Poisson to 1e-8, cloglog within the unweighted tolerance), and whole-number weights give
+  the same steps, deviances and estimate as each row repeated that many times.
+- `fit_glm(..., predict=, predict_keep=)`: each estimation row's `xb`, `d`, `eta`, `mu` and
+  response residual `y - mu`, one part file a shard as `fit`'s, from the converged working
+  columns (one more pass). eta and mu equal fixest's `predict()` with and without weights;
+  `etwfe(family="poisson")` passes `predict=` through.
 - `sunab`, `eventstudy` and `etwfe` (Gaussian) take `cells=True` and `predict=`, as `fit`. On the
   cell path the cohort x period cell is one of the cell keys, so each cell's weight and sum of
   w^2 give the aggregation shares and `share_variance=` exactly; coefficients, vcovs and cell

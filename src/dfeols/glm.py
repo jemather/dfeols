@@ -31,7 +31,8 @@ Standard errors are those of the converged weighted fit: its bread is (X~' W X~)
 CRV1 / HC1 meat is built from w * (z - eta) = (y - mu) mu' / V, the GLM score, so the
 clustered and heteroskedasticity-robust sandwiches are the GLM ones with fixest's small-sample
 factors; the iid VCE is the bread times (N - 1)/(N - K) (dispersion 1 for both families).
-All three equal pyfixest's fepois.
+All three equal pyfixest's fepois. Prior weights (weights=, a sidecar of their own written
+once, wd/prior) multiply w and each row's deviance in every step, as fixest's.
 
 Convergence: |dev - dev_prev| / (0.1 + |dev|) < tol (fixest's rule), default 1e-8.
 
@@ -69,6 +70,19 @@ from .formula import parse
 log = logging.getLogger(__name__)
 
 Z, W, ETA, XB = "_glm_z", "_glm_w", "_glm_eta", "_glm_xb"
+PW = "_glm_pw"  # fit_glm(weights=): the prior weights, one sidecar per shard (wd/prior), null off the sample
+
+
+def _prior(spec: dict, sid: int, n: int) -> np.ndarray | None:
+    """The shard's prior weights on its raw rows (NaN off the sample), or None without weights."""
+    if not spec.get("prior"):
+        return None
+    from .worker import sidecar_path
+
+    pw = pl.read_parquet(sidecar_path(spec["prior"], sid), columns=[PW])[PW].cast(pl.Float64).to_numpy()
+    if len(pw) != n:
+        raise RuntimeError(f"shard {sid}: prior weights and shard differ in rows ({len(pw)}, {n})")
+    return pw
 # separation="ir", the iterative rectifier (_ir_separation): its working columns, the weight on
 # y > 0 rows, the zero threshold, and the leak (|u^| on y > 0) a rectifier step may start from,
 # as a fraction of IR_EPS. In-memory against an exact LP (fereg review, proposal 4): 80 random
@@ -184,7 +198,8 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
     spec["dead"]; in scan mode the shard settles those FEs itself (_separate_local)."""
     t0 = time.perf_counter()
     fam = FAMILIES[spec["family"]]
-    cols = sorted(set([spec["y"], *spec["vars"], *spec["fes"]]))
+    wcol = spec.get("weights")
+    cols = sorted(set([spec["y"], *spec["vars"], *spec["fes"], *([wcol] if wcol else [])]))
     sub = spec.get("subset")
     if sub:  # fit(subset=): the rows outside it are not in the sample (worker._load drops them too)
         from .expr import columns as _expr_columns, condition as _condition
@@ -207,6 +222,13 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
             f"{spec['family']}: outcome {spec['y']!r} must be {'0 or 1' if fam.binary else '>= 0'} "
             f"({int(bad.sum())} rows in shard {sid} are not)"
         )
+    pw = None
+    if wcol:  # prior weights: a row of weight 0 is not in the sample (as fit); negative ones are refused
+        pw = df[wcol].cast(pl.Float64).fill_null(np.nan).to_numpy()
+        if (valid & (pw < 0)).any():
+            raise ValueError(f"weights {wcol!r}: {int((valid & (pw < 0)).sum())} rows in shard {sid} are negative")
+        zero_w = valid & (pw == 0)
+        valid &= ~zero_w
     alive = valid.copy()
     # FE ids as int64 everywhere: hash ids are UInt64, and np.isin(uint64, int64) compares as
     # float64, so an id >= 2**63 never matched its own (wrapped) entry in the dead list and the
@@ -243,7 +265,7 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
     elif lp_file is not None:  # write: the rows the scan's LP dropped (same rows, same order)
         alive[np.load(lp_file)] = False
     out = {"shard": sid, "n": int(alive.sum()), "sum_y": float(y[alive].sum()), "n_valid": int(valid.sum()),
-           "lp_rows": lp_rows}  # fmt: skip
+           "lp_rows": lp_rows, "zero_weights": int(zero_w.sum()) if pw is not None else 0}  # fmt: skip
     if spec["mode"] == "scan":
         out["dead_local"] = dead_local
         out["levels"] = {}
@@ -272,6 +294,12 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
         z[alive], w[alive] = fam.working(y[alive], eta[alive], mu)
         from .worker import sidecar_path
 
+        if pw is not None:
+            w[alive] *= pw[alive]
+            pp = sidecar_path(spec["prior"], sid)
+            pl.DataFrame({PW: np.where(alive, pw, np.nan)}).with_columns(pl.all().fill_nan(None)).write_parquet(
+                pp.with_suffix(".parquet.tmp"))  # fmt: skip
+            pp.with_suffix(".parquet.tmp").replace(pp)
         path = sidecar_path(spec["out"], sid)
         xb = np.where(alive, 0.0, np.nan)  # the start is all "FE part" (no regressor step yet)
         side = pl.DataFrame({Z: z, W: w, ETA: eta, XB: xb}).with_columns(pl.all().fill_nan(None))
@@ -281,7 +309,8 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
             from scipy.special import gammaln
 
             ya = y[alive]
-            out["ll_saturated"] = float((_ylogy(ya) - ya - gammaln(ya + 1.0)).sum())
+            pa = pw[alive] if pw is not None else 1.0
+            out["ll_saturated"] = float((pa * (_ylogy(ya) - ya - gammaln(ya + 1.0))).sum())
     out["timing"] = {"total": time.perf_counter() - t0}
     return out
 
@@ -415,12 +444,15 @@ def shard_glm_halve(sid: int, files: list[str], spec: dict) -> dict:
     mu = fam.linkinv(eta[on])
     z, w = np.full(len(y), np.nan), np.full(len(y), np.nan)
     z[on], w[on] = fam.working(y[on], eta[on], mu)
+    pw = _prior(spec, sid, len(y))
+    pon = pw[on] if pw is not None else 1.0
+    w[on] *= pon
     if spec.get("diag"):
         _halve_diag(spec, sid, y, ep, en, fam)
     side = pl.DataFrame({Z: z, W: w, ETA: eta, XB: xb}).with_columns(pl.all().fill_nan(None))
     side.write_parquet(cur_p.with_suffix(".parquet.tmp"))
     cur_p.with_suffix(".parquet.tmp").replace(cur_p)
-    stats = {"deviance": float(fam.deviance(y[on], mu).sum()), "n": int(on.sum())}
+    stats = {"deviance": float((pon * fam.deviance(y[on], mu)).sum()), "n": int(on.sum())}
     stats["sum_y"] = float(y[on].sum())
     stats["max_abs_eta"] = float(np.abs(eta[on]).max(initial=0.0))
     (Path(spec["cur"]) / f"glm-{sid:05d}.json").write_text(json.dumps(stats))
@@ -480,9 +512,11 @@ def shard_glm_block_halve(sid: int, files: list[str], spec: dict) -> dict:
     base = xn[idx] + (ep[idx] - xp[idx])  # the new coefficients with the previous FE part
     step = (en[idx] - xn[idx]) - (ep[idx] - xp[idx])
     yb = y[idx]
+    pw = _prior(spec, sid, len(y))
+    pb = pw[idx] if pw is not None else 1.0
 
     def block_dev(e):
-        d = fam.deviance(yb, fam.linkinv(np.clip(e, *fam.eta_bounds)))
+        d = pb * fam.deviance(yb, fam.linkinv(np.clip(e, *fam.eta_bounds)))
         return np.bincount(blk, weights=np.where(np.isfinite(d), d, np.inf), minlength=nb)
 
     with np.errstate(over="ignore", invalid="ignore"):
@@ -508,6 +542,7 @@ def shard_glm_block_halve(sid: int, files: list[str], spec: dict) -> dict:
                 continue
             with np.errstate(over="ignore", invalid="ignore"):
                 d = fam.deviance(yb[sub], fam.linkinv(np.clip(base[sub] + sh[bs] * ss, *fam.eta_bounds)))
+                d = d * (pb[sub] if pw is not None else 1.0)
             dv = np.bincount(bs, weights=np.where(np.isfinite(d), d, np.inf), minlength=nb)
             better = (sh > 0) & (dv < ref) & (dv < best)
             s, best, scaled = np.where(better, sh, s), np.where(better, dv, best), scaled | better
@@ -517,10 +552,12 @@ def shard_glm_block_halve(sid: int, files: list[str], spec: dict) -> dict:
     mu = fam.linkinv(eta[on])
     z, w = np.full(len(y), np.nan), np.full(len(y), np.nan)
     z[on], w[on] = fam.working(y[on], eta[on], mu)
+    pon = pw[on] if pw is not None else 1.0
+    w[on] *= pon
     side = pl.DataFrame({Z: z, W: w, ETA: eta, XB: xn}).with_columns(pl.all().fill_nan(None))
     side.write_parquet(cur_p.with_suffix(".parquet.tmp"))
     cur_p.with_suffix(".parquet.tmp").replace(cur_p)
-    stats = {"deviance": float(fam.deviance(y[on], mu).sum()), "n": int(on.sum())}
+    stats = {"deviance": float((pon * fam.deviance(y[on], mu)).sum()), "n": int(on.sum())}
     stats["sum_y"] = float(y[on].sum())
     stats["max_abs_eta"] = float(np.abs(eta[on]).max(initial=0.0))
     stats["blocks"], stats["blocks_halved"] = nb, int((s < 1).sum())
@@ -889,7 +926,14 @@ def fit_glm(
         (nested FEs 63 -> 73 s, CG in level space 19 -> 25 s). "auto" solves the first step
         loosely and keeps on only if its crossing-FE CG ran with a pass per step.
     **fit_kw
-        Other `fit` options (`fe_tol`, `crossing_fe`, ...).
+        Other `fit` options (`fe_tol`, `crossing_fe`, ...). `weights=` names a column of prior
+        weights, as fixest's `weights =`: they multiply each row's working weight and its
+        deviance (the log-likelihood is the weighted sum of the rows'), so whole-number weights
+        give the coefficients and deviance of each row repeated that many times. Rows with
+        weight 0 are left out; a negative weight is an error. `predict=<folder>` writes each
+        estimation row's `xb`, `d` (the FE part, eta - xb), `eta`, `mu` (fixest's `predict()`)
+        and `resid` (y - mu) there, one `part-NNNNN.parquet` per shard, with the
+        `predict_keep=` columns (`"__row"`: the row's position in its shard), as `fit`'s.
 
     Returns
     -------
@@ -907,7 +951,16 @@ def fit_glm(
     if not isinstance(ds, Dataset):
         ds = Dataset.open(ds)
     executor = executor or SerialExecutor()
-    for bad in ("weights", "predict", "predict_keep", "cells"):
+    prior = fit_kw.pop("weights", None)
+    if prior is not None and prior not in ds.columns:
+        raise KeyError(f"fit_glm: weights {prior!r} is not a column of the prepared data")
+    predict, predict_keep = fit_kw.pop("predict", None), tuple(fit_kw.pop("predict_keep", ()) or ())
+    if predict is None and predict_keep:
+        raise ValueError("predict_keep= goes with predict=")
+    miss = [c for c in predict_keep if c not in ds.columns and c != "__row"]
+    if miss:
+        raise KeyError(f"predict_keep: not in the dataset: {miss}")
+    for bad in ("cells",):
         if fit_kw.get(bad):
             raise NotImplementedError(f"fit_glm does not take {bad}= yet")
     f = parse(formula)
@@ -940,6 +993,7 @@ def fit_glm(
         _expr.condition(subset)
     tag = hashlib.sha1(
         f"{formula}|{family}|{cluster}".encode()
+        + (f"|w={prior}".encode() if prior else b"")
         + (f"|{_expr.canonical(subset)}".encode() if subset is not None else b"")
     ).hexdigest()[:12]
     wd = Path(workdir) if workdir else ds.root / "runs" / f"glm-{tag}"
@@ -951,7 +1005,8 @@ def fit_glm(
         last = json.loads((wd / LAST).read_text())
     except (OSError, ValueError):
         last = None
-    for d in sides:
+    prior_dir = wd / "prior" if prior else None
+    for d in sides + ([prior_dir] if prior_dir else []):
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True)
     t0 = time.time()
@@ -990,7 +1045,8 @@ def fit_glm(
         ir_dir.mkdir(parents=True)
     dead_local: dict[int, dict[str, np.ndarray]] = {}
     spec = {"family": family, "y": y, "vars": xvars, "fes": fes, "dead": dead, "mode": "scan",
-            "subset": subset, "local": local, "singletons": drop_singletons,
+            "subset": subset, "local": local, "singletons": drop_singletons, "weights": prior,
+            "prior": str(prior_dir) if prior_dir else None,
             "lp_dir": str(lp_dir) if lp_dir else None, "ir_dir": str(ir_dir) if ir_dir else None}  # fmt: skip
 
     def spec_of(sid, base=None):  # one shared spec (scattered once if large) and the shard's own levels
@@ -1122,7 +1178,7 @@ def fit_glm(
                 ds, zf, weights=W, cluster=cluster, vcov=vcov, executor=executor, workdir=wd / "fit",
                 record=False, predict=wd / "pred", predict_keep=[y], label=f"{label}:it{it}",
                 _glm={"cols": (Z, W), "read": read, "write": write, "family": family, "y": y, "warm": _WARM,
-                      "plan": it == 1}, **step_tol, **kw,
+                      "plan": it == 1, "prior": spec["prior"]}, **step_tol, **kw,
             )  # fmt: skip
         if adaptive_tol == "auto" and it == 1:
             adaptive_on = (r.options.get("crossing_cg") or {}).get("mode") == "pass"
@@ -1137,7 +1193,8 @@ def fit_glm(
 
         if blocks and rose(dev):
             # first only the blocks whose deviance rose, keeping the new coefficients
-            bspec = {"family": family, "y": y, "prev": str(read), "cur": str(write), "blocks": blocks}
+            bspec = {"family": family, "y": y, "prev": str(read), "cur": str(write), "blocks": blocks,
+                     "prior": spec["prior"]}  # fmt: skip
             _run(executor, shard_glm_block_halve, ds, lambda sid, b=bspec: b, prog, f"blockhalve{it}",
                  f"it{it} step control")  # fmt: skip
             dev = _deviance(write)
@@ -1162,7 +1219,7 @@ def fit_glm(
             nh += 1
             log.debug("fit_glm %s: iteration %d, deviance %.10g rose; halving the step (%d)",
                       label, it, dev, nh)  # fmt: skip
-            hspec = {"family": family, "y": y, "prev": str(read), "cur": str(write),
+            hspec = {"family": family, "y": y, "prev": str(read), "cur": str(write), "prior": spec["prior"],
                      "diag": os.environ.get("DFEOLS_GLM_DIAG"), "tag": f"it{it:03d}_h{nh}"}  # fmt: skip
             _run(executor, shard_glm_halve, ds, lambda sid, h=hspec: h, prog, f"halve{it}_{nh}",
                  f"it{it} step halving {nh}")  # fmt: skip
@@ -1259,8 +1316,18 @@ def fit_glm(
         with hush.on(rows=False):  # its fit's header and plan: fit_glm says what it does
             fixef_values, fixef_info = _fixef(ds, executor, prog, wd, write, y, fe_part, fixef_dir, label, r.N,
                                               fit_kw)  # fmt: skip
+    if predict is not None:  # before the sidecars go: the converged eta and xb are in them
+        pdir = Path(predict)
+        pdir.mkdir(parents=True, exist_ok=True)
+        for old in list(pdir.glob("part-*.parquet")) + list(pdir.glob("part-*.parquet.tmp")):
+            old.unlink()
+        pspec = {"family": family, "y": y, "cur": str(write), "keep": list(predict_keep), "out": str(pdir)}
+        pres = _run(executor, shard_glm_predict, ds, lambda sid: pspec, prog, "glm_predict", "predictions")
+        if sum(r_["n"] for r_ in pres.values()) != r.N:
+            log.warning("fit_glm %s: predictions for %s rows, the fit has %s", label,
+                        f"{sum(r_['n'] for r_ in pres.values()):,}", f"{r.N:,}")  # fmt: skip
     if not keep_sidecars:
-        for d in sides + [wd / "pred"]:
+        for d in sides + [wd / "pred"] + ([prior_dir] if prior_dir else []):
             shutil.rmtree(d, ignore_errors=True)
 
     # the converged weighted fit, relabelled as the GLM
@@ -1272,7 +1339,7 @@ def fit_glm(
     r.outcomes = {y: out}
     r.formula = formula
     r.label = label  # the GLM's, not its last IRLS step's (label:itN)
-    r.options = dict(r.options, weights=None)
+    r.options = dict(r.options, weights=prior)
     if want_fixef:
         r.fixef, r.fixef_dir = fixef_values, str(fixef_dir)
         r.run["fixef"] = fixef_info
@@ -1354,6 +1421,33 @@ def shard_glm_fixef(sid: int, files: list[str], spec: dict) -> dict:
     p.with_suffix(".parquet.tmp").replace(p)
     n = int(out[spec["y"]].is_not_null().sum())
     return {"shard": sid, "n": n, "timing": {"total": time.perf_counter() - t0}}
+
+
+def shard_glm_predict(sid: int, files: list[str], spec: dict) -> dict:
+    """fit_glm(predict=): each estimation row's xb, d = eta - xb (the FE part), eta, mu and the
+    response residual y - mu, from the converged sidecar (the rows where eta is not null), with
+    the `keep` columns, as one part file a shard (fit's predict layout)."""
+    from .worker import sidecar_path
+
+    t0 = time.perf_counter()
+    fam = FAMILIES[spec["family"]]
+    cur = pl.read_parquet(sidecar_path(spec["cur"], sid), columns=[ETA, XB])
+    raw_cols = [c for c in spec["keep"] if c != "__row"]
+    raw = pl.read_parquet(files, columns=sorted({spec["y"], *raw_cols}))
+    if raw.height != cur.height:
+        raise RuntimeError(f"shard {sid}: sidecar and shard differ in rows ({cur.height}, {raw.height})")
+    on = cur[ETA].is_not_null().to_numpy()
+    eta, xb = _f64(cur[ETA])[on], _f64(cur[XB])[on]
+    y = raw[spec["y"]].cast(pl.Float64).to_numpy()[on]
+    mu = fam.linkinv(eta)
+    cols = {}
+    for c in spec["keep"]:
+        cols[c] = pl.Series(c, np.flatnonzero(on).astype(np.uint32)) if c == "__row" else raw[c].filter(pl.Series(on))
+    cols.update(xb=xb, d=eta - xb, eta=eta, mu=mu, resid=y - mu)
+    path = Path(spec["out"]) / f"part-{sid:05d}.parquet"
+    pl.DataFrame(cols).write_parquet(path.with_suffix(".parquet.tmp"))
+    path.with_suffix(".parquet.tmp").replace(path)
+    return {"shard": sid, "n": int(on.sum()), "timing": {"total": time.perf_counter() - t0}}
 
 
 def _fixef(ds, executor, prog, wd: Path, cur: Path, y: str, fe_part: str, fixef_dir: Path, label: str, N: int,
