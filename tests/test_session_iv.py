@@ -177,3 +177,40 @@ def test_replay(ds, tmp_path, capsys):
         assert rep["models"][0]["responses"][0]["max_rel_diff"] == pytest.approx(1e-3 / 1.001)
         main(["session", "replay", "again", str(p), "--root", str(r["root"])])
         assert "5 members replayed, 0 different" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("estimator", [{}, {"estimator": "liml"}, {"estimator": "liml", "fuller": 1.0}],
+                         ids=["2sls", "liml", "fuller"])  # fmt: skip
+def test_iv_influence_equals_fit_scores(ds, tmp_path, estimator):
+    """A session IV fit clustered one way keeps its per-cluster influence (the second stage's,
+    k-class bread), equal to fit(scores=True)'s; its cross product is the fit's CRV1 vcov, and
+    suest of the session IV and OLS fits equals suest of the one-shot fits."""
+    iv_f = "eng ~ eng2 | posts ~ feat + tenure + f2"
+    ols_f = "eng2 ~ feat + tenure"
+    with Session.start("ivinf", ds.root, "spell + week", VARS, cluster="id_a", poll=0.05, progress=False,
+                       iter_tol=1e-12, fe_tol=1e-12, root=tmp_path / "s", demeaned=tmp_path / "d") as s:  # fmt: skip
+        s.add_variable("f2", "feat^2")
+        a = s.fit(iv_f, cluster="id_a", **estimator)
+        ao = s.fit(ols_f, cluster="id_a")
+    b = _fit(ds, tmp_path / "b", "eng ~ eng2 | spell + week | posts ~ feat + tenure + f2", cluster="id_a",
+             scores=True, **estimator)  # fmt: skip
+    bo = _fit(ds, tmp_path / "bo", "eng2 ~ feat + tenure | spell + week", cluster="id_a", scores=True)
+    Ia, Ib = a.influence(), b.influence()
+    assert Ia is not None and Ia.coefnames == Ib.coefnames == a.coefnames
+    assert set(Ia.coefnames) == {"posts", "eng2"}  # the endogenous regressor's row too
+    pa = dict(zip(Ia.codes.tolist(), Ia.psi["eng"]))
+    pb = dict(zip(Ib.codes.tolist(), Ib.psi["eng"]))
+    keys = sorted(set(pa) | set(pb))
+    z = np.zeros(len(Ia.coefnames))
+    Pa = np.array([pa.get(k, z) for k in keys])
+    Pb = np.array([pb.get(k, z) for k in keys])
+    scale = np.abs(Pb).max()
+    np.testing.assert_allclose(Pa, Pb, rtol=1e-7, atol=1e-9 * scale)
+    np.testing.assert_allclose(Pa.T @ Pa, a.vcov(type="CRV1"), rtol=1e-9)
+    np.testing.assert_allclose(np.sqrt(np.diag(Pa.T @ Pa)), np.sqrt(np.diag(b.vcov(type="CRV1"))), rtol=1e-7)
+    ss = dfeols.suest([a, ao], labels=["iv", "ols"], cluster="id_a")
+    sb = dfeols.suest([b, bo], labels=["iv", "ols"], cluster="id_a")
+    assert ss.coefnames == sb.coefnames
+    np.testing.assert_allclose(ss.coef, sb.coef, rtol=1e-8)
+    np.testing.assert_allclose(ss.vcov, sb.vcov, rtol=1e-6, atol=1e-9 * np.abs(sb.vcov).max())
+    assert np.abs(ss.block("iv", "ols")).max() > 0

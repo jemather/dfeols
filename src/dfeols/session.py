@@ -1707,12 +1707,12 @@ def fit_model(
     accs: dict = {}
     if any(v in ("hetero", "CRV1") for v in vm) and groups[0][2].shape[1]:
         passes = 1
-        # one-way CRV1 keeps each cluster's scores for calibrate's covariance across fits
-        # (dfeols.influence), when they are small
+        # one-way CRV1 keeps each cluster's scores for calibrate's and suest's covariance
+        # across fits (dfeols.influence), when they are small. IV: the second stage's (its
+        # residuals and the k-class score regressors, as fit(scores=True)), not the first stages'
         keep = (
             "CRV1" in vm
             and len(cls) == 1
-            and not is_iv
             and int(cls[0]["G"]) * groups[0][2].shape[1] * len(ys) <= _influence.MAX_ENTRIES
         )
         if keep:

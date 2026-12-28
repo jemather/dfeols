@@ -301,7 +301,7 @@ break the API).
 
 - Limitations page brought up to date: `fit_glm`'s unsupported options and separation
   checks, `did2s` / `did_imputation` limits, event-study estimators, design-based and
-  permutation inference, and session IV fits without per-cluster influence (no `suest`).
+  permutation inference.
 
 - The accuracy check after demeaning sums each FE's levels for a block of columns in one compiled
   pass over the rows, instead of one `np.bincount` per column. Same statistics. On a wide design
@@ -454,6 +454,10 @@ break the API).
 
 ### Fixed
 
+- Session IV fits clustered one way keep their per-cluster influence (`influence.npz`,
+  `Result.influence()`) as OLS fits do, so `suest` and `calibrate` take them: the second
+  stage's, with the 2SLS, LIML or Fuller bread, equal to `dfeols.fit(..., scores=True)`'s.
+  Before, the session kept it for OLS only.
 - `fit_glm` with block halving: a block whose FE step has a huge entry is no longer stuck. With
   rows at the Poisson mean's floor (eta < -36, weight eps) the working response is
   (y - mu) / eps away from eta, and the FE levels those rows carry can move by 1e7 or more. Every

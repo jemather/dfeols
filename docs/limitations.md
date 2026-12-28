@@ -34,9 +34,7 @@
   part.
 - **Inference tools:** design-based variances (AAIW) are for unweighted OLS; permutation and
   placebo-date inference are not built for IV models.
-- **Sessions** keep no per-cluster influence for IV fits, so `suest` and `calibrate` cannot
-  use a session IV fit; fit it with `dfeols.fit(..., scores=True)` instead. Sessions take
-  no varying slopes.
+- **Sessions** take no varying slopes.
 - **Prep reads whole files per task.** A dataset stored as a few very large
   Parquet files should be split into many smaller files (say 1–5 GB each)
   first, so prep can spread over the workers.
