@@ -688,3 +688,81 @@ def test_calibrate_cov_shifts_variance():
     with pytest.warns(UserWarning, match="look like draws on the same data"):
         u = calibrate(0.1, 0.04, ctl)
     np.testing.assert_allclose(u.shifted["se"], np.sqrt(0.04**2 + u.tau**2 + u.mu_se**2))
+
+
+# ------------------------------------------------------------- IV: a permuted instrument
+
+
+@pytest.fixture(scope="module")
+def ivdata(data):
+    """d instruments an endogenous e (shares an error with y); w is an exogenous 0/1 regressor."""
+    rng = np.random.default_rng(42)
+    v = rng.normal(size=data.height)
+    e = 0.8 * data["d"].to_numpy() + v + 0.3 * data["x"].to_numpy()
+    y = 0.4 * e + 0.5 * data["x"].to_numpy() + 0.2 * data["w"].to_numpy() + 0.7 * v + rng.normal(size=data.height)
+    return data.with_columns(e=pl.Series(e), y=pl.Series(y))
+
+
+@pytest.fixture(scope="module")
+def ivds(ivdata, tmp_path_factory):
+    return dfeols.prep(ivdata, shard_dir=tmp_path_factory.mktemp("ivshards"), partition="unit",
+                       fixed_effects=["unit", "t"], clusters=["unit"], target_rows=400)  # fmt: skip
+
+
+def _iv_start(name, ds, tmp_path):
+    return Session.start(name, ds.root, "unit + t", ["y", "e", "d", "x", "w"], cluster="unit", poll=0.05,
+                         progress=False, root=tmp_path / "s", demeaned=tmp_path / "dm")  # fmt: skip
+
+
+@pytest.mark.parametrize("vcov", ["CRV1", "hetero"])
+def test_iv_instrument_permutation_matches_pyfixest(ivdata, ivds, tmp_path, vcov):
+    """Permuting the instrument d: each draw refits 2SLS with the placebo instrument; the test is
+    on the endogenous regressor e (the default with one), as pyfixest's IV on that draw's data."""
+    pv = {"CRV1": "unit"} if vcov == "CRV1" else "hetero"
+    with _iv_start("iv", ivds, tmp_path) as s:
+        m = s.fit("y ~ x | e ~ d", cluster="unit", vcov=vcov)
+        p = s.permute(m, "d", draws=4, by="unit", time="t", seed=5, batch=3)
+    assert p.test == "e" and p.vcov == vcov
+    for k in range(4):
+        pdf = ivdata.with_columns(dk=pl.Series(_placebo(ivdata, 5, k))).to_pandas()
+        r = pf.feols("y ~ x | unit + t | e ~ dk", data=pdf, vcov=pv, **pyfixest_tol_kwargs(1e-13))
+        np.testing.assert_allclose(p.coefs["y"][k], r.coef()["e"], rtol=1e-6)
+        np.testing.assert_allclose(p.draws["y"][k], r.tstat()["e"], rtol=1e-5)
+    pdf = ivdata.to_pandas()
+    obs = pf.feols("y ~ x | unit + t | e ~ d", data=pdf, vcov=pv, **pyfixest_tol_kwargs(1e-13))
+    np.testing.assert_allclose(p.observed["y"]["stat"], obs.tstat()["e"], rtol=1e-5)
+    assert p.p_value["y"] == p_value(np.array(p.draws["y"]), p.observed["y"]["stat"])
+
+
+def test_iv_liml_and_exogenous_permutation(ivdata, ivds, tmp_path):
+    """LIML: draws equal dfeols.fit(estimator="liml") on the draw's data. An exogenous regressor
+    of an IV model (w) permuted: tested on its own coefficient, as for OLS, e reported too."""
+    with _iv_start("ivl", ivds, tmp_path) as s:
+        m = s.fit("y ~ x + w | e ~ d", cluster="unit", estimator="liml")
+        p = s.permute(m, "d", draws=3, by="unit", time="t", seed=9, batch=2)
+        m2 = s.fit("y ~ x + w | e ~ d", cluster="unit")
+        q = s.permute(m2, "w", draws=3, by="unit", time="t", seed=4, batch=3)
+        with pytest.raises(Exception, match="endogenous"):
+            s.permute(m2, "e", draws=2, by="unit", time="t")
+        with pytest.raises(Exception, match="placebo dates of IV"):
+            s.placebo(m2, "w", unit="unit", time="t", shifts=[-1])
+    for k in range(3):
+        dk = ivdata.with_columns(dk=pl.Series(_placebo(ivdata, 9, k)))
+        dsk = dfeols.prep(dk, shard_dir=tmp_path / f"sh{k}", partition="unit", fixed_effects=["unit", "t"],
+                          clusters=["unit"], target_rows=400)  # fmt: skip
+        r = dfeols.fit(dsk, "y ~ x + w | unit + t | e ~ dk", cluster="unit", estimator="liml",
+                       workdir=str(tmp_path / f"f{k}"), log_every=1e9, record=False, fe_tol=1e-13)  # fmt: skip
+        j = r.coefnames.index("e")
+        np.testing.assert_allclose(p.coefs["y"][k], r.coef()[j], rtol=1e-6)
+        np.testing.assert_allclose(p.draws["y"][k], r.coef()[j] / np.sqrt(r.vcov()[j, j]), rtol=1e-5)
+    # w's path permuted by unit: its draws as pyfixest's IV with that draw's w
+    units = np.sort(ivdata["unit"].unique().to_numpy())
+    dn = donors(np.zeros(len(units), np.int64), 4, range(3))
+    P = ivdata.group_by("unit", "t").agg(pl.col("w").first()).sort("unit", "t")["w"].to_numpy().reshape(len(units), T)
+    assert q.test == "w"
+    for k in range(3):
+        wk = P[dn[ivdata["unit"].to_numpy(), k], ivdata["t"].to_numpy()]
+        pdf = ivdata.with_columns(wk=pl.Series(wk)).to_pandas()
+        r = pf.feols("y ~ x + wk | unit + t | e ~ d", data=pdf, vcov={"CRV1": "unit"}, **pyfixest_tol_kwargs(1e-13))
+        np.testing.assert_allclose(q.coefs["y"][k], r.coef()["wk"], rtol=1e-6)
+        np.testing.assert_allclose(q.draws["y"][k], r.tstat()["wk"], rtol=1e-5)

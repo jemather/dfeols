@@ -3853,7 +3853,11 @@ class Session:
         model : Result or str
             The model, or its label.
         treatment : str
-            The regressor to permute (declared or created).
+            The regressor to permute (declared or created). In an IV model: an excluded
+            instrument (a randomized encouragement), or an exogenous regressor; each draw refits
+            the model's estimator (2SLS, LIML, Fuller) with the placebo in its place. The
+            endogenous regressors are tested; with an instrument permuted the default `test`
+            is the endogenous regressor (Imbens and Rosenbaum 2005, J. R. Stat. Soc. A 168(1)).
         draws : int
             Number of permutations; default 1000.
         by : str, optional
@@ -3891,8 +3895,9 @@ class Session:
             that is an interaction cannot be detected: list it.
         test : str, optional
             The regressor whose statistic is tested: the treatment (default) or one of its
-            interactions. Every permuted term's draws and p-value are kept
-            (`Permutation.terms`).
+            interactions; in an IV model also an endogenous regressor (the default when an
+            instrument is permuted and there is one). Every tested term's draws and p-value are
+            kept (`Permutation.terms`).
         stat : {"t", "coef"}
             "t" (default): the placebo t statistic under the model's vcov, valid more broadly
             under heterogeneous effects (Chung and Romano 2013; DiCiccio and Romano 2017); a

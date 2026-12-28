@@ -296,6 +296,12 @@ break the API).
   (`Calibration.near_copies`, `.spread`). On the Medicare Part D example two control sets give
   -0.80 and -1.09 for the same estimate of -0.79.
 
+- `Session.permute` takes IV models: permute an excluded instrument (a randomized
+  encouragement) and the endogenous regressor is tested (Imbens and Rosenbaum 2005), or an
+  exogenous regressor, tested on its own coefficient. Each draw refits the model's estimator
+  (2SLS, LIML, Fuller) from the cross-products, and the SEs' pass uses each draw's own maps.
+  Draws equal pyfixest's IV (coefficient and CRV1 / hetero t) on the draw's data, LIML's
+  equal `fit(estimator="liml")`. Placebo dates stay OLS only.
 - `did2s` and `did_imputation` cluster two ways (`cluster="a + b"`): the GMM meat is
   M_a + M_b - M_ab (Cameron, Gelbach and Miller 2011), each from the rows' scores by a, b and
   a&b; equal to the dense estimator's on the row and CG paths, nested and crossing clusters.
