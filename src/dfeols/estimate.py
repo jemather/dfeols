@@ -463,10 +463,23 @@ def iterate_level_gb(plan: Plan, rows: int) -> float:
     every crossing level, whatever the shard holds: D'W [X Y] and its stacked copy, D'W 1 and
     the Jacobi diagonal (P x (2(k+m) + 4) doubles), plus the sparse level matrix D, its
     transpose and the local-FE product C (~48 bytes a row per crossing FE). D11 R1 L2 (6.24M
-    levels, job 35991256): ~0.6 GB a task on top of the rest, which the estimate missed."""
+    levels, job 35991256): ~0.6 GB a task on top of the rest, which the estimate missed.
+    Since Kilts 37299226, D'W [X Y] is built on the levels the shard has (min(P, rows) a
+    crossing FE), and with level space the shard's part of A counts at its budget
+    (NNZ_BYTES a nonzero): there the estimate said 22.4 GB for tasks that passed ~30 GB."""
     P = sum(L for *_, L in plan.global_fes)
     m = len(plan.formula.depvars) + len(plan.endog_names)
-    return (P * (2 * (plan.k_x + m) + 4) * 8 + rows * len(plan.global_fes) * 48) / 1e9
+    g = len(plan.global_fes)
+    # D'W [X Y] is built on the shard's own levels only (worker._round1_sparse, since Kilts
+    # 37299226): at most one a row per crossing FE, at most all P; with its result copy
+    present = min(P, rows * g)
+    nbytes = P * 4 * 8 + present * 2 * (plan.k_x + m) * 8 + rows * g * 48
+    if getattr(plan, "level_nnz", 0):  # the shard's part of A, up to its budget (and held until it is summed)
+        from .crossing import NNZ_BYTES
+
+        lim = min(plan.level_nnz, plan.part_nnz) if plan.part_nnz else plan.level_nnz
+        nbytes += NNZ_BYTES * lim
+    return nbytes / 1e9
 
 
 def task_slot_gb(plan: Plan, need_gb: float, executor) -> float:
@@ -564,7 +577,37 @@ WORKER_KILL_SHARE = 0.95
 WORKER_PAUSE_SHARE = 0.80
 
 
-def _check_worker_memory(executor, label: str, rows: int, need_gb: float) -> None:
+def _fit_iter_cache(plan: Plan, executor, label: str, need_gb: float) -> float:
+    """Plan C's CG cache a worker keeps (GB), after making room for one task beside it.
+
+    The cache fills during round 1, so later round-1 tasks (and every CG step) run next to it:
+    a task's need plus the cache must stay under the point where Dask pauses a worker. Kilts
+    37292279: 48 GB workers, the default 19.2 GB cache and round-1 tasks of ~30 GB; three
+    workers killed 3 times each. The default budget (crossing.ITER_CACHE_SHARE of a worker)
+    shrinks to fit, and says so; DFEOLS_ITER_CACHE_GB, set by hand, is kept (the memory check
+    counts it)."""
+    from .crossing import worker_bytes
+    from .worker import _iter_cache_bytes
+
+    if os.environ.get("DFEOLS_ITER_CACHE_GB"):
+        return _iter_cache_bytes(plan) / 1e9
+    W = worker_bytes(executor) / 1e9 if getattr(executor, "worker_memory", None) or getattr(
+        executor, "profile", None) is not None else 0.0
+    have = plan.iter_cache_bytes / 1e9 if plan.iter_cache_bytes else _iter_cache_bytes(plan) / 1e9
+    if not W:
+        return have
+    room = max(WORKER_PAUSE_SHARE * W - need_gb, 0.0)
+    if room < have:
+        log.info("fit %s: CG cache %.1f GB a worker (default %.1f GB), so a %.1f GB task fits beside it "
+                 "under Dask's pause point (%.0f%% of %.1f GB); shards past it are read again at each CG "
+                 "step (DFEOLS_ITER_CACHE_GB sets it)", label, room, have, need_gb,
+                 100 * WORKER_PAUSE_SHARE, W)
+        plan.iter_cache_bytes = max(int(room * 1e9), 1)  # 0 would mean "the default"
+        return room
+    return have
+
+
+def _check_worker_memory(executor, label: str, rows: int, need_gb: float, cache_gb: float = 0.0) -> None:
     """Fail before submitting work that cannot fit on a worker.
 
     A shard that exceeds worker memory kills every worker that tries it (the scheduler
@@ -586,8 +629,10 @@ def _check_worker_memory(executor, label: str, rows: int, need_gb: float) -> Non
         return
     have_gb = have / 1e9
     where = f"profile {prof.name!r} gives workers {mem}" if mem else "workers have"
+    beside = f" beside the {cache_gb:.1f} GB CG cache" if cache_gb > 0 else ""
+    need_gb = need_gb + cache_gb
     msg = (
-        f"fit {label}: the largest shard ({rows:,} rows) needs roughly {need_gb:.1f} GB, and "
+        f"fit {label}: the largest shard ({rows:,} rows) needs roughly {need_gb - cache_gb:.1f} GB{beside}, and "
         f"{where} {have_gb:.1f} GB ({have / 2**30:.2f} GiB), of which Dask kills a worker past "
         f"{WORKER_KILL_SHARE:.0%} ({WORKER_KILL_SHARE * have_gb:.1f} GB)"
     )
@@ -2306,8 +2351,10 @@ def fit(
         mem.append(f"CG cache {_iter_cache_bytes(plan) / 1e9:.1f} GB a worker")
     if cache:
         mem.append(f"disk cache ~{ds.n_rows * (m + k_tot + 2) * 8 / 1e9:.1f} GB")
+    cache_gb = _fit_iter_cache(plan, executor, label, need_gb) if plan.crossing_iterate else 0.0
+    mem = [f"CG cache {cache_gb:.1f} GB a worker" if x.startswith("CG cache ") else x for x in mem]
     say("memory: %s", "; ".join(mem))
-    _check_worker_memory(executor, label, biggest, need_gb)
+    _check_worker_memory(executor, label, biggest, need_gb, cache_gb)
     coord_gb = estimate_coordinator_gb(plan)
     if coord_gb > 4 and not cells:  # the cell path builds no Gram matrix of dummies
         log.warning(

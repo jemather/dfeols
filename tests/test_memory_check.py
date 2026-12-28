@@ -117,3 +117,30 @@ def test_plan_c_task_slot_reserves_the_cache(monkeypatch):
     assert task_slot_gb(SimpleNamespace(**{**vars(plan), "crossing_iterate": False}), 4.0, ex) == 4.0
     monkeypatch.setenv("DFEOLS_ITER_CACHE_GB", "100")  # the cache never takes more than half
     assert task_slot_gb(plan, 4.0, ex) == pytest.approx(8.0)
+
+
+def test_plan_c_cache_shrinks_to_fit_a_task_beside_it(monkeypatch, caplog):
+    """Kilts 37292279: 48 GB workers, the default 19.2 GB CG cache and ~30 GB round-1 tasks; three
+    workers killed 3 times each. The default cache shrinks so a task fits beside it under Dask's
+    pause point; DFEOLS_ITER_CACHE_GB set by hand is kept, and the check counts it."""
+    from types import SimpleNamespace
+
+    from dfeols.estimate import WORKER_PAUSE_SHARE, _fit_iter_cache
+
+    monkeypatch.delenv("DFEOLS_ITER_CACHE_GB", raising=False)
+    W = 48_000_000_000
+    ex = SimpleNamespace(worker_memory=W)
+    plan = SimpleNamespace(iter_cache_bytes=int(0.4 * W))
+    with caplog.at_level("INFO", logger="dfeols"):
+        got = _fit_iter_cache(plan, ex, "kilts", 24.8)
+    assert got == pytest.approx(WORKER_PAUSE_SHARE * 48 - 24.8)
+    assert plan.iter_cache_bytes == int(got * 1e9) and "CG cache" in caplog.text
+    plan = SimpleNamespace(iter_cache_bytes=int(0.4 * W))
+    assert _fit_iter_cache(plan, ex, "small", 5.0) == pytest.approx(19.2)  # fits: the default
+    assert plan.iter_cache_bytes == int(0.4 * W)
+    monkeypatch.setenv("DFEOLS_ITER_CACHE_GB", "19.2")
+    plan = SimpleNamespace(iter_cache_bytes=int(0.4 * W))
+    assert _fit_iter_cache(plan, ex, "kilts", 24.8) == pytest.approx(19.2)  # by hand: kept
+    with pytest.raises(MemoryError, match="beside the 19.2 GB CG cache"):
+        _check_worker_memory(_ex("48GB"), "kilts", 2_313_602, 30.0, cache_gb=19.2)
+    _check_worker_memory(_ex("48GB"), "kilts", 2_313_602, 30.0)  # alone it fits

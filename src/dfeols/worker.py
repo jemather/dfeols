@@ -882,18 +882,23 @@ def _round1_sparse(
     offs, zpos, P = _global_layout(plan)
     k_tot = k + plan.n_dummy
     DmT = Dm.T.tocsr()
-    DX = np.empty((P, k))  # D'W X~, by column blocks: X~ * w is never whole
-    for J in col_blocks(n, k):
-        DX[:, J] = DmT @ (Xt[:, J] * w[:, None])
-    DY = DmT @ (Yt * w[:, None])  # P x m
-    XtX, XtY = weighted_cross(Xt, w, Yt)
     if plan.crossing_iterate:
         # no dummy block: the coordinator solves D~'W D~ G = D'W [X~ Y~] by CG. With
         # plan.level_nnz the shard also returns its part of A = D~'W D~ (crossing.LevelGram):
         # all of it up to level_nnz nonzeros, else the crossing FEs' own blocks, else none
         sw = Dm.T @ w
         idx = np.flatnonzero(sw > 0)
-        aux = {"idx": idx, "DR": np.hstack([DX, DY])[idx]}
+        # D'W [X~ Y~] on the shard's own levels only (the rest are zero): built over all P and
+        # stacked, it held 2 x P x (k + m) doubles and a third copy for idx. Kilts 37299226
+        # (3.2M crossing levels, 170 regressors): ~13 GB a task, and 32 GB workers killed
+        DmTi = DmT[idx]
+        DR = np.empty((len(idx), k + m))
+        for J in col_blocks(n, k):  # by column blocks: X~ * w is never whole
+            DR[:, J] = DmTi @ (Xt[:, J] * w[:, None])
+        DR[:, k:] = DmTi @ (Yt * w[:, None])
+        del DmTi
+        XtX, XtY = weighted_cross(Xt, w, Yt)
+        aux = {"idx": idx, "DR": DR}
         part, d = None, None
         if plan.level_nnz:
             lim = min(plan.level_nnz, plan.part_nnz) if plan.part_nnz else plan.level_nnz
@@ -971,6 +976,11 @@ def _round1_sparse(
                 aux["xtab"] = shard_xtab(gcodes, w, int(offs[1]), P)
         T["crossprod"] = time.perf_counter() - t
         return Y, Yt, Xt, XtX, XtY, (local_codes, Dm), converged, aux
+    DX = np.empty((P, k))  # D'W X~, by column blocks: X~ * w is never whole
+    for J in col_blocks(n, k):
+        DX[:, J] = DmT @ (Xt[:, J] * w[:, None])
+    DY = DmT @ (Yt * w[:, None])  # P x m
+    XtX, XtY = weighted_cross(Xt, w, Yt)
     sparse_out = P > SPARSE_GRAM_LEVELS
     DD = _dummy_gram(plan, local_codes, w, Dm, gcodes, P, sparse_out)
     sel = np.flatnonzero(zpos >= 0)
