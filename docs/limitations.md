@@ -32,7 +32,7 @@
   from distributed prep is refused). With three or more first-stage FEs, rows whose FE sum
   stage 1 does not identify are dropped and counted (Borusyak, Jaravel & Spiess 2024, Prop. A1).
 - **`etwfe`, `sunab` and `eventstudy`** have no IV part; `etwfe(family="poisson")` takes no
-  `cells=True` (as `fit_glm`) and no weights.
+  `cells=True` (as `fit_glm`).
 - **Inference tools:** design-based variances (AAIW) are for unweighted OLS. In IV models,
   permutation and placebo dates move an instrument or an exogenous regressor, not the
   endogenous regressor (its lead would need instruments of its own).

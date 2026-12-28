@@ -275,7 +275,7 @@ def _poisson_panel(seed=7, n_units=500):
     mu = np.exp(0.5 + 0.3 * rng.normal(size=n_units)[unit] + 0.05 * (t - 2000) + 0.2 * x
                 + (0.3 + 0.05 * np.clip(t - G, 0, None) + 0.1 * x) * D)  # fmt: skip
     df = pl.DataFrame({"unit": unit, "year": t, "g": G, "y": rng.poisson(mu).astype(float), "x": x,
-                       "state": unit % 25})  # fmt: skip
+                       "state": unit % 25, "w": 0.5 + (unit % 7) / 3})  # fmt: skip
     return df.filter(pl.Series(rng.uniform(size=df.height) > 0.1))
 
 
@@ -362,8 +362,6 @@ def test_poisson_errors(ppanel, tmp_path):
     df, ds = ppanel
     with pytest.raises(ValueError, match="no FE part"):
         dfeols.etwfe(ds, "y ~ x | unit + year", cohort="g", period="year", family="poisson", workdir=str(tmp_path))
-    with pytest.raises(NotImplementedError, match="weights"):
-        dfeols.etwfe(ds, "y ~ x", cohort="g", period="year", family="poisson", weights="state", workdir=str(tmp_path))
     with pytest.raises(NotImplementedError, match="cells="):
         dfeols.etwfe(ds, "y ~ x", cohort="g", period="year", family="poisson", cells=True, workdir=str(tmp_path))
 
@@ -384,17 +382,18 @@ def test_poisson_predict(ppanel, tmp_path):
 
 
 @pytest.mark.skipif(not _has_r(), reason="needs Rscript with etwfe, marginaleffects and jsonlite")
-@pytest.mark.parametrize("formula", ["y ~ x", "y ~ 1"])
-def test_poisson_vs_r_etwfe(ppanel, formula, tmp_path):
+@pytest.mark.parametrize("formula,weights", [("y ~ x", None), ("y ~ 1", None), ("y ~ x", "w")])
+def test_poisson_vs_r_etwfe(ppanel, formula, weights, tmp_path):
     """R etwfe(family = "poisson") and emfx: coefficients to 1e-8, every average to 1e-8 and
-    its standard error to 1e-5 (marginaleffects differentiates numerically)."""
+    its standard error to 1e-5 (marginaleffects differentiates numerically). With weights the
+    fit is weighted and the averages are not (emfx's, as for the linear model)."""
     df, ds = ppanel
     df.write_csv(tmp_path / "p.csv")
     rf = "y ~ x" if formula == "y ~ x" else "y ~ 0"
     script = f"""
     suppressMessages({{library(etwfe); library(jsonlite)}})
     d <- read.csv("{tmp_path}/p.csv")
-    m <- etwfe({rf}, tvar = year, gvar = g, data = d, family = "poisson", vcov = ~unit)
+    m <- etwfe({rf}, tvar = year, gvar = g, data = d, family = "poisson", vcov = ~unit{", weights = ~w" if weights else ""})
     col <- c(simple = NA, group = "g", calendar = "year", event = "event")
     out <- list()
     for (ty in names(col)) {{
@@ -408,7 +407,7 @@ def test_poisson_vs_r_etwfe(ppanel, formula, tmp_path):
     subprocess.run(["Rscript", "-e", script], check=True, capture_output=True)
     R = json.loads((tmp_path / "r.json").read_text())
     r = dfeols.etwfe(ds, formula, cohort="g", period="year", family="poisson", agg=None, cluster="unit",
-                     workdir=str(tmp_path / "e"), log_every=1e9)  # fmt: skip
+                     weights=weights, workdir=str(tmp_path / "e"), log_every=1e9)  # fmt: skip
     ref = {n.replace("(Intercept)", "Intercept"): (b, s) for n, b, s in zip(R["cells"]["names"], R["cells"]["b"], R["cells"]["se"])}
     assert sorted(r.coefnames) == sorted(ref)
     np.testing.assert_allclose(r.coef(), [ref[n][0] for n in r.coefnames], rtol=1e-8, atol=1e-10)

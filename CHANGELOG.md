@@ -326,6 +326,9 @@ break the API).
   response residual `y - mu`, one part file a shard as `fit`'s, from the converged working
   columns (one more pass). eta and mu equal fixest's `predict()` with and without weights;
   `etwfe(family="poisson")` passes `predict=` through.
+- `etwfe(family="poisson", weights=)`: the fit is weighted (`fit_glm`'s prior weights) and the
+  averages count rows equally, as for the linear model and R's `emfx`. Coefficients, every
+  average and their SEs equal R etwfe 0.6.2 with `weights = ~w`.
 - `sunab`, `eventstudy` and `etwfe` (Gaussian) take `cells=True` and `predict=`, as `fit`. On the
   cell path the cohort x period cell is one of the cell keys, so each cell's weight and sum of
   w^2 give the aggregation shares and `share_variance=` exactly; coefficients, vcovs and cell

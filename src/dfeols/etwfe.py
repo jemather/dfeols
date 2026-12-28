@@ -363,7 +363,8 @@ def etwfe(
         and no absorbed FEs, as R's etwfe does for that family (its `fe = "none"`), so the
         formula takes no FE part. The averages are emfx's on the response scale, of
         exp(eta) - exp(eta0) with eta0 the row's linear predictor without its cell's terms,
-        and their variance is the delta method's. No weights.
+        and their variance is the delta method's. With `weights=` the fit is
+        weighted and the averages are not, as for the linear model (emfx's).
     executor, workdir, label, record, publication, redact, record_level, purpose
         As `fit`.
     **fit_kw
@@ -393,8 +394,6 @@ def etwfe(
         raise NotImplementedError("etwfe(family='poisson'): not with cells= (fit_glm has no cell path)")
     if poisson and f.fes:
         raise ValueError("etwfe(family='poisson'): no FE part; cohort and period enter as dummies (R's fe = 'none')")
-    if poisson and fit_kw.get("weights"):
-        raise NotImplementedError("etwfe(family='poisson'): no weights yet (the effects' averages are unweighted)")
     if any(t.cat is not None or len(t.conts) != 1 for t in f.terms):
         raise NotImplementedError("etwfe: covariates are plain variables (no i() terms or products)")
     xs = [t.conts[0] for t in f.terms]
