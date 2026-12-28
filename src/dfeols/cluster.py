@@ -717,7 +717,7 @@ def _restart_guard(cl, limit: int = 3, window: float = 1800.0, node_of=_slurm_no
 
     from distributed.diagnostics.plugin import SchedulerPlugin
 
-    st = {"starts": {}, "excluded": [], "cancelled": 0, "memory": 0, "tasks": set()}
+    st = {"starts": {}, "excluded": [], "cancelled": 0, "memory": 0, "tasks": set(), "noted": {}}
     cap = 3 if max_excluded is None else max_excluded
 
     async def act(name, jid, n):
@@ -771,6 +771,22 @@ def _restart_guard(cl, limit: int = 3, window: float = 1800.0, node_of=_slurm_no
         except Exception as e:  # noqa: BLE001 (a watcher must not take the cluster down)
             log.warning("cluster: cancelling crash-looping worker %s failed: %r", name, e)
 
+    async def note(name, jid):
+        """A restart short of `limit`: say so at once when the worker's own nanny killed it for
+        memory (Kilts 37299226: four 32 GB workers killed at 95% in round 1, their shards run
+        again, and nothing in the coordinator's log said why the pass slowed)."""
+        try:
+            logs = getattr(cl, "dfeols_log_directory", None)
+            kills = await asyncio.get_running_loop().run_in_executor(None, memory_kills, logs, jid)
+            if kills and kills > st["noted"].get(jid, 0):
+                st["noted"][jid] = kills
+                log.warning("cluster: worker %s (job %s) was restarted by its own nanny past the worker's "
+                            "memory limit (%d such restart(s) in its log): a task needs more memory than "
+                            "a worker has, and what it was running is run again. Larger workers, or "
+                            "smaller shards, avoid it", name, jid or "-", kills)
+        except Exception as e:  # noqa: BLE001 (a watcher must not take the cluster down)
+            log.debug("cluster: reading worker %s's log for memory restarts failed: %r", name, e)
+
     class Guard(SchedulerPlugin):
         name = "dfeols-restart-guard"
 
@@ -796,8 +812,12 @@ def _restart_guard(cl, limit: int = 3, window: float = 1800.0, node_of=_slurm_no
                 rec["done"] = True
                 n = sum(1 for t in times[1:] if now - t <= window)
                 t = asyncio.ensure_future(act(name, getattr(job, "job_id", None), n))
-                st["tasks"].add(t)
-                t.add_done_callback(st["tasks"].discard)
+            elif len(times) > 1:  # restarted, not yet often enough to act on
+                t = asyncio.ensure_future(note(name, getattr(job, "job_id", None)))
+            else:
+                return
+            st["tasks"].add(t)
+            t.add_done_callback(st["tasks"].discard)
 
     if limit <= 0:
         return

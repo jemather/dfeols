@@ -682,6 +682,65 @@ def test_fetch_gives_up_on_a_result_stuck_in_memory():
         ex._fetch(_F(), "shard 0 in s")
 
 
+def _sync_cancelled_error():
+    """The UnboundLocalError distributed.utils.sync raises when its coroutine is cancelled."""
+    import asyncio
+
+    from distributed.utils import LoopRunner, sync
+
+    lr = LoopRunner(asynchronous=False)
+    lr.start()
+
+    async def cancelled():
+        raise asyncio.CancelledError()
+
+    try:
+        sync(lr.loop, cancelled)
+    except UnboundLocalError as e:
+        return e
+    finally:
+        lr.stop()
+    raise AssertionError("sync did not raise UnboundLocalError")
+
+
+def test_fetch_asks_again_when_dask_cancels_the_wait(caplog):
+    """Kilts 37299226: a fetch begun 9 s before its worker was killed for memory ended at its
+    900 s limit in Dask's sync() as UnboundLocalError (its wait cancelled, no result) and failed
+    round 1. It is a fetch that did not arrive: asked again, up to FETCH_CANCEL_RETRIES times for
+    a result in memory; another UnboundLocalError is not swallowed."""
+    pytest.importorskip("distributed")
+    err = _sync_cancelled_error()
+
+    class _F:
+        key = "k"
+
+        def __init__(self, fails, exc=err):
+            self.fails, self.exc = fails, exc
+
+        def result(self, timeout=None):
+            if self.fails:
+                self.fails -= 1
+                raise self.exc
+            return 42
+
+    class _C:
+        def run_on_scheduler(self, fn, key):
+            return "memory"
+
+        def who_has(self, fs):
+            return {"k": ("tcp://w:1",)}
+
+    ex = DaskExecutor(_C(), max_workers=1)
+    with caplog.at_level("WARNING", logger="dfeols"):
+        assert ex._fetch(_F(2), "shard 0 in s") == 42
+    assert caplog.text.count("cancelled inside Dask") == 2
+    with pytest.raises(RuntimeError, match="could not be fetched"):
+        ex._fetch(_F(ex.FETCH_CANCEL_RETRIES + 1), "shard 0 in s")
+    other = UnboundLocalError("a bug of the task's own")
+    with pytest.raises(UnboundLocalError, match="own"):
+        ex._fetch(_F(1, other), "shard 0 in s")
+
+
 def test_reduce_keeps_no_whole_results_on_the_workers():
     """With a Reduce, only parts and rests stay wanted: each task's whole result is released
     once its part and rest are submitted, so a lost worker does not take finished shards that
@@ -1572,3 +1631,54 @@ def test_fed_pass_started_with_no_workers_waits_for_them():
     assert before == [0]  # nothing on the scheduler while no worker was there
     assert sorted(got["sum"]) == list(range(n))  # every part once
     assert sorted(seen) == list(range(n))
+
+
+def test_feeder_disbelieves_one_reading_of_no_workers(monkeypatch, caplog):
+    """Kilts 37299226 read 0 workers at 01:40:48 while the scheduler removed none, and the
+    feeder dropped every worker's queue. One such reading after one with workers is not taken;
+    the next one is (EMPTY_READS)."""
+    import logging
+
+    from dfeols import executors as exm
+
+    distributed = pytest.importorskip("distributed")
+    sizes = []
+    orig = exm._Feeder.workers
+
+    def spy(self, threads):
+        sizes.append(len(threads))
+        return orig(self, threads)
+
+    monkeypatch.setattr(exm._Feeder, "workers", spy)
+
+    class _Blink(DaskExecutor):
+        calls = 0
+
+        def _threads(self):
+            _Blink.calls += 1
+            return {} if _Blink.calls == 3 else super()._threads()
+
+    n = 20
+    prog = Progress(None, label="t", every=1e9)
+    prog.add_stage("s", {i: 1 for i in range(n)})
+    prog.start("s")
+    seen = []
+    with (
+        caplog.at_level(logging.DEBUG, logger="dfeols"),
+        distributed.LocalCluster(n_workers=2, threads_per_worker=1, dashboard_address=None) as lc,
+        distributed.Client(lc) as c,
+    ):
+        _Blink(c, max_workers=2, tick=0.05).run(
+            _slow_task, [(i, 1, (i,)) for i in range(n)], lambda tid, r: seen.append(tid), prog, "s",
+            affinity="fit",
+        )
+    assert sorted(seen) == list(range(n))
+    assert _Blink.calls >= 3 and 0 not in sizes  # the blink never reached the feeder
+    assert any("listed no workers" in r.getMessage() for r in caplog.records)
+
+
+def _slow_task(i):
+    import time
+
+    time.sleep(0.05)
+    return {"timing": {"total": 0.05}}

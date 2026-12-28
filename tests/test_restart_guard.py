@@ -220,7 +220,8 @@ def test_a_job_its_own_nanny_restarts_for_memory_is_left_alone():
         st = cl.dfeols_restart_guard
         assert st["memory"] == 1 and st["cancelled"] == 0 and st["excluded"] == []
         assert not old.closed and cl.options["job_extra_directives"] == ["--exclude=c922"]
-        assert asked == ["100"]
+        # read at each restart (said at the first, Kilts 37299226) and once more at the limit
+        assert asked == ["100"] * 3
 
     asyncio.run(go())
 
@@ -295,3 +296,33 @@ def test_a_queued_replacement_survives_dasks_lost_worker_cleanup():
         assert new is not None and new is not old and not new.cancelled
         c.wait_for_workers(1, timeout=30)
         assert [w.name for w in cl.scheduler.workers.values()] == [name]
+
+
+def test_a_first_memory_restart_is_said_at_once(caplog):
+    """Kilts 37299226: four 32 GB workers were each killed once at 95% in round 1 (the guard acts
+    only at `limit`), and the coordinator's log never said why the pass slowed."""
+    import logging
+
+    cl = FakeCluster(["w0", "w1"])
+    kills = {"100": 1}
+
+    async def go():
+        _restart_guard(cl, limit=3, window=1800, node_of=None, settle=0,
+                       memory_kills=lambda logs, jid: kills.get(jid, 0))
+        g = cl.plugins[0]
+        _register(g, "w0", "tcp://a:1")  # its start: nothing to say
+        _register(g, "w1", "tcp://b:1")
+        await asyncio.sleep(0.05)
+        assert "memory limit" not in caplog.text
+        _register(g, "w0", "tcp://a:2")  # restarted once, by its nanny for memory
+        _register(g, "w1", "tcp://b:2")  # restarted once, killed from outside: not this message
+        await asyncio.sleep(0.05)
+        assert caplog.text.count("restarted by its own nanny past the worker's memory limit") == 1
+        assert "job 100" in caplog.text and "job 101" not in caplog.text
+        _register(g, "w0", "tcp://a:3")  # same count in its log: said once
+        await asyncio.sleep(0.05)
+        assert caplog.text.count("restarted by its own nanny past the worker's memory limit") == 1
+        assert cl.dfeols_restart_guard["cancelled"] == 0 and not cl.workers["w0"].closed
+
+    with caplog.at_level(logging.WARNING, logger="dfeols"):
+        asyncio.run(go())

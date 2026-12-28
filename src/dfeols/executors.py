@@ -247,6 +247,20 @@ def _nbytes(a) -> int:
 _RECOMPUTING = ("released", "waiting", "queued", "processing", "no-worker")
 
 
+def _sync_cancelled(e: BaseException) -> bool:
+    """True for the UnboundLocalError that distributed.utils.sync raises (`return result`
+    with no result) when the coroutine it waits on was cancelled rather than finished."""
+    tb = e.__traceback__
+    last = None
+    while tb is not None:
+        last = tb
+        tb = tb.tb_next
+    if last is None:
+        return False
+    code = last.tb_frame.f_code
+    return code.co_name == "sync" and code.co_filename.replace("\\", "/").endswith("distributed/utils.py")
+
+
 def _task_state(key, dask_scheduler=None):
     """On the scheduler: the state of a key, None if it is unknown (DaskExecutor._key_state)."""
     ts = dask_scheduler.tasks.get(key)
@@ -739,6 +753,8 @@ class DaskExecutor:
     # result it spilled (job 35937527: ENOSPC on 3 workers' local disk) leaves Dask's gather
     # retrying forever ("Couldn't gather keys"), and the coordinator sat 53 min until cancelled
     GATHER_TIMEOUT_S = float(os.environ.get("DFEOLS_GATHER_TIMEOUT_S", "900"))
+    EMPTY_READS = 1  # readings of no workers in a row the feeder disbelieves after one with some
+    FETCH_CANCEL_RETRIES = 3  # a finished result whose fetch Dask cancelled is asked for again this often
     SUMS_NOTE_S = 600.0  # a pass still summing its parts this long after its last task says so
     STRANDED_S = 30.0  # how often a pass looks for tasks stranded in no-worker (_release_stranded)
 
@@ -815,6 +831,7 @@ class DaskExecutor:
         with its worker and being computed again (state waiting, queued, processing or
         no-worker) is waited for as long as that takes: H L3 36407900 stopped in cg13 when a
         node's 2 workers went and one rest, behind 2,276 lost shards run again, took over 900 s."""
+        cancelled = 0
         while True:
             try:
                 return f.result(timeout=self.GATHER_TIMEOUT_S)
@@ -823,6 +840,20 @@ class DaskExecutor:
                 if state in _RECOMPUTING:
                     log.info("%s: its result was lost with its worker; still waiting while it is "
                              "computed again (%s)", what, state)
+                    continue
+            except UnboundLocalError as e:
+                # Dask's sync() returns this when the wait it runs on the event loop is cancelled
+                # (asyncio.CancelledError) instead of ending in a result, an error or a timeout.
+                # Kilts 37299226: a fetch that began 9 s before its worker was killed for memory
+                # ended so at its 900 s limit and failed round 1 after 54 min. It is a fetch that
+                # did not arrive, as a timeout is: wait for a lost result, ask again for one there
+                if not _sync_cancelled(e):
+                    raise
+                state = self._key_state(f.key)
+                cancelled += 1
+                if state in _RECOMPUTING or (state == "memory" and cancelled <= self.FETCH_CANCEL_RETRIES):
+                    log.warning("%s: fetching its result was cancelled inside Dask (%s); asking again",
+                                what, state)
                     continue
             try:
                 where = sorted(self.client.who_has([f]).get(f.key, ()))
@@ -1234,6 +1265,7 @@ class DaskExecutor:
             except BaseException as e:  # raised on the coordinator's thread
                 doneq.put((f, tid, None, 0.0, e))
 
+        last_live, empty_reads = dict(threads), 0  # the feeder's last believed workers (EMPTY_READS)
         moved = False  # a task's state now on another worker than before: prune after
         last_task = None
         sums_note = self.SUMS_NOTE_S  # the pass's sums still not in this long after its last task
@@ -1341,6 +1373,19 @@ class DaskExecutor:
                     t_status = time.monotonic()
                     if feeder is not None:  # workers that joined or left
                         live = self._threads()
+                        # one reading of no workers while the last had some is not taken at its
+                        # word: Kilts 37299226 read 0 at 01:40:48 while the scheduler removed
+                        # none (3 went a minute later), and the feeder dropped every worker's
+                        # queue. A second such reading, a tick later, is believed
+                        if live or not last_live or empty_reads >= self.EMPTY_READS:
+                            empty_reads = 0
+                            last_live = live
+                        else:
+                            empty_reads += 1
+                            log.debug("%s: the scheduler listed no workers (%d of %d readings in a "
+                                      "row); keeping the last %d", stage, empty_reads,
+                                      self.EMPTY_READS + 1, len(last_live))
+                            live = last_live
                         feeder.workers(live)
                         for tid, w in feeder.fill():
                             submit(tid, w)
