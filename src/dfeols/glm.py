@@ -340,25 +340,22 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
     return out
 
 
-def shard_glm_cells(sid: int, files: list[str], spec: dict) -> dict:
-    """fit_glm(cells=True): the shard's rows in the sample as one row per cell, a distinct value
-    of spec["keys"] (every FE code, cluster code, regressor and partition column), with the
-    weighted mean outcome and the sums of the cell columns (CN ... CLG). Rows in a cell share
-    eta, so their IRLS steps are one weighted row's; the sums give back what is not."""
-    from scipy.special import gammaln
-
+def _cells_sample(sid: int, files: list[str], spec: dict, keep: tuple = ()):
+    """fit_glm(cells=True): a shard's rows in the sample (the subset, then no missing or
+    non-finite outcome, key or weight, then weight > 0), with `keep` columns carried along and
+    `__row`, each row's position in the shard; and the rows read, in the subset, and valid."""
     from .expr import columns as _expr_columns, condition as _condition
 
-    t0 = time.perf_counter()
-    fam = FAMILIES[spec["family"]]
     y, keys, wcol, sub = spec["y"], list(spec["keys"]), spec.get("weights"), spec.get("subset")
     need = sorted(set([y, *keys, *([wcol] if wcol else [])]))
-    df = pl.read_parquet(files, columns=sorted(set(need) | (set(_expr_columns(sub)) if sub else set())))
+    keep = [c for c in keep if c != "__row"]
+    read = set(need) | set(keep) | (set(_expr_columns(sub)) if sub else set())
+    df = pl.read_parquet(files, columns=sorted(read)).with_row_index("__row")
     n_read = df.height
     if sub:
         df = df.filter(_condition(sub))
     n_sub = df.height
-    df = df.select(need).drop_nulls()
+    df = df.select(["__row", *need, *(c for c in keep if c not in need)]).drop_nulls(subset=need)
     num = [c for c in need if df.schema[c].is_float()]
     if num:
         df = df.filter(pl.all_horizontal([pl.col(c).is_finite() for c in num]))
@@ -368,6 +365,50 @@ def shard_glm_cells(sid: int, files: list[str], spec: dict) -> dict:
         if neg:
             raise ValueError(f"weights {wcol!r}: {neg} rows in shard {sid} are negative")
         df = df.filter(pl.col(wcol) > 0)
+    return df, (n_read, n_sub, n_ok)
+
+
+def shard_glm_cells_predict(sid: int, files: list[str], spec: dict) -> dict:
+    """fit_glm(cells=True, predict=): each estimation row's prediction is its cell's (the rows
+    of a cell share eta); the row's own residual y - mu. Joins the shard's sample rows to the
+    cell fit's predictions (spec["cells"], one part a shard, keyed by the cell columns)."""
+    t0 = time.perf_counter()
+    keys, keep = list(spec["keys"]), list(spec["keep"])
+    df, _ = _cells_sample(sid, files, spec, tuple(keep))
+    cp = Path(spec["cells"]) / f"part-{sid:05d}.parquet"
+    cell = pl.read_parquet(cp).select([*keys, "xb", "d", "eta", "mu"]) if cp.exists() else None
+    if cell is None or not df.height:
+        j = pl.DataFrame()
+    else:
+        j = df.join(cell, on=keys, how="inner").sort("__row")
+    cols = {}
+    if j.height:
+        for c in keep:
+            cols[c] = j["__row"].cast(pl.UInt32) if c == "__row" else j[c]
+        mu = j["mu"].to_numpy()
+        cols.update(xb=j["xb"], d=j["d"], eta=j["eta"], mu=j["mu"],
+                    resid=j[spec["y"]].cast(pl.Float64).to_numpy() - mu)  # fmt: skip
+        out = pl.DataFrame(cols)
+    else:
+        out = pl.DataFrame({**{c: [] for c in keep}, **{c: pl.Series(c, [], pl.Float64)
+                                                       for c in ("xb", "d", "eta", "mu", "resid")}})  # fmt: skip
+    path = Path(spec["out"]) / f"part-{sid:05d}.parquet"
+    out.write_parquet(path.with_suffix(".parquet.tmp"))
+    path.with_suffix(".parquet.tmp").replace(path)
+    return {"shard": sid, "n": out.height, "timing": {"total": time.perf_counter() - t0}}
+
+
+def shard_glm_cells(sid: int, files: list[str], spec: dict) -> dict:
+    """fit_glm(cells=True): the shard's rows in the sample as one row per cell, a distinct value
+    of spec["keys"] (every FE code, cluster code, regressor and partition column), with the
+    weighted mean outcome and the sums of the cell columns (CN ... CLG). Rows in a cell share
+    eta, so their IRLS steps are one weighted row's; the sums give back what is not."""
+    from scipy.special import gammaln
+
+    t0 = time.perf_counter()
+    fam = FAMILIES[spec["family"]]
+    y, keys, wcol = spec["y"], list(spec["keys"]), spec.get("weights")
+    df, (n_read, n_sub, n_ok) = _cells_sample(sid, files, spec)
     yv = df[y].cast(pl.Float64).to_numpy()
     bad = (yv < 0) | ((yv != np.round(yv)) | (yv > 1) if fam.binary else False)
     if bad.any():
@@ -1044,7 +1085,8 @@ def fit_glm(
         FE, cluster and regressor (one pass), and fits the cells with their rows' prior weight
         and mean outcome. Separation, singletons, N, the df, HC1, the deviance and the
         log-likelihood count the cells' rows, so the fit is the rows' fit; it pays when the
-        regressors are discrete (dummies, `i()` terms). Not with `predict=`.
+        regressors are discrete (dummies, `i()` terms). `predict=` gives each row its cell's
+        prediction and its own y - mu (one more pass over the rows).
 
     Returns
     -------
@@ -1073,8 +1115,6 @@ def fit_glm(
         raise KeyError(f"predict_keep: not in the dataset: {miss}")
     cells = bool(fit_kw.pop("cells", False))
     on_cells = bool(fit_kw.pop("_cells", False))  # this fit is on fit_glm(cells=True)'s cell data
-    if cells and predict is not None:
-        raise ValueError("fit_glm: predict= writes each row's prediction; not with cells=True")
     f = parse(formula)
     if f.iv or len(f.depvars) != 1:
         raise ValueError("fit_glm takes one outcome and no IV part")
@@ -1130,7 +1170,8 @@ def fit_glm(
         if fac:  # the event-time cell column is made at load from the cohort and period
             keys += [fac["cohort"], fac["period"]]
         return _fit_glm_cells(
-            ds, formula, family, y, list(dict.fromkeys(keys)), prior, subset, wd, label, executor, fit_kw,
+            ds, formula, family, y, list(dict.fromkeys(keys)), prior, subset, wd, label, executor,
+            dict(fit_kw, **({"predict": predict, "predict_keep": predict_keep} if predict is not None else {})),
             dict(cluster=cluster, vcov=vcov, tol=tol, maxiter=maxiter, beta_tol=beta_tol, separation=separation,
                  keep_sidecars=keep_sidecars, halving=halving, adaptive_tol=adaptive_tol, fixef=fixef),
             dict(record=record, publication=publication, redact=redact, record_level=record_level, purpose=purpose),
@@ -1656,9 +1697,24 @@ def _fit_glm_cells(ds, formula, family, y, keys, prior, subset, wd, label, execu
     log.info("cells: %s rows in %s cells (%.1f rows a cell), %s", f"{tot['rows']:,}", f"{tot['cells']:,}",
              tot["rows"] / max(tot["cells"], 1), fmt_td(time.time() - t0))  # fmt: skip
     cds = _cells_dataset(ds, res, cdir, keys, y)
+    predict, keep = fit_kw.pop("predict", None), tuple(fit_kw.pop("predict_keep", ()) or ())
     kw = {k: v for k, v in fit_kw.items() if k != "subset"}
+    cpred = cdir / "pred"
+    if predict is not None:  # the cells' predictions, keyed by the cell columns
+        kw.update(predict=str(cpred), predict_keep=list(keys))
     r = fit_glm(cds, formula, family, executor=executor, workdir=wd, record=False, weights=CW, label=label,
                 _cells=True, **args, **kw)  # fmt: skip
+    if predict is not None:  # each row its cell's prediction, with its own y - mu
+        pdir = Path(predict)
+        pdir.mkdir(parents=True, exist_ok=True)
+        for old in list(pdir.glob("part-*.parquet")) + list(pdir.glob("part-*.parquet.tmp")):
+            old.unlink()
+        pspec = dict(cspec, keep=list(keep), cells=str(cpred), out=str(pdir))
+        pres = _run(executor, shard_glm_cells_predict, ds, lambda sid: pspec, prog, "glm_predict", "predictions")
+        if sum(r_["n"] for r_ in pres.values()) != r.N:
+            log.warning("fit_glm %s: predictions for %s rows, the fit has %s", label,
+                        f"{sum(r_['n'] for r_ in pres.values()):,}", f"{r.N:,}")  # fmt: skip
+        shutil.rmtree(cpred, ignore_errors=True)
     # as on the rows: dropped after the separation check (its rows are options["glm"]["separated_rows"])
     r.N_dropped = tot["rows"] - r.options["glm"]["separated_rows"] - r.N
     r.options = dict(r.options, weights=prior, cells=True)

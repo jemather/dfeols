@@ -334,13 +334,17 @@ break the API).
   constant. Coefficients, iid / hetero / CRV1 (one- and two-way) and their df, N, separated rows,
   deviance, log-likelihood and FE values equal the row fit's (Poisson to 1e-7, cloglog to its
   convergence error), with weights, `subset=` and sparse crossing FEs.
+  `predict=` gives each row its cell's xb, d, eta and mu and its own y - mu (one pass joining
+  the rows to their cells), equal to the row fit's predictions.
   `etwfe(family="poisson", cells=True)` uses it: the regression and every average equal the rows'.
-- `fit(cells=True, vcov="hetero")`: HC1 on the cells when every regressor is constant within
-  them (treatment and covariates above the row level). Each cell's sums of w^2 d and w^2 d d'
-  about its mean, merged across shards like the cross-products, give the rows' sum of
-  w^2 e^2. Equal to the row path's for OLS, IV (LIML) with weights, cells merged across shards,
-  and one- and two-way clustering. With a regressor varying within a cell, HC1 needs the rows'
-  fourth moments, and is refused with a message.
+- `fit(cells=True, vcov="hetero")`: HC1 on the cells. When every regressor is constant within
+  them (treatment and covariates above the row level), each cell's sums of w^2 d and w^2 d d'
+  about its mean, merged across shards like the cross-products, give the rows' sum of w^2 e^2
+  with no pass over the rows. When one varies, one more pass (`worker.shard_cells_hc1`) nets
+  each row of the FEs by its cell's FE part (the cell mean less the mean net of every FE,
+  constant within the cell) and sums the meat; `options["cells_solve"]["hc1"]` says which.
+  Equal to the row path's for OLS, IV (2SLS, LIML; a varying instrument too), weights, cells
+  merged across shards, and one- and two-way clustering.
 - Sessions take varying slopes in their FEs (`fe[x]`, `fe[[x]]`, `fe[x, z]`, `a^b[x]`): local
   ones and crossing ones as dense dummies, as `fit`; K counts every slope. With only
   slope-only FEs every model reports the constant (`Intercept`, a created variable of the

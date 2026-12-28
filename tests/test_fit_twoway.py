@@ -131,8 +131,6 @@ def test_refusals(ds, tmp_path):
         _fit(ds, tmp_path, "eng ~ posts | spell + week", cluster="id_a+id_a")
     with pytest.raises(KeyError, match="not encoded"):
         _fit(ds, tmp_path, "eng ~ posts | spell + week", cluster="id_a+nope")
-    # HC1 with cells=True: refused only when a regressor varies within the cells; spell x week
-    # cells are single rows here (test_vs_pyfixest.test_cells_limits, test_cells_hc1)
 
 
 @pytest.mark.parametrize("cluster", ["id_a + week", "week + id_f"])  # nested + crossing; both crossing

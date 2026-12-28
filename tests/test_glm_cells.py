@@ -134,5 +134,21 @@ def test_fixef_and_record(ds, tmp_path):
     issues = [i for i in estimation.validate(rec) if i.level != "info"]
     assert not issues, "\n".join(map(str, issues))
     assert rec["metrics"]["nobs"] == r.N and "cells" in rec["structures"]["numerics"]["algorithm"]
-    with pytest.raises(ValueError, match="predict"):
-        dfeols.fit_glm(ds, "y ~ treat | unit", cells=True, predict=str(tmp_path / "p"), workdir=tmp_path / "x")
+
+
+@pytest.mark.parametrize("kw", [dict(cluster="unit"), dict(cluster="t", weights="wt", subset="t > 0")])
+def test_predict_equals_rows(ds, tmp_path, kw):
+    """predict= with cells=True: each estimation row gets its cell's xb, d, eta and mu and its own
+    y - mu; the same rows and values as the row fit's predictions (separated rows left out)."""
+    out = {}
+    for cells in (False, True):
+        pdir = tmp_path / f"p{cells}"
+        dfeols.fit_glm(ds, "y ~ treat + x2 + i(age) | unit + t", "poisson", cells=cells, predict=str(pdir),
+                       predict_keep=["__row", "unit", "y"], workdir=tmp_path / str(cells), **KW, **kw)  # fmt: skip
+        out[cells] = pl.read_parquet(pdir / "*.parquet").sort("unit", "__row")
+    a, b = out[False], out[True]
+    assert a.height == b.height and a["unit"].to_list() == b["unit"].to_list()
+    assert a["__row"].to_list() == b["__row"].to_list()
+    for c in ("xb", "d", "eta", "mu", "resid"):
+        np.testing.assert_allclose(b[c].to_numpy(), a[c].to_numpy(), rtol=1e-7, atol=1e-9, err_msg=c)
+    np.testing.assert_allclose(b["resid"].to_numpy(), (b["y"] - b["mu"]).to_numpy(), rtol=0, atol=1e-12)

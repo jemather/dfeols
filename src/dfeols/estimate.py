@@ -1652,15 +1652,45 @@ def _fit_cells(
     crv = "CRV1" in plan.vcov_types
     acc2: dict = {}
     groups = [("", sol.lin)] + ([("fs_", sol.lin["fs"])] if sol.lin.get("fs") else [])
+    hc1_rows = []  # equation groups whose HC1 needs the rows (a regressor varies in a cell)
     for pre, g in groups:
         r = _cells.meats(g, sol.lin["cols"], mY, a, clusters if crv else [], "hetero" in plan.vcov_types)
         acc2[pre + "rss"] = r["rss"]
         acc2[pre + "hetero"] = r["hetero"]
+        if "hc1_rows" in r:
+            hc1_rows.append((pre, r["hc1_rows"]))
         if crv:
             acc2[pre + "crv"] = r["crv"][0] + (r["crv"][1] - r["crv"][2] if plan.cluster2 else 0.0)
         else:
             acc2[pre + "crv"] = None
+    if hc1_rows:  # one pass over the rows, each netted of the FEs by its cell's FE part
+        from .worker import shard_cells_hc1
+
+        p_all = mY + plan.k_x
+        F = df.select([f"m{j}" for j in range(p_all)]).to_numpy() - a["Zh"]
+        kn = [c for c in df.columns if c[0] in "lg" or c in ("cl", "cl2", "fac")]
+        table = df.select(kn).with_columns([pl.Series(f"f{j}", F[:, j]) for j in range(p_all)])
+        by_shard = bool(nl or c1_local or c2_local)  # keys dense within a shard: its own cells only
+        if by_shard:
+            table = table.with_columns(df["shard"].alias("_shard"))
+        gl = [g_ for _, g_ in hc1_rows]
+        tasks = []
+        for s_ in ds.shards:
+            t_ = table.filter(pl.col("_shard") == s_["id"]).drop("_shard") if by_shard else table
+            tasks.append((s_["id"], rows[s_["id"]], (plan, s_["id"], ds.shard_paths(s_), t_, gl)))
+        got: dict = {}
+        prog.add_stage("hc1", rows, title="HC1 on the rows")
+        prog.start("hc1")
+        executor.run(shard_cells_hc1, tasks, lambda tid, r_: got.__setitem__(tid, r_), prog, "hc1")
+        prog.finish("hc1")
+        if sum(r_["n"] for r_ in got.values()) != N:
+            raise RuntimeError(f"fit {label}: the HC1 pass found {sum(r_['n'] for r_ in got.values()):,} "
+                               f"rows of the fit's cells, the fit has {N:,}")  # fmt: skip
+        for q, (pre, _) in enumerate(hc1_rows):
+            acc2[pre + "hetero"] = sum(r_["meats"][q] for r_ in got.values())
     info = a["info"]
+    if "hetero" in plan.vcov_types:  # HC1 from the cells' sums, or with a pass over the rows
+        info["hc1"] = "rows" if hc1_rows else "cells"
     log.info(
         "%s rows in %s cells; %s absorbed, crossing %s (%s, %s steps); solve %s",
         f"{N:,}",
@@ -2117,8 +2147,9 @@ def fit(
         Fit from per-cell sums (`dfeols.cells`): one pass groups each shard's rows by every
         FE key and the cluster, and the coordinator solves on the cells, exactly. Pays when
         the data compress (DB1B's market table: 32x). OLS and IV (2SLS, LIML, Fuller); vcov
-        CRV1 (one- or two-way) and iid, and HC1 when every regressor is constant within the
-        cells (else HC1 needs each row's residual, and is refused).
+        CRV1 (one- or two-way), iid and HC1: from the cells' sums when every regressor is
+        constant within them, else with one more pass over the rows (each netted of the FEs
+        by its cell's FE part; no demeaning).
     label : str, optional
         Name of the fit in the log, `status.json` and the record. Default the spec id.
     log_every : float, default 30.0

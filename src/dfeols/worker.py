@@ -1389,15 +1389,9 @@ def shard_matvec(plan: Plan, shard_id: int, files: list[str], p: np.ndarray) -> 
     }
 
 
-def shard_cells(plan: Plan, shard_id: int, files: list[str]) -> dict:
-    """The cell path (estimate.fit(cells=True)): the shard's rows grouped by every FE key and
-    the cluster, so each FE and the cluster are constant within a cell. Per cell: rows `n`,
-    weight `W`, weighted means `m` of the outcomes and regressors, and their weighted
-    cross-products about the cell means `c` (upper triangle, row-major), computed in two
-    passes so nothing cancels. Keys: local FE codes (dense within the shard), global FE codes,
-    the cluster code. No singleton drop here; the coordinator drops them on the cells."""
-    t0 = time.perf_counter()
-    loaded: dict = {}
+def _cell_rows(plan: Plan, files: list[str], loaded: dict | None = None):
+    """The cell path's rows of a shard: the frame, its rows, [Y Z] (the row path's columns),
+    the weights and each row's cell keys (local FE codes dense within the shard)."""
     df = _load(plan, files, loaded)
     n = df.height
     f = plan.formula
@@ -1407,7 +1401,6 @@ def shard_cells(plan: Plan, shard_id: int, files: list[str]) -> dict:
         cols.extend(_term_columns(term, df, plan.cat_levels) if n else [])
     X = np.column_stack(cols) if cols else np.zeros((n, 0))
     Z = np.hstack([Y, X]) if n else np.zeros((0, Y.shape[1] + plan.k_x))
-    p = Z.shape[1]
     w = df[plan.weights].to_numpy().astype(np.float64) if plan.weights else np.ones(n)
     keys = {f"l{i}": densify(df[c].to_numpy())[0].astype(np.int64) for i, (_, c) in enumerate(plan.local_fes)}
     keys.update({f"g{i}": df[c].to_numpy().astype(np.int64) for i, (_, c, _) in enumerate(plan.global_fes)})
@@ -1417,6 +1410,53 @@ def shard_cells(plan: Plan, shard_id: int, files: list[str]) -> dict:
         keys["cl2"] = df[plan.cluster2[1]].to_numpy().astype(np.int64)
     if plan.factor:  # each cell in one dummy, so its sum of w^2 is the dummy's (sunab's shares)
         keys["fac"] = df[plan.factor["name"]].to_numpy().astype(np.int64)
+    return df, n, Z, w, keys
+
+
+def shard_cells_hc1(plan: Plan, shard_id: int, files: list[str], table, groups: list) -> dict:
+    """fit(cells=True, vcov="hetero") with regressors that vary within the cells: one pass over
+    the rows. `table` holds each of the shard's cells' keys and its FE part F (the cell mean
+    less the cell mean net of every FE, cells.absorb's Mz - Zh: constant within a cell), so a
+    row net of every FE is T_i - F_c, exactly. For each equation group (A, H, idx) of the
+    solve: residuals E = T~[:, idx] A, score regressors X = T~[:, idx] H, and the HC1 meat
+    sum_i (w_i e_ij)^2 X_i X_i' per equation. Rows of cells the fit dropped (singletons) are
+    not in `table` and do not count."""
+    t0 = time.perf_counter()
+    df, n, Z, w, keys = _cell_rows(plan, files)
+    out = {"shard": shard_id, "meats": []}
+    kn = [k for k in table.columns if not k.startswith("f")]
+    p = Z.shape[1]
+    if n and table.height:
+        j = pl.DataFrame({**{k: keys[k] for k in kn}, "_i": np.arange(n)}).join(table, on=kn, how="inner")
+        rows = j["_i"].to_numpy()
+        T = Z[rows] - j.select([f"f{c}" for c in range(p)]).to_numpy()
+        wr = w[rows]
+    else:
+        T, wr = np.zeros((0, p)), np.zeros(0)
+    for A, Hm, idx in groups:
+        Tg = T[:, idx]
+        E, X = Tg @ A, Tg @ Hm
+        M = np.empty((A.shape[1], Hm.shape[1], Hm.shape[1]))
+        for q in range(A.shape[1]):
+            s_ = X * (wr * E[:, q])[:, None]
+            M[q] = s_.T @ s_
+        out["meats"].append(M)
+    out["n"] = len(wr)
+    out["timing"] = {"total": time.perf_counter() - t0, "maxrss_gb": _maxrss_gb()}
+    return out
+
+
+def shard_cells(plan: Plan, shard_id: int, files: list[str]) -> dict:
+    """The cell path (estimate.fit(cells=True)): the shard's rows grouped by every FE key and
+    the cluster, so each FE and the cluster are constant within a cell. Per cell: rows `n`,
+    weight `W`, weighted means `m` of the outcomes and regressors, and their weighted
+    cross-products about the cell means `c` (upper triangle, row-major), computed in two
+    passes so nothing cancels. Keys: local FE codes (dense within the shard), global FE codes,
+    the cluster code. No singleton drop here; the coordinator drops them on the cells."""
+    t0 = time.perf_counter()
+    loaded: dict = {}
+    df, n, Z, w, keys = _cell_rows(plan, files, loaded)
+    p = Z.shape[1]
     kn = list(keys)
     frame = pl.DataFrame({**keys, "w": w, **{f"z{j}": Z[:, j] for j in range(p)}})
     W = pl.col("w").sum().over(kn)

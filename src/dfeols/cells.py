@@ -20,9 +20,10 @@ budget, else with a product over the cells each step. The cells give round 1's G
 every column net of the FEs exactly (`absorb`), so OLS and IV (2SLS, LIML, Fuller) are solved by
 the row path's own solvers, and round 2's RSS and CRV1 meats (one- or two-way, IV first stages
 too) come from the solve's linear maps applied to each cell's sums (`meats`). vcov CRV1 and iid,
-and HC1 when every score regressor is constant within the cells (each cell's sums of w^2 d and
-w^2 d d' then give sum_i w_i^2 e_i^2; with a regressor varying in a cell it would take the rows'
-fourth moments, and is refused).
+and HC1: when every score regressor is constant within the cells, each cell's sums of w^2 d and
+w^2 d d' give sum_i w_i^2 e_i^2; when one varies in a cell, one more pass over the rows nets each
+row of the FEs by its cell's FE part (constant within the cell) and sums the meat
+(worker.shard_cells_hc1), as the row path's round 2 does but with no demeaning.
 """
 
 from __future__ import annotations
@@ -399,12 +400,8 @@ def meats(group: dict, cols, m: int, a: dict, clusters: list[np.ndarray], hetero
         Hw = Hm.T @ a["Ctot"][np.ix_(idx, idx)] @ Hm  # the score regressors' within-cell SS
         tot = Hm.T @ CT @ Hm
         moving = [t for t in range(k) if np.diag(Hw)[t] > 1e-10 * max(np.diag(tot)[t], 1e-300)]
-        if moving:
-            raise NotImplementedError(
-                "vcov='hetero' with cells=True needs every regressor constant within the cells (FE "
-                f"keys and cluster); {len(moving)} of {k} vary within them, so HC1 needs the rows' "
-                "own residuals: use cells=False"
-            )
+        if moving:  # the rows' fourth moments: one pass over the rows instead (worker.shard_cells_hc1)
+            return {"rss": rss, "crv": crv, "hetero": None, "hc1_rows": (A, Hm, idx)}
         df = a["df"]
         W2 = df["W2"].to_numpy()
         Q1 = df.select([f"q{j}" for j in idx]).to_numpy()

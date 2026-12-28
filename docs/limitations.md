@@ -5,10 +5,9 @@
 - **Varying slopes (`fe[x]`)** with crossing FEs take dense dummies only, so every crossing
   FE must fit `max_dummy_levels`, in fits and sessions alike; not on the sparse path, the
   conjugate-gradient solve or `cells=True` yet. `fit_glm` and `did2s`'s first stage take no varying slopes.
-- **The cell path** (`cells=True`) gives HC1 SEs only when every regressor is constant within
-  the cells (otherwise they need each row's residual), and takes no varying slopes.
-  `fit_glm(cells=True)` compresses only rows that share every regressor value too, and
-  takes no `predict=`.
+- **The cell path** (`cells=True`) takes no varying slopes. Its HC1 SEs need one more pass over
+  the rows when a regressor varies within the cells.
+  `fit_glm(cells=True)` compresses only rows that share every regressor value too.
 - **FE values** (`fixef=True`) with IV, `cells=True` or `fit_glm` take a second fit, of the
   residual (GLM: the linear predictor's FE part) on the FEs alone, on the row path.
 - **`fit_glm`** (Poisson and cloglog) takes no varying slopes or IV part (no IV-PPML). Its default separation check (FE groups whose

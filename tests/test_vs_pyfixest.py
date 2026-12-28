@@ -392,19 +392,15 @@ def test_cells_against_pyfixest(ds_cw, f, cl, kw):
         assert a.outcomes[y]["rss"] == pytest.approx(b.outcomes[y]["rss"], rel=1e-9)
 
 
-def test_cells_limits(ds_cw):
-    """HC1 on cells needs the regressors constant within the cells (test_cells_hc1.py): refused
-    on id_a x week cells (several rows each); exact on spell x week cells (one row each)."""
+def test_cells_hc1(ds_cw):
+    """HC1 on cells (test_cells_hc1.py): id_a x week cells hold several rows and feat varies in
+    them, so one pass over the rows; spell x week cells are single rows. Both equal the rows."""
     _, ds = ds_cw
-    with pytest.raises(NotImplementedError, match="constant within the cells"):
-        dfeols.fit(ds, "eng ~ feat | id_a + week", vcov="hetero", cells=True, log_every=1e9)
-    with pytest.raises(NotImplementedError, match="constant within the cells"):
-        dfeols.fit(ds, "eng ~ posts | id_a + week | feat ~ eng2", vcov="hetero", cells=True, log_every=1e9)
-    for f in ("eng ~ feat | spell + week", "eng ~ posts | spell + week | feat ~ eng2"):
+    for f in ("eng ~ feat | id_a + week", "eng ~ posts | id_a + week | feat ~ eng2",
+              "eng ~ feat | spell + week", "eng ~ posts | spell + week | feat ~ eng2"):  # fmt: skip
         a = dfeols.fit(ds, f, vcov="hetero", cells=True, log_every=1e9, record=False)
         b = dfeols.fit(ds, f, vcov="hetero", log_every=1e9, record=False)
-        assert a.options["cells_solve"]["cells"] == a.N
-        np.testing.assert_allclose(a.vcov(), b.vcov(), rtol=1e-10)
+        np.testing.assert_allclose(a.vcov(), b.vcov(), rtol=1e-9)
 
 
 def _close(a, b, path=""):

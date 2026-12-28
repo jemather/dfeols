@@ -1,8 +1,10 @@
-"""fit(cells=True, vcov="hetero") (Decisions 2026-12-28): HC1 on the cells when every regressor is
-constant within them (treatment and covariates at the unit x period level, rows below it).
-Each cell's sums of w^2 d and w^2 d d' (d: the row's deviation from the cell mean) and of w^2
-give sum_i w_i^2 e_i^2 exactly, so HC1 equals the row path's: OLS and IV, weights, cells
-merged across shards (no FE nested in the partition), alongside one- and two-way CRV1."""
+"""fit(cells=True, vcov="hetero") (Decisions 2026-12-28): HC1 on the cells. When every regressor is
+constant within them (treatment and covariates at the unit x period level, rows below it),
+each cell's sums of w^2 d and w^2 d d' (d: the row's deviation from the cell mean) and of w^2
+give sum_i w_i^2 e_i^2, with no pass over the rows; when one varies, one pass over the rows
+nets each of the FEs by its cell's FE part. Either way HC1 equals the row path's: OLS and IV,
+weights, cells merged across shards (no FE nested in the partition), alongside one- and
+two-way CRV1."""
 
 import warnings
 
@@ -64,6 +66,7 @@ def test_hc1_on_cells_equals_rows(ds, f, kw):
     opts = dict(vcov=["hetero", "CRV1", "iid"], log_every=1e9, record=False, iter_tol=1e-13, fe_tol=1e-13, **kw)
     a = dfeols.fit(ds, f, cells=True, **opts)
     b = dfeols.fit(ds, f, **opts)
+    assert a.options["cells_solve"]["hc1"] == ("rows" if "wt |" in f or "~ wt" in f else "cells")
     assert a.options["crossing_fe"] == "cells" and a.options["cells_solve"]["cells"] < a.N / 2
     assert a.N == b.N and a.coefnames == b.coefnames
     for y in a.outcomes:
@@ -78,9 +81,20 @@ def test_hc1_on_cells_equals_rows(ds, f, kw):
                 np.testing.assert_allclose(sa["statistic"], sb["statistic"], rtol=1e-8)
 
 
-def test_hc1_refused_when_a_regressor_varies(ds):
-    with pytest.raises(NotImplementedError, match="constant within the cells"):
-        dfeols.fit(ds, "y ~ treat + wt | unit + t", vcov="hetero", cells=True, log_every=1e9, record=False)
+@pytest.mark.parametrize(
+    "f, kw",
+    [
+        ("y ~ treat + wt | unit + t", dict(cluster="unit")),  # wt varies within unit x t cells
+        ("y ~ treat + wt | region + t", dict(cluster="region", weights="wt")),  # cells merged across shards
+        ("y + y2 ~ xc + wt | unit + t", dict(cluster="unit+t")),
+        ("y ~ wt | unit + t | d ~ z", dict(cluster="unit", estimator="liml")),
+        ("y ~ xr | region + t | dr ~ wt", dict(cluster="region")),  # the instrument varies
+    ],
+)
+def test_hc1_rows_pass_when_a_regressor_varies(ds, f, kw):
+    """A regressor varying within the cells: HC1 takes one pass over the rows, each netted of
+    the FEs by its cell's FE part, and equals the row path's."""
+    test_hc1_on_cells_equals_rows(ds, f, kw)
 
 
 def test_every_regressor_absorbed(ds):
