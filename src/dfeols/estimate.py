@@ -466,7 +466,9 @@ def iterate_level_gb(plan: Plan, rows: int) -> float:
     levels, job 35991256): ~0.6 GB a task on top of the rest, which the estimate missed.
     Since Kilts 37299226, D'W [X Y] is built on the levels the shard has (min(P, rows) a
     crossing FE), and with level space the shard's part of A counts at its budget
-    (NNZ_BYTES a nonzero): there the estimate said 22.4 GB for tasks that passed ~30 GB."""
+    (NNZ_BYTES a nonzero): there the estimate said 22.4 GB for tasks that passed ~30 GB. Since
+    Kilts 37306740 the part is built within that (worker._projected_part: ~28 bytes a nonzero
+    at its peak, against ~140 as one product of sparse matrices)."""
     P = sum(L for *_, L in plan.global_fes)
     m = len(plan.formula.depvars) + len(plan.endog_names)
     g = len(plan.global_fes)

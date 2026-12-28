@@ -287,3 +287,69 @@ def test_iterate_worker_estimate_holds_the_regressor_block_once(ds):
     m = len(it.formula.depvars)
     got = estimate_worker_gb(it, rows, n_cols)
     assert got == pytest.approx(worker_gb(rows, n_cols, m, it.k_x, 0, path="sparse") + iterate_level_gb(it, rows))
+
+
+def _store_shard(stores, bms, weeks, seed=0, dens=0.6):
+    """A shard shaped as Kilts': bm^store and store^wk local, bm^wk crossing (synthetic)."""
+    rng = np.random.default_rng(seed)
+    st, bm, wkk = [], [], []
+    for s in range(stores):
+        b, t = np.nonzero(rng.random((bms, weeks)) < dens)
+        st.append(np.full(len(b), s))
+        bm.append(b)
+        wkk.append(t)
+    st, bm, wkk = map(np.concatenate, (st, bm, wkk))
+    n = len(st)
+
+    def codes(*a):
+        k = np.zeros(n, np.int64)
+        for x in a:
+            k = k * (int(x.max()) + 1) + x
+        return np.unique(k, return_inverse=True)[1]
+
+    g = codes(bm, wkk)
+    P = int(g.max()) + 1
+    Dm = sp.csr_matrix((np.ones(n), (np.arange(n), g)), shape=(n, P))
+    return [codes(bm, st), codes(st, wkk)], g, P, Dm, rng.random(n) + 0.5
+
+
+@pytest.mark.parametrize("third", [False, True])
+def test_part_built_a_component_at_a_time_is_the_same(third):
+    """_projected_part (Kilts 37306740) gives D'W D - D'W P_L D as the one product of sparse
+    matrices did, folded in chunks that share crossing levels, rows of no weight left out."""
+    loc, g, P, Dm, w = _store_shard(5, 25, 15, seed=3)
+    if third:
+        loc.append(np.unique(loc[1] % 7, return_inverse=True)[1])  # a third local FE
+    w[:4] = 0.0
+    old = (Dm.T @ sp.diags(w) @ Dm - wk._projected_dummy_gram(loc, w, Dm)).toarray()
+    new = wk._projected_part(loc, w, Dm, chunk=40, small=0)
+    np.testing.assert_allclose(new.toarray(), old, atol=1e-12)
+    assert new.has_canonical_format
+
+
+def test_part_build_peak_within_what_the_estimate_counts():
+    """Kilts 37306740: 48 GB workers killed building parts of A that the estimate counted at
+    NNZ_BYTES a nonzero; as one product of sparse matrices they took ~140 at the peak. Built a
+    component at a time, the peak (numpy's allocations) stays under NNZ_BYTES."""
+    import tracemalloc
+
+    loc, g, P, Dm, w = _store_shard(3, 70, 40)
+    tracemalloc.start()
+    DD = wk._projected_part(loc, w, Dm, chunk=1 << 20, small=0)
+    _cur, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert DD.nnz > 4_000_000
+    assert peak / DD.nnz < cx.NNZ_BYTES
+
+
+def test_a_large_part_is_said_in_the_worker_log_first(capsys, monkeypatch):
+    """The worker's stderr (its .err file) has the shard's sizes before a large part is built,
+    so a worker killed while building it leaves them."""
+    monkeypatch.setattr(wk, "PART_NOTE_GB", 0.0)
+    loc, g, P, Dm, w = _store_shard(2, 10, 6)
+    wk._part_note(3237, len(w), loc, P, {"full": True, "blocks": True, "nnz": 1_234_567}, False)
+    err = capsys.readouterr().err
+    assert "shard 3237: building its part of A" in err and "1,234,567 nonzeros" in err
+    monkeypatch.setattr(wk, "PART_NOTE_GB", 1.0)
+    wk._part_note(3237, len(w), loc, P, {"full": True, "blocks": True, "nnz": 1000}, False)
+    assert capsys.readouterr().err == ""

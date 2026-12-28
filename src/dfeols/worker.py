@@ -46,7 +46,7 @@ import numpy as np
 import polars as pl
 from numba import njit
 
-from .crossing import FAN_IN, sorted_unique
+from .crossing import FAN_IN, NNZ_BYTES, sorted_unique
 from .demean import col_blocks, demean, densify, drop_singletons, weighted_ss
 from .formula import Formula, Term
 from .linalg import shard_centered_ss, weighted_cross
@@ -729,12 +729,140 @@ def _projected_dummy_gram(local_codes, w, Dm, max_block: int = 20_000):
     return out
 
 
+# Bytes a nonzero of a shard's part of A takes at its peak while _projected_part builds it
+# (the running sum, a chunk's sum and their total, ~12 bytes a nonzero each) and while round 1
+# hands it on (rows, columns, values). Built as one product of sparse matrices it took ~140
+# (a synthetic 159M-nonzero part: 22.3 GB), and Kilts 37306740's 48 GB workers were killed
+# by shards of few rows whose stores span many bm^wk levels (the part grows as their square).
+# Built so, ~28 (the same part: 4.4 GB), within what the estimate counts a nonzero
+PART_BUILD_BYTES = NNZ_BYTES
+PART_NOTE_GB = 1.0  # a part this large is said in the worker's log first (_part_note)
+_PART_CHUNK = 1 << 24  # entries of dense blocks gathered before they are folded into the sum
+
+
+def _part_note(shard_id, rows: int, local_codes, levels: int, size: dict, blocks_only: bool) -> None:
+    """A line in the worker's own log (its stderr: the SLURM .err file) before a large part of A
+    is built, so a worker killed while building it leaves what drove it: Kilts 37306740's
+    kills came from shards of ordinary rows, past the job's limit too fast for the nanny."""
+    nnz = size.get("block_nnz", size["nnz"]) if blocks_only else size["nnz"]
+    gb = PART_BUILD_BYTES * nnz / 1e9
+    if gb < PART_NOTE_GB:
+        return
+    import sys
+
+    loc = ", ".join(f"{int(c.max()) + 1:,}" for c in local_codes)
+    print(
+        f"{time.strftime('%Y-%m-%d %H:%M:%S')} dfeols: shard {shard_id}: building its part of A: "
+        f"{rows:,} rows, local FE levels {loc}, {levels:,} crossing levels, "
+        f"{nnz:,} nonzeros{' (diagonal blocks)' if blocks_only else ''}, ~{gb:.1f} GB",
+        file=sys.stderr, flush=True,
+    )
+
+
+def _projected_part(local_codes, w, Dm, max_block: int = 20_000, chunk: int = _PART_CHUNK,
+                    small: int = _PART_CHUNK):
+    """D'W D - D'W P_L D, for two or more local FEs, as a summed csr matrix (P x P): what
+    _dummy_gram gives through _projected_dummy_gram, built a component at a time. Each
+    connected component of the local FEs (a row's A level and B levels) adds a dense block over
+    the crossing levels its rows touch: D_c'W D_c - C_c' diag(1/W_A) C_c - F_c' S_c^+ F_c, with
+    the terms of _projected_dummy_gram restricted to its rows. The blocks are folded into the
+    sum every `chunk` entries (components share crossing levels), so the peak is ~
+    PART_BUILD_BYTES a nonzero of the sum, plus the largest block. Parts of at most `small`
+    entries go the old way, faster for many small components. Raises ValueError as
+    _projected_dummy_gram does."""
+    import scipy.sparse as sp
+    from scipy.sparse.csgraph import connected_components
+
+    P = Dm.shape[1]
+    it = np.int32 if P < 2**31 else np.int64
+    keep = np.flatnonzero(w != 0)  # rows of no weight add nothing
+    codes = sorted((c.astype(np.int64)[keep] for c in local_codes), key=lambda c: -(int(c.max()) + 1))
+    wk = w[keep]
+    a, bs = codes[0], codes[1:]
+    nA = int(a.max()) + 1
+    boff = np.cumsum([nA] + [int(b.max()) + 1 for b in bs])
+    # components: A levels and B levels linked by the rows that hold them
+    ei = np.tile(a, len(bs))
+    ej = np.concatenate([b + o for b, o in zip(bs, boff[:-1])])
+    G = sp.coo_matrix((np.ones(len(ei), np.int8), (ei, ej)), shape=(int(boff[-1]),) * 2)
+    _ncomp, lab = connected_components(G, directed=False)
+    del G, ei, ej
+    rlab = lab[a]
+    Dk = Dm[keep]
+    # entries of the blocks before they are summed: small, the one product of sparse matrices
+    # is faster (a component at a time costs ~6 ms each) and its peak (~140 bytes a nonzero)
+    # is under the part's budget in the estimate
+    pairs = np.unique(np.repeat(rlab, np.diff(Dk.indptr)) * P + Dk.indices)
+    per = np.bincount(pairs // P)
+    del pairs
+    if int((per.astype(np.int64) ** 2).sum()) <= small:
+        DWD = Dm.T @ sp.diags(w) @ Dm
+        out = (DWD - _projected_dummy_gram(local_codes, w, Dm, max_block)).tocsr()
+        out.sum_duplicates()
+        return out
+    order = np.argsort(rlab, kind="stable")
+    cuts = np.flatnonzero(np.diff(rlab[order])) + 1
+    acc = sp.csr_matrix((P, P))
+    pend, n_pend = [], 0
+
+    def fold():
+        nonlocal acc, pend, n_pend
+        if not pend:
+            return
+        r = np.concatenate([x[0] for x in pend])
+        c = np.concatenate([x[1] for x in pend])
+        v = np.concatenate([x[2] for x in pend])
+        pend, n_pend = [], 0
+        part = sp.csr_matrix((v, (r, c)), shape=(P, P))  # sums the entries components share
+        del r, c, v
+        acc = part if acc.nnz == 0 else acc + part
+
+    def ind(x, k):
+        return sp.csr_matrix((np.ones(len(x)), (np.arange(len(x)), x)), shape=(len(x), k))
+
+    for rows in np.split(order, cuts):
+        wc = wk[rows]
+        Dc = Dk[rows]
+        lv, gl = np.unique(Dc.indices, return_inverse=True)
+        Dl = sp.csr_matrix((Dc.data, gl.reshape(-1), Dc.indptr), shape=(len(rows), len(lv)))
+        au, ai = np.unique(a[rows], return_inverse=True)
+        bl = [np.unique(b[rows], return_inverse=True) for b in bs]
+        nb = sum(len(u) for u, _ in bl)
+        if nb > max_block:
+            raise ValueError(
+                f"a connected component of the local FEs has {nb:,} levels in its "
+                f"Schur block (> {max_block:,}); partition by a finer key"
+            )
+        Wd = sp.diags(wc)
+        WA = np.bincount(ai, weights=wc, minlength=len(au))
+        Ai = ind(ai, len(au))
+        Bi = sp.hstack([ind(i, len(u)) for u, i in bl], format="csr")
+        CA = (Ai.T @ Wd @ Dl).tocsr()
+        EA = sp.diags(1.0 / WA) @ (Ai.T @ Wd @ Bi)
+        S = (Bi.T @ Wd @ Bi - EA.T @ (Ai.T @ Wd @ Bi)).toarray()
+        F = (Bi.T @ Wd @ Dl - EA.T @ CA).toarray()
+        blk = (Dl.T @ Wd @ Dl - CA.T @ sp.diags(1.0 / WA) @ CA).toarray()
+        blk -= F.T @ (np.linalg.pinv(S, rcond=1e-10, hermitian=True) @ F)
+        L = len(lv)
+        lvi = lv.astype(it)
+        pend.append((np.repeat(lvi, L), np.tile(lvi, L), blk.ravel()))
+        n_pend += L * L
+        del blk, F, S
+        if n_pend >= chunk:
+            fold()
+    fold()
+    acc.sum_duplicates()
+    return acc
+
+
 def _dummy_gram(plan: Plan, local_codes, w, Dm, gcodes, P: int, sparse_out: bool):
     """D~'W D~ = D'W D - D'W P_L D over all P crossing levels, sparse (csr) or dense; with no
     local FE, D'W D. Raises ValueError where _projected_dummy_gram does."""
     import scipy.sparse as sp
 
     n = len(w)
+    if n and len(local_codes) > 1 and sparse_out:  # a component at a time (_projected_part)
+        return _projected_part(local_codes, w, Dm)
     DWD = Dm.T @ sp.diags(w) @ Dm
     if not sparse_out:
         DWD = DWD.toarray()
@@ -931,6 +1059,8 @@ def _round1_sparse(
                 )
             else:
                 blocks_only = over_full or (size is not None and not size["full"])
+                if size is not None:
+                    _part_note(shard_id, n, local_codes, len(idx), size, blocks_only)
                 try:
                     if blocks_only:  # one crossing FE at a time: never all of the part at once
                         DD = sum(
@@ -938,15 +1068,20 @@ def _round1_sparse(
                                 plan, local_codes, w, _fe_matrix(gcodes[i], P), gcodes[i : i + 1], P, True
                             )
                             for i in range(len(plan.global_fes))
-                        ).tocoo()
+                        )
                     else:
-                        DD = _dummy_gram(plan, local_codes, w, Dm, gcodes, P, sparse_out=True).tocoo()
+                        DD = _dummy_gram(plan, local_codes, w, Dm, gcodes, P, sparse_out=True)
                 except ValueError:  # a local FE component too large for the Schur solve
                     DD = None
                 if DD is not None:
+                    # csr, summed, to (rows, columns, values) with no coo copy of it
+                    DD = sp.csr_matrix(DD)
                     DD.sum_duplicates()
                     d = DD.diagonal()
-                    r, c, v = DD.row, DD.col, DD.data
+                    it = np.int32 if P < 2**31 else np.int64
+                    r = np.repeat(np.arange(P, dtype=it), np.diff(DD.indptr))
+                    c, v = DD.indices.astype(it, copy=False), DD.data
+                    del DD
                     full = not blocks_only and len(v) <= lim
                     part = {"full": full, "blocks": True, "nnz": size["nnz"] if blocks_only and size else int(len(v))}
                     if not full:
@@ -961,8 +1096,8 @@ def _round1_sparse(
                             f"(a worker sums {FAN_IN} parts within its memory)"
                         )
                     if part["blocks"]:
-                        it = np.int32 if P < 2**31 else np.int64
-                        part.update(r=r.astype(it), c=c.astype(it), v=v)
+                        part.update(r=r, c=c, v=v)
+                    del r, c, v
             aux["part"] = part
         if d is None:
             # diag(D'W Q_A D), A the largest local FE (exact with one): Jacobi
