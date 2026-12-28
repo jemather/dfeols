@@ -56,6 +56,17 @@ and choose `target_rows` so the estimate is under 80% of the worker memory you c
 A design with many built columns is where this matters: 2.6M rows × 360 regressors is
 7.6 GB a copy, about 26 GB a worker.
 
+A cluster that is not nested in the shards adds to this. With the cluster inside the
+partition key a shard returns one k × k matrix; otherwise it returns the score sums of every
+cluster it holds, outcomes × clusters × k numbers, and the coordinator adds them up. The
+estimate counts that array twice (the one a task builds, and a finished one waiting to be
+fetched), taking the clusters in a shard as the smaller of its rows and the cluster's levels.
+It is small for a coarse cluster and as large as two more copies of the regressors per outcome
+when nearly every row is its own cluster. Two-way clustering returns the second cluster's and
+the intersection's sums as well. The log's `memory:` line says how much of a task's figure
+this is when it reaches 0.1 GB. Partitioning on the cluster, or on something it is nested in,
+avoids it.
+
 Limits: the process and read terms were calibrated on OSCER on narrow designs and are on the
 generous side; the row-length vectors a path keeps (weights, a `fit_glm` step's offsets and
 working outcome) are not counted on their own, and are a larger share when the design has few

@@ -351,7 +351,13 @@ do not give; the 1.25 margin on each task's request stays. The GLM step's two av
 on every FE path, so GLM steps are 3.2 + 1.0 (2026-12-26). With per-level sums or plan C round 2
 first measured 4.0: writing the step's prediction stacked the reported regressors and then
 selected the estimated ones, two copies next to round 2's two (`worker._reported_xb` takes x'b
-in blocks instead; `fit(predict=)` and `fixef` had the same). Not done: the read and process terms (not re-measured under Dask).
+in blocks instead; `fit(predict=)` and `fixef` had the same). A cluster crossing the shards
+(2026-12-27): round 2's `_meat` returns equations x clusters-in-shard x k score sums, which no
+measured path had (all clustered on a variable nested in the partition); `cluster_scores_gb`
+adds them, twice (the task's array and one result waiting on the worker), with min(rows,
+levels) for the clusters a shard holds. Not done: the read and process terms (re-measured
+under one local Dask worker: 1.8-2.5 GB generous, left as calibrated on OSCER); a bound on how
+many unfetched round-2 results a worker may hold.
 
 **Fitting from cells.** Every FE and the cluster are constant within a cell (a distinct
 combination of their keys), so the fit, CRV1 included, can run on per-cell sums and

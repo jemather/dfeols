@@ -467,6 +467,13 @@ break the API).
 - `fit_glm` warns when blocks took no FE step in each of the last 3 iterations, naming them with
   their deviance and its share of the total. `options["glm"]["frozen_blocks"]` lists them, and
   `glm_path.json` records `block_scaled` per iteration.
+- The worker memory estimate counts a cluster that is not nested in the shards: round 2 then
+  returns the score sums of every cluster in the shard (outcomes × clusters × k doubles, up to
+  two copies of the regressors per four outcomes at a cluster per three rows), which the
+  estimate left out, so `fit`'s check and the Dask memory request were low for fine clusters
+  that cross shards, two-way clustering and `fit(scores=True)`. `estimate.cluster_scores_gb`;
+  the `memory:` log line says how much of a task's figure it is.
+
 - Writing a prediction (`fit(predict=)`, every `fit_glm` step, `fixef`) rebuilt the reported
   regressors as one matrix and then selected the estimated columns from it: two more copies of
   the regressors on the worker, on top of round 2's own. The product with the coefficients is

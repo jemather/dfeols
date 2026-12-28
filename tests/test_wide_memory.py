@@ -196,3 +196,56 @@ def test_the_estimate_is_per_path(ds, monkeypatch):
     assert est.worker_path(plans["dense"]) == "numpy"
     # the planner's counts give the same figure
     assert est.worker_gb(rows, n_cols, 1, k, 0) == pytest.approx(base + 3.1 * copy + 0.5)
+
+
+def test_a_cluster_crossing_the_shards_is_counted(tmp_path, monkeypatch):
+    """Round 2 returns the score sums of every cluster in the shard when the cluster is not
+    nested in the shards (outcomes x clusters x k doubles); the estimate counts them, twice."""
+    rng = np.random.default_rng(5)
+    n, k = 40_000, 40
+    d = {"s": rng.integers(0, 200, n), "t": rng.integers(0, 40, n), "h": rng.integers(0, n // 3, n)}
+    d["g"] = d["s"] % 2
+    xs = [f"x{j}" for j in range(k)]
+    for v in xs:
+        d[v] = rng.normal(size=n)
+    for j in range(3):
+        d[f"y{j}"] = d["x0"] + rng.normal(size=n)
+    data = dfeols.prep(pl.DataFrame(d), shard_dir=tmp_path / "shards", partition="g",
+                       fixed_effects=["s", "g^t"], clusters=["s", "h"], target_rows=n)  # fmt: skip
+    fml = "y0 + y1 + y2 ~ " + " + ".join(xs) + " | s + g^t"
+    rows = max(s["rows"] for s in data.shards)
+    nested = dfeols.build_plan(data, fml, cluster="s")
+    crossing = dfeols.build_plan(data, fml, cluster="h")
+    assert nested.cluster_local and not crossing.cluster_local
+    assert est.cluster_scores_gb(nested, rows) == 0
+    levels = min(rows, crossing.cluster[2])
+    want = 2 * 3 * levels * k * 8 / 1e9
+    assert est.cluster_scores_gb(crossing, rows) == pytest.approx(want)
+    n_cols = len(data.columns)
+    gap = est.estimate_worker_gb(crossing, rows, n_cols) - est.estimate_worker_gb(nested, rows, n_cols)
+    assert gap == pytest.approx(want)
+    assert est.cluster_scores_gb(dfeols.build_plan(data, fml, cluster="h", vcov="iid"), rows) == 0
+
+    monkeypatch.setattr(dm, "BLOCK_BYTES", 2e6)
+    peak, sums = {}, {}
+    fn = est.shard_round2
+
+    def run(*a, **kw):
+        tracemalloc.start()
+        try:
+            out = fn(*a, **kw)
+            sums["bytes"] = max(sums.get("bytes", 0), sum(
+                v.nbytes for v in out.values() if getattr(v, "ndim", 0) == 3 and v.shape[2] == k
+            ))  # fmt: skip
+            return out
+        finally:
+            peak["r2"] = max(peak.get("r2", 0), tracemalloc.get_traced_memory()[1])
+            tracemalloc.stop()
+
+    monkeypatch.setattr(est, "shard_round2", run)
+    dfeols.fit(data, fml, cluster="h", record=False, cache=False, workdir=str(tmp_path / "wd"))
+    copy = rows * (3 + k) * 8
+    # the sums really are that large (most of the shard's clusters x 3 outcomes x k) ...
+    assert 0.25 * want * 1e9 < sums["bytes"] <= 0.5 * want * 1e9
+    # ... and the task stays within the dense path's copies plus one set of them
+    assert peak["r2"] < 3.5 * copy + sums["bytes"], f"{peak['r2'] / copy:.1f} copies of [Y Z]"

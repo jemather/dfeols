@@ -410,11 +410,42 @@ def estimate_worker_gb(plan: Plan, rows: int, n_cols: int, cells: bool = False) 
     if cells:
         return cells_worker_gb(rows, n_cols, m + plan.k_x, len(plan.local_fes) + len(plan.global_fes) + 1)
     path = worker_path(plan)
+    scores = cluster_scores_gb(plan, rows)
     if plan.crossing_iterate:
         # the regressor block as on the sparse path, plus the arrays over every crossing level
-        return worker_gb(rows, n_cols, m, plan.k_x, 0, path=path) + iterate_level_gb(plan, rows)
+        return worker_gb(rows, n_cols, m, plan.k_x, 0, path=path) + iterate_level_gb(plan, rows) + scores
     levels = sum(L for *_, L in plan.global_fes) if plan.sparse_global else 0
-    return worker_gb(rows, n_cols, m, plan.k_x, plan.n_dummy, levels, path=path)
+    return worker_gb(rows, n_cols, m, plan.k_x, plan.n_dummy, levels, path=path) + scores
+
+
+def cluster_scores_gb(plan: Plan, rows: int) -> float:
+    """Round 2's score sums for a cluster that is not nested in the shards (worker._meat's Sg):
+    one row per cluster present in the shard, equations x clusters x score regressors doubles,
+    where a nested cluster needs only k x k. Counted twice: the array the task builds, and a
+    finished task's result waiting in the worker's memory for the coordinator to fetch it. The
+    clusters in a shard are not known before it is read, so min(rows, the cluster's levels)
+    stands for them: exact for a fine cluster, generous for a coarse one. Two-way clustering
+    returns the second cluster's and the intersection's sums too; fit(scores=True) a nested
+    cluster's. Measured: 60,000 rows x 100 regressors, 20,000 clusters, 4 outcomes: a 0.10 GB
+    result (2 copies of [Y Z]) that the estimate did not count before 2026-12-27."""
+    if not plan.cluster or "CRV1" not in plan.vcov_types:
+        return 0.0
+    m = len(plan.formula.depvars) + len(plan.endog_names)
+    sparse = plan.sparse_global or plan.crossing_iterate
+    k = plan.k_x + (0 if sparse else plan.n_dummy)
+
+    def levels(c):
+        return min(rows, int(c[2])) if c[2] else rows
+
+    n = 0
+    if not plan.cluster_local or getattr(plan, "keep_scores", False):
+        n += levels(plan.cluster)
+    if plan.cluster2:
+        if not plan.cluster2_local:
+            n += levels(plan.cluster2)
+        if not (plan.cluster_local or plan.cluster2_local):
+            n += rows  # the intersection: up to one per row
+    return 2 * m * n * k * 8 / 1e9
 
 
 def iterate_level_gb(plan: Plan, rows: int) -> float:
@@ -2242,6 +2273,9 @@ def fit(
     biggest = max(s["rows"] for s in ds.shards)
     need_gb = estimate_worker_gb(plan, biggest, len(ds.columns), cells=cells)
     mem = [f"~{need_gb:.1f} GB a shard task (largest shard {biggest:,} rows)"]
+    scores_gb = 0.0 if cells else cluster_scores_gb(plan, biggest)
+    if scores_gb >= 0.1:  # a cluster crossing the shards: its score sums, per task and waiting
+        mem[0] += f", {scores_gb:.1f} GB of it the cluster's score sums"
     together = tasks_at_once(executor, need_gb)
     if together:  # workers place tasks by memory: say how many share one
         mem.append(f"up to {together[0]} at once on a {together[1]:.1f} GB worker")
