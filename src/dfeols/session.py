@@ -3953,6 +3953,7 @@ class Session:
         time: str,
         shifts=(-2, -3, -4),
         expression: str | None = None,
+        estimate: str | None = None,
         batch: int = 20,
         label: str | None = None,
         timeout: float | None = None,
@@ -3972,7 +3973,12 @@ class Session:
         model : Result or str
             The model, or its label.
         treatment : str
-            The regressor to shift (declared or created), constant within (unit, time).
+            The regressor to shift (declared or created), constant within (unit, time). In an
+            IV model: an excluded instrument or an exogenous regressor; each lead is one more
+            exogenous regressor of the model (the real instrument stays), fitted with the
+            model's estimator, so its coefficient is the reduced-form lead: zero absent
+            anticipation of the instrument and pre-trends. The endogenous regressor is refused
+            (its lead would need instruments of its own).
         unit, time : str
             Columns of the prepared data: the treatment's unit, and the time it moves along.
             Without `expression`, each unit must be observed at every time from its first to
@@ -3986,6 +3992,10 @@ class Session:
             exact for units with gaps in their times, no end values. The formula must
             reproduce the treatment on the session's rows (checked) and give a value on every
             row (code never-treated units with a far-off entry, not a null).
+        estimate : str, optional
+            The coefficient the shifts are negative controls for (the result's `observed`):
+            default the treatment; with an instrument shifted, the endogenous regressor (name
+            it when there are several).
         batch : int
             Shifts demeaned together.
         label : str, optional
@@ -4012,6 +4022,7 @@ class Session:
             time=time,
             shifts=[int(k) for k in shifts],
             expression=expression,
+            test=estimate,
             batch=batch,
             label=label,
         )

@@ -33,8 +33,9 @@
   stage 1 does not identify are dropped and counted (Borusyak, Jaravel & Spiess 2024, Prop. A1).
 - **`etwfe`, `sunab` and `eventstudy`** have no IV part; `etwfe(family="poisson")` takes no
   `cells=True` (as `fit_glm`) and no weights.
-- **Inference tools:** design-based variances (AAIW) are for unweighted OLS; placebo-date
-  inference is not built for IV models (permutation is: an instrument or exogenous regressor).
+- **Inference tools:** design-based variances (AAIW) are for unweighted OLS. In IV models,
+  permutation and placebo dates move an instrument or an exogenous regressor, not the
+  endogenous regressor (its lead would need instruments of its own).
 - **Sessions** take no varying slopes.
 - **Prep reads whole files per task.** A dataset stored as a few very large
   Parquet files should be split into many smaller files (say 1–5 GB each)

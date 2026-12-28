@@ -744,8 +744,8 @@ def test_iv_liml_and_exogenous_permutation(ivdata, ivds, tmp_path):
         q = s.permute(m2, "w", draws=3, by="unit", time="t", seed=4, batch=3)
         with pytest.raises(Exception, match="endogenous"):
             s.permute(m2, "e", draws=2, by="unit", time="t")
-        with pytest.raises(Exception, match="placebo dates of IV"):
-            s.placebo(m2, "w", unit="unit", time="t", shifts=[-1])
+        with pytest.raises(Exception, match="endogenous"):
+            s.placebo(m2, "e", unit="unit", time="t", shifts=[-1])
     for k in range(3):
         dk = ivdata.with_columns(dk=pl.Series(_placebo(ivdata, 9, k)))
         dsk = dfeols.prep(dk, shard_dir=tmp_path / f"sh{k}", partition="unit", fixed_effects=["unit", "t"],
@@ -766,3 +766,42 @@ def test_iv_liml_and_exogenous_permutation(ivdata, ivds, tmp_path):
         r = pf.feols("y ~ x + wk | unit + t | e ~ d", data=pdf, vcov={"CRV1": "unit"}, **pyfixest_tol_kwargs(1e-13))
         np.testing.assert_allclose(q.coefs["y"][k], r.coef()["wk"], rtol=1e-6)
         np.testing.assert_allclose(q.draws["y"][k], r.tstat()["wk"], rtol=1e-5)
+
+
+@pytest.mark.parametrize("estimator", ["2sls", "liml"])
+def test_iv_placebo_matches(ivdata, ivds, tmp_path, estimator):
+    """Placebo dates of an IV model: the instrument d's lead is one more exogenous regressor,
+    the real d instrumenting e; its coefficient and CRV1 SE equal pyfixest's IV with the lead
+    built in memory (LIML: fit(estimator="liml") on that data). The observed estimate is e's;
+    each shift's per-cluster influence reproduces its SE. A shifted exogenous regressor (w)
+    likewise, its own estimate observed."""
+    with _iv_start("ivp", ivds, tmp_path) as s:
+        m = s.fit("y ~ x + w | e ~ d", cluster="unit", estimator=estimator)
+        pb = s.placebo(m, "d", unit="unit", time="t", shifts=[-2, -1], batch=1)
+        pw = s.placebo(m, "w", unit="unit", time="t", shifts=[-1], batch=1) if estimator == "2sls" else None
+    j = m.coefnames.index("e")
+    assert pb.estimate == "e" and pb.observed["y"]["coef"] == pytest.approx(float(m.coef()[j]))
+    assert "y: e " in pb.summary()
+    u, t = ivdata["unit"].to_numpy(), ivdata["t"].to_numpy()
+    f = "y ~ x + w + lead | unit + t | e ~ d"
+    for col, res_ in [("d", pb)] + ([("w", pw)] if pw else []):
+        P = ivdata.group_by("unit", "t").agg(pl.col(col).first()).sort("unit", "t")[col].to_numpy().reshape(U, T)
+        for i, sh in enumerate(res_.shifts):
+            lead = P[u, np.clip(t - sh, 0, T - 1)]
+            dk = ivdata.with_columns(lead=pl.Series(lead))
+            if estimator == "2sls":
+                r = pf.feols(f, data=dk.to_pandas(), vcov={"CRV1": "unit"}, **pyfixest_tol_kwargs(1e-13))
+                b, se = r.coef()["lead"], r.se()["lead"]
+            else:
+                dsk = dfeols.prep(dk, shard_dir=tmp_path / f"sh{i}", partition="unit", fixed_effects=["unit", "t"],
+                                  clusters=["unit"], target_rows=400)  # fmt: skip
+                r = dfeols.fit(dsk, "y ~ x + w + lead | unit + t | e ~ d", cluster="unit", estimator="liml",
+                               workdir=str(tmp_path / f"f{i}"), log_every=1e9, record=False, fe_tol=1e-13)  # fmt: skip
+                jl = r.coefnames.index("lead")
+                b, se = r.coef()[jl], np.sqrt(r.vcov()[jl, jl])
+            np.testing.assert_allclose(res_.coef["y"][i], b, rtol=1e-6)
+            np.testing.assert_allclose(res_.se["y"][i], se, rtol=1e-6)
+    Ip = pb.influences()
+    np.testing.assert_allclose(np.sqrt((Ip.psi["y"] ** 2).sum(0)), pb.se["y"], rtol=1e-10)
+    if pw:
+        assert pw.observed["y"]["coef"] == pytest.approx(float(m.coef()[m.coefnames.index("w")]))

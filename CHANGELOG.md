@@ -301,7 +301,13 @@ break the API).
   exogenous regressor, tested on its own coefficient. Each draw refits the model's estimator
   (2SLS, LIML, Fuller) from the cross-products, and the SEs' pass uses each draw's own maps.
   Draws equal pyfixest's IV (coefficient and CRV1 / hetero t) on the draw's data, LIML's
-  equal `fit(estimator="liml")`. Placebo dates stay OLS only.
+  equal `fit(estimator="liml")`.
+- `Session.placebo` takes IV models: shift an instrument or an exogenous regressor, and each
+  lead is one more exogenous regressor of the model, the real instrument kept (the
+  reduced-form lead), fitted with the model's estimator. `estimate=` names the coefficient
+  the shifts control for (`Placebo.estimate`; default the endogenous regressor when an
+  instrument is shifted). Leads and SEs equal pyfixest's IV (LIML: `fit`), and each shift's
+  per-cluster influence is kept for `calibrate`. The endogenous regressor is refused.
 - `did2s` and `did_imputation` cluster two ways (`cluster="a + b"`): the GMM meat is
   M_a + M_b - M_ab (Cameron, Gelbach and Miller 2011), each from the rows' scores by a, b and
   a&b; equal to the dense estimator's on the row and CG paths, nested and crossing clusters.

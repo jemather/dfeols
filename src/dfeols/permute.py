@@ -46,7 +46,8 @@ places, as Session.fit solves it; for hetero and CRV1 the meat pass applies each
 (residuals T A, score regressors T H). With an instrument permuted, the endogenous regressor's
 statistic is tested: the randomization test of no effect (Imbens and Rosenbaum 2005). A draw
 whose placebo instrument leaves the model unidentified, or a column collinear, counts as
-collinear. Placebo dates are OLS only.
+collinear. Placebo dates of an IV model shift an instrument or exogenous regressor and add each
+lead as one more exogenous regressor (PLACEBO_TERM), the real one kept: the reduced-form lead.
 
 Placebo dates (`Session.placebo`) use the same machinery with each unit its own donor and the
 path moved in time: shift -k puts the treatment k periods early (an event-study lead). The
@@ -543,7 +544,7 @@ class Placebo:
     unit: str
     time: str
     vcov: str
-    observed: dict  # outcome -> the model's own {"coef", "se"} of the treatment
+    observed: dict  # outcome -> the model's own {"coef", "se"} of the treatment (or of `estimate`)
     coef: dict  # outcome -> per shift
     se: dict  # outcome -> per shift
     edge_cells: dict  # shift -> unit-times whose shifted time is beyond the observed times
@@ -554,6 +555,7 @@ class Placebo:
     expression: str | None = None  # placebo dates from the treatment's formula at time - shift
     cluster: str | None = None
     influence: str | None = None  # file beside path: each shift's per-cluster influence
+    estimate: str | None = None  # the coefficient `observed` is (default the treatment; IV: the endogenous)
 
     def influences(self):
         """Each shift's per-cluster influence (`dfeols.influence.Influence`, coefficients
@@ -585,7 +587,7 @@ class Placebo:
         ]
         for y in self.coef:
             o = self.observed[y]
-            lines.append(f"  {y}: {self.treatment} {o['coef']:.6g} (se {o['se']:.4g})")
+            lines.append(f"  {y}: {self.estimate or self.treatment} {o['coef']:.6g} (se {o['se']:.4g})")
             for s, b, e in zip(self.shifts, self.coef[y], self.se[y]):
                 edge = self.edge_cells.get(str(s), 0)
                 lines.append(
@@ -719,13 +721,17 @@ def _interaction_terms(given: dict, treat: str, kept: list, collinear: list, d) 
     return out
 
 
+PLACEBO_TERM = "__placebo"  # an IV placebo date's lead among the exogenous regressors (_iv_draws)
+
+
 def _iv_draws(r, names, block, m_b, ys, endog, others_x, others_z, exog_set, Gm, pos, raw_ss, N, estimator,
-              fuller, vtype) -> list:  # fmt: skip
+              fuller, vtype, added: bool = False) -> list:  # fmt: skip
     """IV permutation (an instrument or exogenous regressor permuted): each draw's k-class fit
     from the cross-products, as Session.fit solves it (iv.solve on the Gram matrix of the
     outcomes, endogenous, exogenous and instruments, the draw's columns in the permuted ones'
-    places). Per draw (j, Solution, its columns T_j for the meat's maps, RSS per outcome), or
-    None when a column is collinear or the draw leaves the model unidentified."""
+    places; `added`, placebo dates: the draw is one more exogenous regressor, PLACEBO_TERM, next to
+    the model's own). Per draw (j, Solution, its columns T_j for the meat's maps, RSS per outcome),
+    or None when a column is collinear or the draw leaves the model unidentified."""
     from types import SimpleNamespace
 
     from . import iv as _iv
@@ -744,16 +750,20 @@ def _iv_draws(r, names, block, m_b, ys, endog, others_x, others_z, exog_set, Gm,
         Gf = np.block([[Gbb, Gdb.T], [Gdb, r["gram"][np.ix_(ix, ix)]]])
         at = {n_: i for i, n_ in enumerate([*base, *dn])}
         rawf = None if raw_b is None or r.get("raw_ss") is None else np.r_[raw_b, r["raw_ss"][ix]]
-        xd = [dn[i] for i, o in enumerate(block) if o in exog_set]
-        zd = [dn[i] for i, o in enumerate(block) if o not in exog_set]
+        if added:
+            xd, zd, xnames, znames = dn, [], [PLACEBO_TERM], []
+        else:
+            xd = [dn[i] for i, o in enumerate(block) if o in exog_set]
+            zd = [dn[i] for i, o in enumerate(block) if o not in exog_set]
+            xnames = [o for o in block if o in exog_set]  # reported under the model's names
+            znames = [o for o in block if o not in exog_set]
         Xn = [*others_x, *xd]
         Zn, Yn = [*Xn, *others_z, *zd], [*ys, *endog]
         iz, iy = [at[n_] for n_ in Zn], [at[n_] for n_ in Yn]
         plan_iv = SimpleNamespace(
-            formula=SimpleNamespace(depvars=tuple(ys)), endog_names=list(endog),
-            colnames=[*others_x, *(o for o in block if o in exog_set)],  # reported under the model's names
-            inst_names=[*others_z, *(o for o in block if o not in exog_set)], k_x=len(Zn), sparse_global=False,
-            local_fes=[("fe", "fe")], vcov_types=(vtype,),
+            formula=SimpleNamespace(depvars=tuple(ys)), endog_names=list(endog), colnames=[*others_x, *xnames],
+            inst_names=[*others_z, *znames], k_x=len(Zn), sparse_global=False, local_fes=[("fe", "fe")],
+            vcov_types=(vtype,),
         )  # fmt: skip
         acc = {"ZtZ": Gf[np.ix_(iz, iz)], "ZtY": Gf[np.ix_(iz, iy)], "YtY": Gf[np.ix_(iy, iy)],
                "ref": None if rawf is None else rawf[iz], "ref_y": None if rawf is None else rawf[iy]}  # fmt: skip
@@ -773,8 +783,13 @@ def _iv_draws(r, names, block, m_b, ys, endog, others_x, others_z, exog_set, Gm,
     return out
 
 
-def _iv_stats(s, rng_k, ys, tested, stat, vtype, meats, N, fe_levels, nested, G, C, S, SE) -> None:
-    """One IV draw's coefficients and t statistics, under the model's vcov (as Session.fit)."""
+def _iv_stats(s, rng_k, ys, tested, stat, vtype, meats, N, fe_levels, nested, G, C, S, SE, term=None,
+              kept=None) -> dict:  # fmt: skip
+    """One IV draw's coefficients and t statistics, under the model's vcov (as Session.fit).
+    `term` maps a tested name to its coefficient's (placebo dates: the treatment -> PLACEBO_TERM).
+    With `kept` (the meat's per-cluster score sums, CRV1): {y: psi} of the first tested term's
+    coefficient (dfeols.influence), for calibrate."""
+    from . import influence as _influence
     from .vcov import df_k as _df_k
     from .vcov import vcov_crv1, vcov_hetero, vcov_iid
 
@@ -782,7 +797,13 @@ def _iv_stats(s, rng_k, ys, tested, stat, vtype, meats, N, fe_levels, nested, G,
     k = rng_k[j]
     dfk = _df_k(len(sol.coefnames), fe_levels, nested if vtype == "CRV1" else None)
     mi = sol.meat_idx
+    term = term or {}
+    psi: dict = {}
+    first = term.get(tested[0], tested[0])
     for jy, y in enumerate(ys):
+        if kept is not None and first in sol.coefnames:
+            c_ = np.sqrt(_influence.crv1_factor(N, dfk, G))
+            psi[y] = c_ * (kept[1][jy] @ sol.bread[jy])[:, mi[sol.coefnames.index(first)]]
         V = None
         if stat == "t":
             bread = sol.bread[jy]
@@ -794,9 +815,10 @@ def _iv_stats(s, rng_k, ys, tested, stat, vtype, meats, N, fe_levels, nested, G,
                 V = vcov_crv1(bread, meats[f"k{j}_"]["crv"][jy], N, dfk, G)
             V = V[np.ix_(mi, mi)]
         for o in tested:
-            if o not in sol.coefnames:
+            n_ = term.get(o, o)
+            if n_ not in sol.coefnames:
                 continue
-            i = sol.coefnames.index(o)
+            i = sol.coefnames.index(n_)
             b = float(sol.coef[i, jy])
             C[o][y][k] = b
             if V is None:
@@ -804,6 +826,7 @@ def _iv_stats(s, rng_k, ys, tested, stat, vtype, meats, N, fe_levels, nested, G,
                 continue
             SE[o][y][k] = float(np.sqrt(V[i, i]))
             S[o][y][k] = b / SE[o][y][k]
+    return psi
 
 
 def run(mgr, req: dict) -> dict:
@@ -874,8 +897,6 @@ def run(mgr, req: dict) -> dict:
     # names (count::1), which do not parse as a formula again
     res = Result.load(mgr.dir / entry["dir"] / "result.json")
     is_iv = bool(res.iv or entry.get("estimator"))
-    if is_iv and kind != "permute":
-        raise NotImplementedError("placebo dates of IV models are not built yet")
     ys = list(res.outcomes)
     kept = list(res.coefnames)
     xs = kept + list(res.collinear)
@@ -887,9 +908,10 @@ def run(mgr, req: dict) -> dict:
         insts = [z for z in res.iv["instruments"] if z not in res.collinear]
         pool = [x for x in kept if x not in endog] + insts
         if treat in res.iv["endogenous"]:
+            what = "permute" if kind == "permute" else "shift"
             raise ValueError(
-                f"{treat!r} is endogenous in {entry['label']}: permute an instrument (the test is then on "
-                f"{', '.join(endog)}) or an exogenous regressor"
+                f"{treat!r} is endogenous in {entry['label']}: {what} an instrument (the estimate is then "
+                f"{', '.join(endog)}'s) or an exogenous regressor"
             )
     if treat not in pool:
         raise ValueError(
@@ -906,7 +928,8 @@ def run(mgr, req: dict) -> dict:
     test = req.get("test") or treat
     if is_iv and treat in insts and not req.get("test"):  # the instrument's effect: on the endogenous
         if len(endog) != 1:
-            raise ValueError(f"test= names the endogenous regressor to test ({', '.join(endog)})")
+            arg = "test=" if kind == "permute" else "estimate="
+            raise ValueError(f"{arg} names the endogenous regressor ({', '.join(endog)})")
         test = endog[0]
     if replace:
         terms = _interaction_terms(req.get("interactions") or {}, treat, pool, list(res.collinear), d)
@@ -1084,8 +1107,8 @@ def run(mgr, req: dict) -> dict:
     others = [x for x in kept if x not in block] if replace else list(kept)
     if is_iv:  # the model's columns besides the draw's: outcomes and endogenous, X1, instruments
         exog_set = {x for x in kept if x not in endog}
-        others_x = [x for x in kept if x in exog_set and x not in block]
-        others_z = [z for z in insts if z not in block]
+        others_x = [x for x in kept if x in exog_set and not (replace and x in block)]
+        others_z = [z for z in insts if not (replace and z in block)]
         others = [*endog, *others_x, *others_z]
     pos = {n: i for i, n in enumerate(d.names)}
     Gm = d.gram
@@ -1096,12 +1119,14 @@ def run(mgr, req: dict) -> dict:
     k_reg = len(others) + m_b
     dfk = _df_k(k_reg, fe_levels, nested if vtype == "CRV1" else None)
     tested = block if replace else [treat]
-    if is_iv:  # the endogenous regressors, and the permuted columns that are regressors
+    if is_iv and replace:  # the endogenous regressors, and the permuted columns that are regressors
         tested = [*endog, *(o for o in block if o in exog_set)]
         if test not in tested:
             raise ValueError(f"test={test!r} is not a tested coefficient ({', '.join(tested)})")
+    if not replace and test not in kept:
+        raise ValueError(f"the estimate placebo dates control for: one of {', '.join(kept)}, not {test!r}")
     obs_t = {}
-    for o in tested:
+    for o in dict.fromkeys([*(o for o in tested if o in kept), test]):
         j_t = kept.index(o)
         obs_t[o] = {}
         for y in ys:
@@ -1113,7 +1138,7 @@ def run(mgr, req: dict) -> dict:
     S = {o: {y: np.full(K, np.nan) for y in ys} for o in tested}  # per term: statistic
     C = {o: {y: np.full(K, np.nan) for y in ys} for o in tested}  # coefficient
     SE = {o: {y: np.full(K, np.nan) for y in ys} for o in tested}
-    stats, coefs, ses = S[test], C[test], SE[test]
+    stats, coefs, ses = (S[test], C[test], SE[test]) if test in S else (S[treat], C[treat], SE[treat])
     batches = []
     src_rows = {sh["id"]: sh["rows"] for sh in ds.shards}
     meat = stat == "t" and vtype in ("hetero", "CRV1")
@@ -1144,7 +1169,7 @@ def run(mgr, req: dict) -> dict:
             if is_iv:
                 sols = _iv_draws(r, names, block, m_b, ys, endog, others_x, others_z, exog_set, Gm, pos,
                                  d.raw_ss, N, res.options.get("estimator") or "2sls", res.options.get("fuller"),
-                                 vtype)  # fmt: skip
+                                 vtype, added=not replace)  # fmt: skip
             co, cy = [cn.index(o) for o in others], [cn.index(y) for y in ys]
             Goo, Goy = Gm[np.ix_(io, io)], Gm[np.ix_(io, iy)]
             nb = len(names) // m_b
@@ -1228,8 +1253,16 @@ def run(mgr, req: dict) -> dict:
                 if s is None:
                     continue
                 if is_iv:
-                    _iv_stats(s, rng_k, ys, tested, stat, vtype, meats if meat else None, N, fe_levels, nested,
-                              G, C, S, SE)  # fmt: skip
+                    kept_ = accs[f"k{s[0]}_"].kept if keep_psi and meat else None
+                    if kept_ is not None and psi_codes is None:
+                        psi_codes = kept_[0]
+                    if kept_ is not None and not np.array_equal(kept_[0], psi_codes):
+                        kept_ = None
+                    psi_ = _iv_stats(s, rng_k, ys, tested, stat, vtype, meats if meat else None, N, fe_levels,
+                                     nested, G, C, S, SE, term=None if replace else {treat: PLACEBO_TERM},
+                                     kept=kept_)  # fmt: skip
+                    if psi_:
+                        psi_keep[rng_k[s[0]]] = psi_
                     continue
                 j, coef, bread, XX, Xy = s
                 k = rng_k[j]
@@ -1349,6 +1382,7 @@ def run(mgr, req: dict) -> dict:
             "model": entry["label"],
             "label": label,
             "treatment": treat,
+            "estimate": test,
             "shifts": shifts,
             "unit": by,
             "time": time_col,
