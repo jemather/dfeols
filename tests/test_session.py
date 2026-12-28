@@ -143,7 +143,9 @@ def test_second_manager_same_name_fails(sess, ds, roots):
 
 
 @pytest.mark.usefixtures("full_records")
-def test_collection_and_reuse(ds, roots, tmp_path):
+def test_collection_and_reuse(sess, ds, roots, tmp_path):
+    # sess (the crossing fixture) builds the demeaned data this session reuses; asked for here
+    # so the test holds alone and under pytest-xdist, not only after an earlier test used it
     s = _start("coll", ds, roots)
     a1 = s.fit("eng ~ posts + feat", cluster="id_a", label="base")
     s.fit("eng + eng2 ~ feat", label="two")
