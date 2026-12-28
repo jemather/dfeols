@@ -3,8 +3,8 @@
 - **Clustering** is one-way or two-way; three or more cluster variables are not supported.
   CRV1 with a single cluster gives `nan` standard errors and a warning.
 - **Varying slopes (`fe[x]`)** with crossing FEs take dense dummies only, so every crossing
-  FE must fit `max_dummy_levels`; not on the sparse path, the conjugate-gradient solve, `cells=True` or in
-  sessions yet. `fit_glm` and `did2s`'s first stage take no varying slopes.
+  FE must fit `max_dummy_levels`, in fits and sessions alike; not on the sparse path, the
+  conjugate-gradient solve or `cells=True` yet. `fit_glm` and `did2s`'s first stage take no varying slopes.
 - **The cell path** (`cells=True`) has no HC1 SEs (they need each row's residual) and no
   varying slopes.
 - **FE values** (`fixef=True`) with IV, `cells=True` or `fit_glm` take a second fit, of the
@@ -36,7 +36,6 @@
 - **Inference tools:** design-based variances (AAIW) are for unweighted OLS. In IV models,
   permutation and placebo dates move an instrument or an exogenous regressor, not the
   endogenous regressor (its lead would need instruments of its own).
-- **Sessions** take no varying slopes.
 - **Prep reads whole files per task.** A dataset stored as a few very large
   Parquet files should be split into many smaller files (say 1–5 GB each)
   first, so prep can spread over the workers.

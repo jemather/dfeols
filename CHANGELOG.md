@@ -326,6 +326,11 @@ break the API).
   response residual `y - mu`, one part file a shard as `fit`'s, from the converged working
   columns (one more pass). eta and mu equal fixest's `predict()` with and without weights;
   `etwfe(family="poisson")` passes `predict=` through.
+- Sessions take varying slopes in their FEs (`fe[x]`, `fe[[x]]`, `fe[x, z]`, `a^b[x]`): local
+  ones and crossing ones as dense dummies, as `fit`; K counts every slope. With only
+  slope-only FEs every model reports the constant (`Intercept`, a created variable of the
+  session), as `fit` and fixest. Coefficients, every vcov and its df, IV first stages and
+  records equal `fit`'s on 11 FE patterns; `crossing_fe="iterate"` with slopes is refused.
 - `etwfe(family="poisson", weights=)`: the fit is weighted (`fit_glm`'s prior weights) and the
   averages count rows equally, as for the linear model and R's `emfx`. Coefficients, every
   average and their SEs equal R etwfe 0.6.2 with `weights = ~w`.

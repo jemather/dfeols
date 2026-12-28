@@ -257,10 +257,3 @@ def test_refusals(ds, ds_week, tmp_path):
         _fit(ds, tmp_path, "eng ~ feat + posts | spell[tenure]", cells=True)
     with pytest.raises(NotImplementedError, match="max_dummy_levels"):
         _fit(ds_week, tmp_path, "eng ~ feat + posts | week + spell[tenure]", max_dummy_levels=100)
-
-
-def test_sessions_refuse_slopes(tmp_path):
-    from dfeols.session import Spec
-
-    with pytest.raises(NotImplementedError, match="sessions do not take varying slopes"):
-        Spec.make(tmp_path, "unit[t] + year", "y, x")

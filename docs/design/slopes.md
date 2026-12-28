@@ -79,8 +79,11 @@ firm) adds columns D_g·x next to the FE's dummies:
   and its own levels, so estrec's schema needs no change.
 - `cells=True` refuses slopes (cells are OLS on discrete cells; a slope makes them continuous).
 - IV takes slopes unchanged, since the demeaning is the same for every block.
-- Sessions refuse slopes with a message for now. Adding them means the session's demeaning
-  (`session.py`) and its cache key take the slope variables.
+- Sessions (built 2026-12-28, `tests/test_session_slopes.py`): the session's FEs take slopes,
+  demeaned by fit's round 1, keyed by the normalised labels, and each FE's slope count and
+  intercept are in the demeaned manifest for K. With only slope-only FEs the constant is a
+  created variable `Intercept` (built at start, uncentered collinearity scale) that every
+  model reports, as fit does. Crossing FEs are dense dummies, as in fit.
 - Planner: counts the slope columns in the dummy block, takes the dense path with slopes,
   and marks keys where a crossing FE is over `max_dummy_levels` as not built.
 
@@ -113,4 +116,4 @@ the same fit whether local (partition id_a) or crossing (partition week), and wi
 the demeaned cache.
 
 Later, if a dataset needs it: the sparse path and plan C (per-level sums weighted by the
-slope variables), slopes in sessions, an exact two-way solve with slopes.
+slope variables), an exact two-way solve with slopes.

@@ -57,7 +57,7 @@ import polars as pl
 from . import influence as _influence
 from .crossing import sorted_unique
 from .executors import SerialExecutor
-from .formula import Formula, fe_components, parse
+from .formula import Formula, fe_components, parse, split_fe
 from .linalg import absorbed, centered_ss, collinear_keep, merge_centered, shard_centered_ss, solve_spd
 from .lock import DirLock, LockedError
 from .prep import Dataset
@@ -79,6 +79,7 @@ from .worker import (
 log = logging.getLogger("dfeols")
 
 SESSION_FORMAT = "dfeols-session/1"
+CONSTANT = "Intercept"  # the constant created when every FE is slope-only (fe[[x]])
 DEMEANED_FORMAT = "dfeols-demeaned/3"  # 2: raw_ss, the collinearity scale; 3: sample/ masks
 CREATED_FORMAT = "dfeols-created/2"  # 2: a batch of columns per folder (i() levels together)
 CROSSING_A = Path("crossing") / "A.npz"  # plan C's level-space A, kept for created variables
@@ -206,8 +207,7 @@ class Spec:
         split = lambda v, sep: (
             [s.strip() for s in v.split(sep) if s.strip()] if isinstance(v, str) else list(v)
         )
-        fes = split(fe, "+")
-        _no_slopes(fes)
+        fes = [split_fe(x).label for x in split(fe, "+")]  # unit[ t ] -> unit[t]: one key
         return cls(
             data=str(Path(data).resolve()),
             fe=fes,
@@ -249,11 +249,20 @@ class Spec:
             raise ValueError(f"crossing_fe must be auto, dense or iterate, not {self.crossing_fe!r}")
         levels = [
             ds.fes[k]["n_levels"]
-            for k in ("^".join(fe_components(n)) for n in self.fe)
+            for k in (_fe_key(n) for n in self.fe)
             if k in ds.fes and not ds.fes[k]["nested_in_partition"]
         ]
         if not levels:
             return None
+        if any(split_fe(n).slopes for n in self.fe):
+            # varying slopes with crossing FEs: dense dummies only, as in fit (plan C's
+            # per-level sums have no slope columns)
+            if self.crossing_fe == "iterate":
+                raise NotImplementedError(
+                    "crossing_fe='iterate' does not take varying slopes (fe[x]) yet; with slopes, "
+                    "crossing FEs are dense dummies (crossing_fe='dense' or 'auto')"
+                )
+            return "dense"
         if self.crossing_fe == "auto":
             return "iterate" if max(levels) > self.max_dummy_levels else "dense"
         return self.crossing_fe
@@ -262,6 +271,8 @@ class Spec:
 def _session_plan(spec: Spec, ds: Dataset, keep_dir: Path | None) -> tuple[Plan, list[dict]]:
     """A worker Plan whose outcome block is the declared variables and whose regressor
     block is the crossing-FE dummies, plus the session's cluster definitions."""
+    from .estimate import _n_dummy
+
     if not spec.fe:
         raise ValueError("a session needs at least one fixed effect")
     if not spec.variables:
@@ -275,10 +286,12 @@ def _session_plan(spec: Spec, ds: Dataset, keep_dir: Path | None) -> tuple[Plan,
     missing = (set(spec.variables) | ({spec.weights} if spec.weights else set())) - set(ds.columns)
     if missing:
         raise KeyError(f"not in the prepared data: {sorted(missing)}")
-    local, glob = [], []
-    _no_slopes(spec.fe)
+    local, glob, slopes = [], [], {}
     for name in spec.fe:
-        key = "^".join(fe_components(name))
+        t = split_fe(name)
+        key = t.base
+        if t.slopes:
+            slopes[key] = (t.slopes, t.intercept)
         if key not in ds.fes:
             raise KeyError(f"FE {name!r} was not encoded by prep(); available: {list(ds.fes)}")
         m = ds.fes[key]
@@ -293,7 +306,12 @@ def _session_plan(spec: Spec, ds: Dataset, keep_dir: Path | None) -> tuple[Plan,
             raise ValueError(
                 f"FE {big[0][0]!r} crosses the partition with {big[0][1]:,} levels (> max_dummy_levels="
                 f"{spec.max_dummy_levels}); dense dummies would need rows x levels x 8 bytes per shard. "
-                "Use crossing_fe='iterate' (or 'auto')"
+                + (
+                    "With varying slopes (fe[x]) crossing FEs are dense dummies only, so they must fit "
+                    "max_dummy_levels"
+                    if slopes
+                    else "Use crossing_fe='iterate' (or 'auto')"
+                )
             )
     clusters = []
     for c in spec.clusters:
@@ -310,7 +328,9 @@ def _session_plan(spec: Spec, ds: Dataset, keep_dir: Path | None) -> tuple[Plan,
             }
         )
     raw = set(spec.variables) | ({spec.weights} if spec.weights else set())
-    for name in [*spec.fe, *spec.clusters]:
+    for name in spec.fe:
+        raw.update([*fe_components(_fe_key(name)), *split_fe(name).slopes])
+    for name in spec.clusters:
         raw.update(fe_components(name))
     raw_key = sorted(c for c in raw if c in ds.columns)
     f = Formula(
@@ -329,7 +349,7 @@ def _session_plan(spec: Spec, ds: Dataset, keep_dir: Path | None) -> tuple[Plan,
         weights=spec.weights,
         cat_levels={},
         colnames=[],
-        n_dummy=sum(L - 1 for *_, L in glob) + (1 if glob and not local else 0),
+        n_dummy=_n_dummy(local, glob, slopes),
         vcov_types=(),
         cache_dir=None,
         drop_singletons=spec.drop_singletons,
@@ -341,6 +361,7 @@ def _session_plan(spec: Spec, ds: Dataset, keep_dir: Path | None) -> tuple[Plan,
         row_key_cols=tuple(sorted({*raw_key, *(c["column"] for c in clusters)})),
         sparse_global=method == "iterate",
         crossing_iterate=method == "iterate",
+        slopes=slopes,
     )
     plan.raw_key = raw_key  # type: ignore[attr-defined]
     return plan, clusters
@@ -1091,6 +1112,8 @@ def demean_once(
     # fit_model tests a column of the Gram against, so one the FEs absorb is dropped
     has_fe = bool(plan.local_fes or plan.global_fes)
     ref_y = centered_ss(acc.get("ss_y"), len(names)) if has_fe else None
+    if has_fe and _needs_constant(spec.fe):  # slope-only FEs keep the mean: uncentered, as fit's
+        ref_y = np.asarray(acc["y_s2"], np.float64)
     if plan.crossing_iterate:
         if plan.local_fes:  # absorbed by the local FEs: rounding noise, zero CG column
             gone = absorbed(acc["y_net"], ref_y)
@@ -1245,8 +1268,13 @@ def demean_once(
                 "name": n,
                 "levels": L,
                 "absorbed": "local" if i < len(plan.local_fes) else f"crossing_{crossing['method']}",
+                **(
+                    {"label": lab, "slopes": len(plan.fe_slopes(n)), "intercept": plan.fe_intercept(n)}
+                    if n in plan.slopes
+                    else {}
+                ),
             }
-            for i, (n, L) in enumerate(zip(fe_names, fe_levels))
+            for i, (n, lab, L) in enumerate(zip(fe_names, plan.fe_labels, fe_levels))
         ],
         "crossing": crossing,
         "clusters": cl_info,
@@ -1304,8 +1332,7 @@ def _model_terms(formula: str, spec_fe: list[str], factors: dict | None = None):
     them)."""
     factors = factors or {}
     f = parse(formula)
-    _no_slopes(f.fes)
-    if f.fes and {"^".join(fe_components(x)) for x in f.fes} != {"^".join(fe_components(x)) for x in spec_fe}:
+    if f.fes and set(f.fe_terms) != {split_fe(x) for x in spec_fe}:
         raise ValueError(
             f"the session's FEs are fixed ({' + '.join(spec_fe)}); leave the FE part out of the formula"
         )
@@ -1327,16 +1354,30 @@ def _model_terms(formula: str, spec_fe: list[str], factors: dict | None = None):
             out.append(t.conts[0])
         return out
 
-    return f, list(f.depvars), single(f.terms), single(f.endog), single(f.instruments)
+    xs = single(f.terms)
+    if _needs_constant(spec_fe) and f.intercept:  # fe[[x]] alone: the constant, as fit reports it
+        xs = [CONSTANT, *xs]
+    return f, list(f.depvars), xs, single(f.endog), single(f.instruments)
 
 
-def _no_slopes(fes) -> None:
-    """Sessions do not take varying slopes yet (fit does: docs/design/slopes.md)."""
-    bad = [x for x in fes if "[" in x]
-    if bad:
-        raise NotImplementedError(
-            f"sessions do not take varying slopes (fe[x]) yet: {', '.join(bad)}; use dfeols.fit"
-        )
+def _needs_constant(spec_fe) -> bool:
+    """With only slope-only FEs (fe[[x]]) nothing absorbs the constant, so every model has
+    it as a regressor (fit's and fixest's Intercept): a created variable of the session."""
+    return bool(spec_fe) and not any(split_fe(x).intercept for x in spec_fe)
+
+
+def _fe_key(name: str) -> str:
+    """An FE term's key as prep() encoded it: unit[t] -> unit, a^b[[x]] -> a^b."""
+    return split_fe(name).base
+
+
+def _fe_shape(m: dict) -> tuple:
+    """Per FE of a demeaned manifest, its slope count and intercept, for vcov.df_k (empty
+    without varying slopes, as fit's fe_shape)."""
+    fes = m["fixed_effects"]
+    if not any("slopes" in fe for fe in fes):
+        return ()
+    return [int(fe.get("slopes", 0)) for fe in fes], [bool(fe.get("intercept", True)) for fe in fes]
 
 
 def _cluster_names(cluster) -> list[str]:
@@ -1438,7 +1479,7 @@ def _design_pass(d, design: dict, T, A, H, executor, wd, label, log_every):
         used = {t_} | set(_expr_columns(d.expression(t_))) if d.expression(t_) else {t_}
         if used & set(zcols):
             raise ValueError(f"attributes= {attrs!r} involves the treatment {t_!r}")
-    fes = [fe_components(x) for x in spec.fe]
+    fes = [fe_components(_fe_key(x)) for x in spec.fe]
     plan = _sample_plan(spec, ds, d, ((TREAT_COL, spec.variables[0]),))
     by_id = {s_["id"]: s_ for s_ in ds.shards}
     tasks = [
@@ -1460,7 +1501,8 @@ def _design_pass(d, design: dict, T, A, H, executor, wd, label, log_every):
         "strata": c["strata"],
         "smallest_stratum": c["smallest"],
         "single_row_strata": c["singletons"],
-        "spanned_by": [x for x, ok in zip(spec.fe, c["spanned"]) if ok],
+        # a slope-only FE (fe[[x]]) has no level intercepts, so it spans no strata
+        "spanned_by": [x for x, ok in zip(spec.fe, c["spanned"]) if ok and split_fe(x).intercept],
         "notes": [],
     }
     if zcols and not any(c["spanned"]):
@@ -1756,8 +1798,9 @@ def fit_model(
         ccv_lam = _design.ccv_lambda(ccv_c, design.get("cluster_share"))
     rss = meats[""]["rss"]
     out = {}
-    dfk_plain = _df_k(k, fe_levels, None)
-    dfk_cl = _df_k(k, fe_levels, nested)
+    fe_shape = _fe_shape(m)
+    dfk_plain = _df_k(k, fe_levels, None, *fe_shape)
+    dfk_cl = _df_k(k, fe_levels, nested, *fe_shape)
     kk = groups[0][2].shape[1]
     if "CRV1" in vm and one_cluster_note(G):
         log.warning("%s", one_cluster_note(G))
@@ -1814,10 +1857,11 @@ def fit_model(
             "fuller": fuller,
             "endogenous": list(endog),
             "instruments": list(insts),
-            "first_stage": _iv.first_stage(plan_iv, sol, acc_iv, acc2, N, fe_levels, nested, G),
+            "first_stage": _iv.first_stage(plan_iv, sol, acc_iv, acc2, N, fe_levels, nested, G, fe_shape),
         }
-    fe_names = [fe["name"] for fe in m["fixed_effects"]]
-    text = f"{' + '.join(ys)} ~ {' + '.join(xs) if xs else '1'} | {' + '.join(spec['fe'])}"
+    fe_names = [fe.get("label", fe["name"]) for fe in m["fixed_effects"]]  # unit[t]: the record's slopes
+    shown = [x for x in xs if x != CONSTANT] if _needs_constant(spec["fe"]) else xs  # written as fit's
+    text = f"{' + '.join(ys)} ~ {' + '.join(shown) if shown else '1'} | {' + '.join(spec['fe'])}"
     if is_iv:
         text += f" | {' + '.join(endog)} ~ {' + '.join(insts)}"
     options = {
@@ -2197,6 +2241,8 @@ class Manager:
         self._save_state()
         try:
             self._load_data()
+            if _needs_constant(self.spec.fe) and self.data.expression(CONSTANT) is None:
+                self.add_variables({"variables": {CONSTANT: "1"}}, internal=True)
         except Exception as e:
             self.status = "failed"
             self.event("error", message=f"{type(e).__name__}: {e}")
