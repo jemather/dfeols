@@ -741,6 +741,53 @@ def test_fetch_asks_again_when_dask_cancels_the_wait(caplog):
         ex._fetch(_F(1, other), "shard 0 in s")
 
 
+def test_a_stuck_fetch_does_not_cancel_the_others(monkeypatch):
+    """Kilts 37304954: fetches made at once share one Dask gather, so a fetch whose worker was
+    stuck timed out, cancelled the shared gather, and three others failed in the same second
+    (UnboundLocalError in sync), then round 1. Each fetch now reads its own key: those on the
+    stuck worker fail alone, after the limit, and the rest arrive."""
+    import asyncio
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    distributed = pytest.importorskip("distributed")
+    import distributed.worker as dw
+
+    n = 16
+    with (
+        distributed.LocalCluster(n_workers=2, threads_per_worker=1, dashboard_address=None) as lc,
+        distributed.Client(lc) as c,
+    ):
+        stuck, ok = sorted(c.scheduler_info()["workers"])
+        fs = [c.submit(lambda i: i, i, workers=[stuck if i % 4 == 0 else ok], pure=False) for i in range(n)]
+        distributed.wait(fs)
+        real = dw.get_data_from_worker
+
+        async def slow(rpc, keys, worker, *a, **k):
+            await asyncio.sleep(60 if worker == stuck else 0.5)
+            return await real(rpc, keys, worker, *a, **k)
+
+        monkeypatch.setattr(dw, "get_data_from_worker", slow)
+        ex = DaskExecutor(c, max_workers=2)
+        ex.GATHER_TIMEOUT_S = 2.0
+        ex.FETCH_CANCEL_RETRIES = 0
+
+        def one(i):
+            time.sleep(0.02 * i)
+            try:
+                return ex._fetch(fs[i], f"shard {i} in s")
+            except RuntimeError as e:
+                return str(e)
+
+        with ThreadPoolExecutor(n) as pool:
+            got = list(pool.map(one, range(n)))
+    for i, g in enumerate(got):
+        if i % 4 == 0:
+            assert "could not be fetched" in g
+        else:
+            assert g == i, (i, g)
+
+
 def test_reduce_keeps_no_whole_results_on_the_workers():
     """With a Reduce, only parts and rests stay wanted: each task's whole result is released
     once its part and rest are submitted, so a lost worker does not take finished shards that

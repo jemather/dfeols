@@ -247,6 +247,26 @@ def _nbytes(a) -> int:
 _RECOMPUTING = ("released", "waiting", "queued", "processing", "no-worker")
 
 
+_NOT_THERE = object()  # _fetch_alone: no worker holds the key, or none gave it
+
+
+async def _fetch_alone(client, key):
+    """A finished key's value, read from a worker that holds it in a gather of its own.
+    Future.result() joins Dask's one shared gather of every key asked for at once, so a key on
+    a stuck worker holds up the rest, and when its wait times out the shared gather is
+    cancelled for all of them: each other fetch then ends in sync() as UnboundLocalError
+    (Kilts 37304954: three in one second, then round 1 failed). Cancelling this one cancels
+    only itself."""
+    from distributed.utils_comm import gather_from_workers
+
+    who = await client.scheduler.who_has(keys=[key])
+    addrs = who.get(key) or ()
+    if not addrs:
+        return _NOT_THERE
+    data, _missing, _failed, _gone = await gather_from_workers({key: list(addrs)}, rpc=client.rpc)
+    return data.get(key, _NOT_THERE)
+
+
 def _sync_cancelled(e: BaseException) -> bool:
     """True for the UnboundLocalError that distributed.utils.sync raises (`return result`
     with no result) when the coroutine it waits on was cancelled rather than finished."""
@@ -826,12 +846,26 @@ class DaskExecutor:
             return None
 
     def _fetch(self, f, what: str):
-        """f.result(), or a clear error when the result cannot be fetched in GATHER_TIMEOUT_S.
+        """f's result, read from its worker alone (_fetch_alone), else f.result(); or a clear
+        error when the result cannot be fetched in GATHER_TIMEOUT_S.
         The limit is for a result that sits finished on a worker and never arrives; one lost
         with its worker and being computed again (state waiting, queued, processing or
         no-worker) is waited for as long as that takes: H L3 36407900 stopped in cg13 when a
         node's 2 workers went and one rest, behind 2,276 lost shards run again, took over 900 s."""
         cancelled = 0
+        if getattr(f, "status", None) == "finished" and hasattr(self.client, "rpc"):
+            try:
+                got = self.client.sync(_fetch_alone, self.client, f.key,
+                                       callback_timeout=self.GATHER_TIMEOUT_S)
+            except TimeoutError:
+                if self._key_state(f.key) not in _RECOMPUTING:
+                    self._unfetched(f, what)
+                got = _NOT_THERE
+            except Exception as e:  # noqa: BLE001 (a worker gone mid-read: Dask's own fetch below)
+                log.debug("%s: reading its result from its worker failed (%r); asking Dask", what, e)
+                got = _NOT_THERE
+            if got is not _NOT_THERE:
+                return got
         while True:
             try:
                 return f.result(timeout=self.GATHER_TIMEOUT_S)
@@ -843,10 +877,10 @@ class DaskExecutor:
                     continue
             except UnboundLocalError as e:
                 # Dask's sync() returns this when the wait it runs on the event loop is cancelled
-                # (asyncio.CancelledError) instead of ending in a result, an error or a timeout.
-                # Kilts 37299226: a fetch that began 9 s before its worker was killed for memory
-                # ended so at its 900 s limit and failed round 1 after 54 min. It is a fetch that
-                # did not arrive, as a timeout is: wait for a lost result, ask again for one there
+                # (asyncio.CancelledError) instead of ending in a result, an error or a timeout:
+                # another fetch's timeout cancels the gather every fetch at that time shares
+                # (_fetch_alone, which fetches first, does not share it; Kilts 37299226 and
+                # 37304954). It is a fetch that did not arrive: wait for a lost result, ask again
                 if not _sync_cancelled(e):
                     raise
                 state = self._key_state(f.key)
@@ -855,16 +889,20 @@ class DaskExecutor:
                     log.warning("%s: fetching its result was cancelled inside Dask (%s); asking again",
                                 what, state)
                     continue
-            try:
-                where = sorted(self.client.who_has([f]).get(f.key, ()))
-            except Exception:
-                where = []
-            raise RuntimeError(
-                f"{what}: finished, but its result could not be fetched from "
-                f"{', '.join(where) or 'its worker'} in {self.GATHER_TIMEOUT_S:.0f} s (the "
-                "worker may have run out of local disk for spilled data, or died; see its log "
-                "and the scheduler log); DFEOLS_GATHER_TIMEOUT_S sets the limit"
-            ) from None
+            self._unfetched(f, what)
+
+    def _unfetched(self, f, what: str):
+        """Raise the error for a finished result that could not be fetched (_fetch)."""
+        try:
+            where = sorted(self.client.who_has([f]).get(f.key, ()))
+        except Exception:
+            where = []
+        raise RuntimeError(
+            f"{what}: finished, but its result could not be fetched from "
+            f"{', '.join(where) or 'its worker'} in {self.GATHER_TIMEOUT_S:.0f} s (the "
+            "worker may have run out of local disk for spilled data, or died; see its log "
+            "and the scheduler log); DFEOLS_GATHER_TIMEOUT_S sets the limit"
+        ) from None
 
     def _note_sums(self, stage: str, pool, waited: float) -> None:
         """Say what a pass whose shards are all in still waits for (fpp cbin 2026-12-03: demean
