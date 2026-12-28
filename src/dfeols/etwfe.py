@@ -390,8 +390,6 @@ def etwfe(
     if family not in ("gaussian", "poisson"):
         raise ValueError(f"etwfe: family={family!r}: 'gaussian' or 'poisson'")
     poisson = family == "poisson"
-    if poisson and fit_kw.get("cells"):
-        raise NotImplementedError("etwfe(family='poisson'): not with cells= (fit_glm has no cell path)")
     if poisson and f.fes:
         raise ValueError("etwfe(family='poisson'): no FE part; cohort and period enter as dummies (R's fe = 'none')")
     if any(t.cat is not None or len(t.conts) != 1 for t in f.terms):

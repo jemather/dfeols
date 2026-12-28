@@ -326,6 +326,21 @@ break the API).
   response residual `y - mu`, one part file a shard as `fit`'s, from the converged working
   columns (one more pass). eta and mu equal fixest's `predict()` with and without weights;
   `etwfe(family="poisson")` passes `predict=` through.
+- `fit_glm(..., cells=True)`: one pass collapses the sample to one row per cell (a distinct value
+  of every FE, cluster and regressor), and fit_glm fits the cells with their rows' prior weight
+  and mean outcome. Separation and singletons count the cells' rows, and so do N, the df and
+  small-sample factors (round 1's `n_count`). HC1 comes from each cell's sums of pw^2 y^2, pw^2 y
+  and pw^2 (`worker._cells_hetero`), and the Poisson deviance and log-likelihood add each cell's
+  constant. Coefficients, iid / hetero / CRV1 (one- and two-way) and their df, N, separated rows,
+  deviance, log-likelihood and FE values equal the row fit's (Poisson to 1e-7, cloglog to its
+  convergence error), with weights, `subset=` and sparse crossing FEs.
+  `etwfe(family="poisson", cells=True)` uses it: the regression and every average equal the rows'.
+- `fit(cells=True, vcov="hetero")`: HC1 on the cells when every regressor is constant within
+  them (treatment and covariates above the row level). Each cell's sums of w^2 d and w^2 d d'
+  about its mean, merged across shards like the cross-products, give the rows' sum of
+  w^2 e^2. Equal to the row path's for OLS, IV (LIML) with weights, cells merged across shards,
+  and one- and two-way clustering. With a regressor varying within a cell, HC1 needs the rows'
+  fourth moments, and is refused with a message.
 - Sessions take varying slopes in their FEs (`fe[x]`, `fe[[x]]`, `fe[x, z]`, `a^b[x]`): local
   ones and crossing ones as dense dummies, as `fit`; K counts every slope. With only
   slope-only FEs every model reports the constant (`Intercept`, a created variable of the
@@ -497,6 +512,9 @@ break the API).
 
 ### Fixed
 
+- `fit(cells=True)` with CRV1 no longer fails when the FEs absorb every regressor (k = 0).
+- `fit_glm(weights=)`'s record and call name the prior weights: `specification.weights` was
+  left empty, and the call omitted `weights=`.
 - `fit` with two-way `cluster=` and a vcov other than CRV1 (`vcov="iid"` or `"hetero"`) no longer
   fails in round 2 (KeyError 'c1_') when a cluster crosses the partition, and the workers skip
   the cluster sums nothing uses.

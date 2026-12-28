@@ -19,8 +19,10 @@ solved as crossing FEs by conjugate gradient (dfeols.crossing): in level space w
 budget, else with a product over the cells each step. The cells give round 1's Gram matrix of
 every column net of the FEs exactly (`absorb`), so OLS and IV (2SLS, LIML, Fuller) are solved by
 the row path's own solvers, and round 2's RSS and CRV1 meats (one- or two-way, IV first stages
-too) come from the solve's linear maps applied to each cell's sums (`meats`). vcov CRV1 and iid;
-HC1 needs the rows' own residuals.
+too) come from the solve's linear maps applied to each cell's sums (`meats`). vcov CRV1 and iid,
+and HC1 when every score regressor is constant within the cells (each cell's sums of w^2 d and
+w^2 d d' then give sum_i w_i^2 e_i^2; with a regressor varying in a cell it would take the rows'
+fourth moments, and is refused).
 """
 
 from __future__ import annotations
@@ -38,7 +40,7 @@ from .progress import warn_logged
 
 log = logging.getLogger("dfeols")
 
-VCOV = ("CRV1", "iid")
+VCOV = ("CRV1", "iid", "hetero")
 
 
 def _upper(p: int) -> dict:
@@ -66,6 +68,9 @@ def combine(
         cols.update(n=r["n"], W=r["W"], W2=r.get("W2", r["W"]))
         cols.update({f"m{j}": r["m"][:, j] for j in range(p)})
         cols.update({f"c{q}": r["c"][:, q] for q in range(r["c"].shape[1])})
+        if "q1" in r:  # HC1: sum w^2 d (q) and sum w^2 d d' (e, upper triangle) about the cell mean
+            cols.update({f"q{j}": r["q1"][:, j] for j in range(p)})
+            cols.update({f"e{q}": r["q2"][:, q] for q in range(r["q2"].shape[1])})
         frames.append(pl.DataFrame(cols))
     df = pl.concat(frames)
     keys = [c for c in df.columns if c[0] in "lg" or c in ("cl", "cl2", "fac")]
@@ -93,6 +98,15 @@ def combine(
             for i, k in pairs
         ]
     )
+    qs = [c for c in df.columns if c[0] == "q"]
+    if qs:  # about the merged mean M: delta = m - M shifts them as it does c (W2 for W)
+        dl = lambda i: pl.col(f"m{i}") - pl.col(f"M{i}")
+        j = j.with_columns(
+            [(pl.col(f"e{up[(i, k)]}") + dl(i) * pl.col(f"q{k}") + dl(k) * pl.col(f"q{i}")
+              + pl.col("W2") * dl(i) * dl(k)).alias(f"e{up[(i, k)]}") for i, k in pairs]
+            + [(pl.col(f"q{i}") + pl.col("W2") * dl(i)).alias(f"q{i}") for i in range(p)]
+        )  # fmt: skip
+        cs = cs + qs + [f"e{q}" for q in range(len(pairs))]
     csum = j.group_by(keys).agg([pl.col(c).sum() for c in cs])
     out = tot.join(csum, on=keys).rename({"Wt": "W", **{"M" + m[1:]: m for m in ms}})
     return out.with_columns(shard=pl.lit(0, pl.Int64))
@@ -338,7 +352,7 @@ def cluster_codes(df: pl.DataFrame, cols: list[str], codes: list[np.ndarray], le
     return cl, G, nested
 
 
-def meats(group: dict, cols, m: int, a: dict, clusters: list[np.ndarray]) -> dict:
+def meats(group: dict, cols, m: int, a: dict, clusters: list[np.ndarray], hetero: bool = False) -> dict:
     """Round 2 on the cells (worker.shard_round2 on rows), exact: for the linear maps of T =
     [Y (m columns), Z[:, cols]] in `group` (residuals E = T A, score regressors X = T H, from
     the solve), each equation's RSS and, per cluster code array in `clusters`, its meat.
@@ -346,7 +360,12 @@ def meats(group: dict, cols, m: int, a: dict, clusters: list[np.ndarray]) -> dic
     Within a cell the FEs are constant, so row i's T_i is the cell's within deviation plus the
     cell mean net of every FE, t~_c. Then sum_i w_i T_i T_i' over the cell is the within
     cross-products c_c plus W_c t~_c t~_c', and a cell's score sum_i w_i X_i E_ij is
-    H'(c_c a_j) + W_c (H't~_c)(t~_c'a_j); the RSS is a_j'(C + sum_c W_c t~_c t~_c')a_j."""
+    H'(c_c a_j) + W_c (H't~_c)(t~_c'a_j); the RSS is a_j'(C + sum_c W_c t~_c t~_c')a_j.
+
+    HC1 (`hetero`), when the score regressors X = T H do not vary within any cell: row i's
+    residual is d_i'a_j + t~_c'a_j (d_i its within deviation), so sum_i w_i^2 e_ij^2 over the
+    cell is a_j'Q2_c a_j + 2 (t~_c'a_j) q1_c'a_j + (t~_c'a_j)^2 W2_c, with q1_c = sum w^2 d,
+    Q2_c = sum w^2 d d' and W2_c = sum w^2, and the meat is sum_c that times X_c X_c'."""
     idx = np.r_[np.arange(m), m + np.asarray(cols, np.int64)]
     nT = len(idx)
     A = np.asarray(group["A"], np.float64)
@@ -372,6 +391,32 @@ def meats(group: dict, cols, m: int, a: dict, clusters: list[np.ndarray]) -> dic
             sc = v @ Hm + (W * (Zt @ aj))[:, None] * ZH
             for q, cl in enumerate(clusters):
                 G = int(cl.max()) + 1 if len(cl) else 0
-                Sg = np.column_stack([np.bincount(cl, weights=sc[:, t], minlength=G) for t in range(k)])
+                Sg = np.column_stack([np.bincount(cl, weights=sc[:, t], minlength=G) for t in range(k)]
+                                     or [np.zeros(G)])[:, :k]  # every regressor dropped: k = 0
                 crv[q][j] = Sg.T @ Sg
-    return {"rss": rss, "crv": crv}
+    het = None
+    if hetero:
+        Hw = Hm.T @ a["Ctot"][np.ix_(idx, idx)] @ Hm  # the score regressors' within-cell SS
+        tot = Hm.T @ CT @ Hm
+        moving = [t for t in range(k) if np.diag(Hw)[t] > 1e-10 * max(np.diag(tot)[t], 1e-300)]
+        if moving:
+            raise NotImplementedError(
+                "vcov='hetero' with cells=True needs every regressor constant within the cells (FE "
+                f"keys and cluster); {len(moving)} of {k} vary within them, so HC1 needs the rows' "
+                "own residuals: use cells=False"
+            )
+        df = a["df"]
+        W2 = df["W2"].to_numpy()
+        Q1 = df.select([f"q{j}" for j in idx]).to_numpy()
+        Q2 = df.select([f"e{q}" for q in range(cmat.shape[1])]).to_numpy()
+        ucol = [np.array([up[(idx[r], idx[c])] for c in range(nT)]) for r in range(nT)]
+        X = Zt @ Hm
+        het = np.zeros((ne, k, k))
+        for j in range(ne):
+            aj = A[:, j]
+            nz = np.flatnonzero(aj)
+            q2a = np.column_stack([Q2[:, ucol[r][nz]] @ aj[nz] for r in range(nT)]) @ aj  # a'Q2 a
+            et = Zt @ aj
+            S = q2a + 2.0 * et * (Q1 @ aj) + et * et * W2
+            het[j] = X.T @ (S[:, None] * X)
+    return {"rss": rss, "crv": crv, "hetero": het}

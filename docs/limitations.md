@@ -5,12 +5,13 @@
 - **Varying slopes (`fe[x]`)** with crossing FEs take dense dummies only, so every crossing
   FE must fit `max_dummy_levels`, in fits and sessions alike; not on the sparse path, the
   conjugate-gradient solve or `cells=True` yet. `fit_glm` and `did2s`'s first stage take no varying slopes.
-- **The cell path** (`cells=True`) has no HC1 SEs (they need each row's residual) and no
-  varying slopes.
+- **The cell path** (`cells=True`) gives HC1 SEs only when every regressor is constant within
+  the cells (otherwise they need each row's residual), and takes no varying slopes.
+  `fit_glm(cells=True)` compresses only rows that share every regressor value too, and
+  takes no `predict=`.
 - **FE values** (`fixef=True`) with IV, `cells=True` or `fit_glm` take a second fit, of the
   residual (GLM: the linear predictor's FE part) on the FEs alone, on the row path.
-- **`fit_glm`** (Poisson and the other families) takes no `cells=True`,
-  varying slopes or IV part (no IV-PPML). Its default separation check (FE groups whose
+- **`fit_glm`** (Poisson and cloglog) takes no varying slopes or IV part (no IV-PPML). Its default separation check (FE groups whose
   outcome never varies, as fixest and pyfixest) does not find rows separated by a
   combination of FEs or regressors. `separation="lp"` finds those separated by the FEs when
   every FE is nested in the partition, but its time grows about as rows^2.5 per connected
@@ -31,8 +32,8 @@
   any other nested FE is absorbed as a crossing FE, so it needs dense codes (a hash-coded FE
   from distributed prep is refused). With three or more first-stage FEs, rows whose FE sum
   stage 1 does not identify are dropped and counted (Borusyak, Jaravel & Spiess 2024, Prop. A1).
-- **`etwfe`, `sunab` and `eventstudy`** have no IV part; `etwfe(family="poisson")` takes no
-  `cells=True` (as `fit_glm`).
+- **`etwfe`, `sunab` and `eventstudy`** have no IV part; `etwfe(family="poisson")` takes
+  no FE part (cohort and period enter as dummies, as R's).
 - **Inference tools:** design-based variances (AAIW) are for unweighted OLS. In IV models,
   permutation and placebo dates move an instrument or an exogenous regressor, not the
   endogenous regressor (its lead would need instruments of its own).

@@ -362,8 +362,31 @@ def test_poisson_errors(ppanel, tmp_path):
     df, ds = ppanel
     with pytest.raises(ValueError, match="no FE part"):
         dfeols.etwfe(ds, "y ~ x | unit + year", cohort="g", period="year", family="poisson", workdir=str(tmp_path))
-    with pytest.raises(NotImplementedError, match="cells="):
-        dfeols.etwfe(ds, "y ~ x", cohort="g", period="year", family="poisson", cells=True, workdir=str(tmp_path))
+
+
+@pytest.mark.parametrize("formula,kw", [("y ~ 1", dict(cluster="state")),
+                                        ("y ~ 1", dict(cluster="state", weights="w"))])
+def test_poisson_cells_equal_rows(ppanel, formula, kw, tmp_path):
+    """family="poisson", cells=True: fit_glm on the cohort x period x cluster cells; the
+    regression, every average and their SEs equal the rows' fit (tol 1e-14: the SEs come from
+    the last step's weights, so they carry the last step's size)."""
+    df, ds = ppanel
+    out = {}
+    for cells in (False, True):
+        r = dfeols.etwfe(ds, formula, cohort="g", period="year", family="poisson", agg=None, cells=cells,
+                         workdir=str(tmp_path / str(cells)), log_every=1e9, record=False, tol=1e-14,
+                         beta_tol=None, adaptive_tol=False, fe_tol=1e-13, **kw)  # fmt: skip
+        out[cells] = r
+    a, b = out[False], out[True]
+    assert b.N == a.N and b.coefnames == a.coefnames
+    assert b.options["glm"]["cells"]["cells"] < b.N
+    np.testing.assert_allclose(b.coef(), a.coef(), rtol=1e-7, atol=1e-10)
+    scale = lambda V: 1e-7 * np.abs(np.diag(V)).max()  # off-diagonals near 0: relative to the diagonal
+    np.testing.assert_allclose(b.vcov(), a.vcov(), rtol=1e-6, atol=scale(a.vcov()))
+    for agg in ("simple", "event"):
+        ea, eb = dfeols.etwfe_aggregate(a, agg), dfeols.etwfe_aggregate(b, agg)
+        np.testing.assert_allclose(eb.coef(), ea.coef(), rtol=1e-7, atol=1e-10)
+        np.testing.assert_allclose(eb.vcov(), ea.vcov(), rtol=1e-6, atol=scale(ea.vcov()))
 
 
 def test_poisson_predict(ppanel, tmp_path):

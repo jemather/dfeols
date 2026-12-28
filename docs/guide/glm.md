@@ -16,3 +16,15 @@ nested (say `i^k^t + j^k^t + i^j^k` partitioned by `k`) this takes a single pass
 cross partitions are checked across shards, a pass at a time. Equal to pyfixest's `fepois`
 and R fixest's `feglm`. API:
 [`fit_glm`](../reference/fitting.md#dfeols.glm.fit_glm).
+
+`weights=` takes prior weights, as fixest's `weights =` (they multiply each row's working
+weight and deviance), and `predict=<folder>` writes each estimation row's `xb`, `d`, `eta`, `mu`
+and `y - mu`.
+
+**Cells.** When the regressors are discrete (treatment dummies, `i()` terms), many rows share
+every FE, cluster and regressor value, and so share their linear predictor. `cells=True`
+collapses the sample to one row per such cell in one pass and fits those, each with its rows'
+prior weight and mean outcome. Separation and singletons are counted in rows, and so are N,
+the df, HC1 (from each cell's sums of pw²y², pw²y and pw²) and Poisson's deviance and
+log-likelihood. The result is the rows' fit (`tests/test_glm_cells.py`). Not with
+`predict=`.

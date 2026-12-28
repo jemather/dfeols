@@ -393,11 +393,18 @@ def test_cells_against_pyfixest(ds_cw, f, cl, kw):
 
 
 def test_cells_limits(ds_cw):
+    """HC1 on cells needs the regressors constant within the cells (test_cells_hc1.py): refused
+    on id_a x week cells (several rows each); exact on spell x week cells (one row each)."""
     _, ds = ds_cw
-    with pytest.raises(ValueError, match="HC1 needs each row"):
-        dfeols.fit(ds, "eng ~ feat | spell + week", vcov="hetero", cells=True, log_every=1e9)
-    with pytest.raises(ValueError, match="HC1 needs each row"):
-        dfeols.fit(ds, "eng ~ posts | spell + week | feat ~ eng2", vcov="hetero", cells=True, log_every=1e9)
+    with pytest.raises(NotImplementedError, match="constant within the cells"):
+        dfeols.fit(ds, "eng ~ feat | id_a + week", vcov="hetero", cells=True, log_every=1e9)
+    with pytest.raises(NotImplementedError, match="constant within the cells"):
+        dfeols.fit(ds, "eng ~ posts | id_a + week | feat ~ eng2", vcov="hetero", cells=True, log_every=1e9)
+    for f in ("eng ~ feat | spell + week", "eng ~ posts | spell + week | feat ~ eng2"):
+        a = dfeols.fit(ds, f, vcov="hetero", cells=True, log_every=1e9, record=False)
+        b = dfeols.fit(ds, f, vcov="hetero", log_every=1e9, record=False)
+        assert a.options["cells_solve"]["cells"] == a.N
+        np.testing.assert_allclose(a.vcov(), b.vcov(), rtol=1e-10)
 
 
 def _close(a, b, path=""):

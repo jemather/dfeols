@@ -71,6 +71,13 @@ log = logging.getLogger(__name__)
 
 Z, W, ETA, XB = "_glm_z", "_glm_w", "_glm_eta", "_glm_xb"
 PW = "_glm_pw"  # fit_glm(weights=): the prior weights, one sidecar per shard (wd/prior), null off the sample
+# fit_glm(cells=True): the cell data's columns (shard_glm_cells), per cell over its rows: the rows,
+# the sum of y, the prior weight P = sum pw (the cell fit's weight; the outcome column is the
+# weighted mean sum pw y / P), sums of pw^2 y^2, pw^2 y and pw^2 (HC1, worker._cells_hetero),
+# and of pw y log y and pw lgamma(y + 1) (Poisson's deviance and log-likelihood constants)
+CN, CSY, CW, CS2, CS1, CP2, CYL, CLG = (
+    "_cell_n", "_cell_sy", "_cell_w", "_cell_s2", "_cell_s1", "_cell_p2", "_cell_ylogy", "_cell_lgamma",
+)
 
 
 def _prior(spec: dict, sid: int, n: int) -> np.ndarray | None:
@@ -199,7 +206,10 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
     t0 = time.perf_counter()
     fam = FAMILIES[spec["family"]]
     wcol = spec.get("weights")
+    cells = bool(spec.get("cells"))  # rows are cells (shard_glm_cells): counts and sums are their rows'
     cols = sorted(set([spec["y"], *spec["vars"], *spec["fes"], *([wcol] if wcol else [])]))
+    if cells:
+        cols = sorted(set(cols) | {CN, CSY, CYL, CLG})
     sub = spec.get("subset")
     if sub:  # fit(subset=): the rows outside it are not in the sample (worker._load drops them too)
         from .expr import columns as _expr_columns, condition as _condition
@@ -215,7 +225,7 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
     valid = df.select(ok).to_series().to_numpy()
     y = df[spec["y"]].cast(pl.Float64).fill_null(0.0).to_numpy()
     bad = valid & (
-        (y < 0) | ((y != np.round(y)) if fam.binary else False) | ((y > 1) if fam.binary else False)
+        (y < 0) | ((y != np.round(y)) if fam.binary and not cells else False) | ((y > 1) if fam.binary else False)
     )
     if bad.any():
         raise ValueError(
@@ -243,7 +253,10 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
         if dead is not None and len(dead):
             alive &= ~np.isin(ids[c], dead)
     local = [c for c in spec.get("local", ()) if c in ids] if spec["mode"] == "scan" else []
-    dead_local = _separate_local(ids, y, alive, local, fam.binary, spec.get("singletons", True)) if local else {}
+    cnt = df[CN].cast(pl.Float64).to_numpy() if cells else None  # a cell's rows
+    sy = df[CSY].cast(pl.Float64).to_numpy() if cells else None  # and their y, unweighted
+    sing = spec.get("singletons", True)
+    dead_local = _separate_local(ids, y, alive, local, fam.binary, sing, cnt, sy) if local else {}
     lp_file = Path(spec["lp_dir"]) / f"lp-{sid:05d}.npy" if spec.get("lp_dir") else None
     lp_rows = 0
     if lp_file is not None and spec["mode"] == "scan":
@@ -256,7 +269,7 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
                 break
             dropped |= sep
             alive &= ~sep
-            more = _separate_local(ids, y, alive, local, fam.binary, spec.get("singletons", True))
+            more = _separate_local(ids, y, alive, local, fam.binary, sing, cnt, sy)
             for c, lv in more.items():
                 dead_local[c] = np.union1d(dead_local.get(c, np.zeros(0, np.int64)), lv)
         lp_rows = int(dropped.sum())
@@ -264,8 +277,11 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
         lp_file.with_suffix(".tmp.npy").replace(lp_file)
     elif lp_file is not None:  # write: the rows the scan's LP dropped (same rows, same order)
         alive[np.load(lp_file)] = False
-    out = {"shard": sid, "n": int(alive.sum()), "sum_y": float(y[alive].sum()), "n_valid": int(valid.sum()),
+    rows_of = (lambda m: int(cnt[m].sum())) if cells else (lambda m: int(m.sum()))
+    out = {"shard": sid, "n": rows_of(alive), "sum_y": float(y[alive].sum()), "n_valid": rows_of(valid),
            "lp_rows": lp_rows, "zero_weights": int(zero_w.sum()) if pw is not None else 0}  # fmt: skip
+    if cells:
+        out["cells"] = int(alive.sum())
     if spec["mode"] == "scan":
         out["dead_local"] = dead_local
         out["levels"] = {}
@@ -274,7 +290,10 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
                 continue
             codes = ids[c][alive]
             lv, inv = np.unique(codes, return_inverse=True)
-            out["levels"][c] = (lv, np.bincount(inv, weights=y[alive]), np.bincount(inv))
+            if cells:
+                out["levels"][c] = (lv, np.bincount(inv, weights=sy[alive]), np.bincount(inv, weights=cnt[alive]))
+            else:
+                out["levels"][c] = (lv, np.bincount(inv, weights=y[alive]), np.bincount(inv))
     elif spec["mode"] == "irwrite":  # the rectifier's start: u = -1 on zeros, 0 else; weights 1, K
         from .worker import sidecar_path
 
@@ -305,7 +324,13 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
         side = pl.DataFrame({Z: z, W: w, ETA: eta, XB: xb}).with_columns(pl.all().fill_nan(None))
         side.write_parquet(path.with_suffix(".parquet.tmp"))
         path.with_suffix(".parquet.tmp").replace(path)
-        if not fam.binary:  # the saturated Poisson log-likelihood: log_lik = it - deviance / 2
+        if not fam.binary and cells:  # the rows' sums: sum pw (y log y - y - lgamma(y + 1))
+            f64 = lambda k: df[k].cast(pl.Float64).to_numpy()[alive]
+            ya, pa = y[alive], pw[alive]
+            out["ll_saturated"] = float((f64(CYL) - pa * ya - f64(CLG)).sum())
+            # the rows' deviance less the cell's (y its weighted mean): 2 (sum pw y log y - P y log y)
+            out["dev0"] = float(2.0 * (f64(CYL) - pa * _ylogy(ya)).sum())
+        elif not fam.binary:  # the saturated Poisson log-likelihood: log_lik = it - deviance / 2
             from scipy.special import gammaln
 
             ya = y[alive]
@@ -313,6 +338,85 @@ def shard_glm_init(sid: int, files: list[str], spec: dict, mine: dict | None = N
             out["ll_saturated"] = float((pa * (_ylogy(ya) - ya - gammaln(ya + 1.0))).sum())
     out["timing"] = {"total": time.perf_counter() - t0}
     return out
+
+
+def shard_glm_cells(sid: int, files: list[str], spec: dict) -> dict:
+    """fit_glm(cells=True): the shard's rows in the sample as one row per cell, a distinct value
+    of spec["keys"] (every FE code, cluster code, regressor and partition column), with the
+    weighted mean outcome and the sums of the cell columns (CN ... CLG). Rows in a cell share
+    eta, so their IRLS steps are one weighted row's; the sums give back what is not."""
+    from scipy.special import gammaln
+
+    from .expr import columns as _expr_columns, condition as _condition
+
+    t0 = time.perf_counter()
+    fam = FAMILIES[spec["family"]]
+    y, keys, wcol, sub = spec["y"], list(spec["keys"]), spec.get("weights"), spec.get("subset")
+    need = sorted(set([y, *keys, *([wcol] if wcol else [])]))
+    df = pl.read_parquet(files, columns=sorted(set(need) | (set(_expr_columns(sub)) if sub else set())))
+    n_read = df.height
+    if sub:
+        df = df.filter(_condition(sub))
+    n_sub = df.height
+    df = df.select(need).drop_nulls()
+    num = [c for c in need if df.schema[c].is_float()]
+    if num:
+        df = df.filter(pl.all_horizontal([pl.col(c).is_finite() for c in num]))
+    n_ok = df.height
+    if wcol:
+        neg = int((df[wcol] < 0).sum())
+        if neg:
+            raise ValueError(f"weights {wcol!r}: {neg} rows in shard {sid} are negative")
+        df = df.filter(pl.col(wcol) > 0)
+    yv = df[y].cast(pl.Float64).to_numpy()
+    bad = (yv < 0) | ((yv != np.round(yv)) | (yv > 1) if fam.binary else False)
+    if bad.any():
+        raise ValueError(
+            f"{spec['family']}: outcome {y!r} must be {'0 or 1' if fam.binary else '>= 0'} "
+            f"({int(bad.sum())} rows in shard {sid} are not)"
+        )
+    pw = df[wcol].cast(pl.Float64).to_numpy() if wcol else np.ones(df.height)
+    df = df.select(keys).with_columns(
+        pl.Series("_y", yv), pl.Series("_pw", pw), pl.Series("_ylogy", pw * _ylogy(yv)),
+        pl.Series("_lg", pw * gammaln(yv + 1.0)),
+    )  # fmt: skip
+    py, p2 = pl.col("_pw") * pl.col("_y"), pl.col("_pw") * pl.col("_pw")
+    aggs = [pl.len().alias(CN), pl.col("_y").sum().alias(CSY), pl.col("_pw").sum().alias(CW), py.sum().alias("_py"),
+            (p2 * pl.col("_y") ** 2).sum().alias(CS2), (p2 * pl.col("_y")).sum().alias(CS1), p2.sum().alias(CP2),
+            pl.col("_ylogy").sum().alias(CYL), pl.col("_lg").sum().alias(CLG)]  # fmt: skip
+    g = df.group_by(keys, maintain_order=True).agg(aggs) if keys else df.select(aggs)
+    g = g.with_columns((pl.col("_py") / pl.col(CW)).alias(y)).drop("_py")
+    g = g.with_columns(pl.col(CN).cast(pl.Int64))
+    path = Path(spec["out"]) / f"part-{sid:06d}.parquet"
+    g.write_parquet(path.with_suffix(".parquet.tmp"))
+    path.with_suffix(".parquet.tmp").replace(path)
+    return {"shard": sid, "cells": g.height, "rows": df.height, "read": n_read, "subset": n_read - n_sub,
+            "missing": n_sub - n_ok, "zero_weights": n_ok - df.height,
+            "timing": {"total": time.perf_counter() - t0}}  # fmt: skip
+
+
+def _cells_dataset(ds, res: dict, root: Path, keys: list, y: str):
+    """The cell data (shard_glm_cells' files under root/data) as a prepared dataset: the
+    parent's FEs, clusters and partition, one shard a parent shard."""
+    from .prep import META, Dataset
+
+    meta = dict(ds.meta)
+    shards = [dict(s, files=[f"data/part-{s['id']:06d}.parquet"], rows=res[s["id"]]["cells"]) for s in ds.shards]
+    meta.update(
+        shards=shards,
+        n_rows=sum(r["cells"] for r in res.values()),
+        columns=list(dict.fromkeys([*keys, y, CN, CSY, CW, CS2, CS1, CP2, CYL, CLG])),
+        created=time.strftime("%Y-%m-%d %H:%M:%S"),
+        glm_cells={
+            "parent": str(Path(ds.root).resolve()),
+            "parent_meta_sha256": hashlib.sha256((Path(ds.root) / META).read_bytes()).hexdigest(),
+            "rows": sum(r["rows"] for r in res.values()),
+        },
+    )
+    meta.pop("partition_plan", None)
+    (root / (META + ".tmp")).write_text(json.dumps(meta, indent=1, default=str))
+    os.replace(root / (META + ".tmp"), root / META)
+    return Dataset.open(root)
 
 
 def _bad_groups(S, C, binary: bool, singletons: bool):
@@ -324,7 +428,7 @@ def _bad_groups(S, C, binary: bool, singletons: bool):
     return bad
 
 
-def _separate_local(ids: dict, y, alive, local: list, binary: bool, singletons: bool) -> dict:
+def _separate_local(ids: dict, y, alive, local: list, binary: bool, singletons: bool, cnt=None, sy=None) -> dict:
     """The separation loop, run to convergence within one shard over the FEs nested in the
     partition (`local`): each of their groups has all its rows in this shard, so this is the
     same as the coordinator's loop over those FEs. Updates `alive` in place; returns each local
@@ -332,9 +436,11 @@ def _separate_local(ids: dict, y, alive, local: list, binary: bool, singletons: 
     fewer), so the order does not matter and the result is the same fixed point.
 
     BACI BYZ p1 (786,687,380 rows, 158 shards, every FE nested): 10-14 passes of ~25-30 s each in
-    the coordinator, which gathered every shard's levels (~70M) and np.unique'd them."""
+    the coordinator, which gathered every shard's levels (~70M) and np.unique'd them. On cells
+    (fit_glm cells=True) `cnt` and `sy` are each cell's rows and their sum of y."""
     rows = np.flatnonzero(alive)
-    yy = y[rows]
+    yy = (sy if sy is not None else y)[rows]
+    cc = cnt[rows] if cnt is not None else None
     keep = np.ones(len(rows), bool)
     lvs, invs, dead = {}, {}, {}
     for c in local:
@@ -347,7 +453,7 @@ def _separate_local(ids: dict, y, alive, local: list, binary: bool, singletons: 
             inv = invs[c][keep]
             L = len(lvs[c])
             S = np.bincount(inv, weights=yy[keep], minlength=L)
-            C = np.bincount(inv, minlength=L)
+            C = np.bincount(inv, weights=None if cc is None else cc[keep], minlength=L)
             bad = _bad_groups(S, C, binary, singletons) & (C > 0)
             if bad.any():
                 dead[c] |= bad
@@ -934,6 +1040,11 @@ def fit_glm(
         estimation row's `xb`, `d` (the FE part, eta - xb), `eta`, `mu` (fixest's `predict()`)
         and `resid` (y - mu) there, one `part-NNNNN.parquet` per shard, with the
         `predict_keep=` columns (`"__row"`: the row's position in its shard), as `fit`'s.
+        `cells=True` first collapses the sample to one row per cell, a distinct value of every
+        FE, cluster and regressor (one pass), and fits the cells with their rows' prior weight
+        and mean outcome. Separation, singletons, N, the df, HC1, the deviance and the
+        log-likelihood count the cells' rows, so the fit is the rows' fit; it pays when the
+        regressors are discrete (dummies, `i()` terms). Not with `predict=`.
 
     Returns
     -------
@@ -960,9 +1071,10 @@ def fit_glm(
     miss = [c for c in predict_keep if c not in ds.columns and c != "__row"]
     if miss:
         raise KeyError(f"predict_keep: not in the dataset: {miss}")
-    for bad in ("cells",):
-        if fit_kw.get(bad):
-            raise NotImplementedError(f"fit_glm does not take {bad}= yet")
+    cells = bool(fit_kw.pop("cells", False))
+    on_cells = bool(fit_kw.pop("_cells", False))  # this fit is on fit_glm(cells=True)'s cell data
+    if cells and predict is not None:
+        raise ValueError("fit_glm: predict= writes each row's prediction; not with cells=True")
     f = parse(formula)
     if f.iv or len(f.depvars) != 1:
         raise ValueError("fit_glm takes one outcome and no IV part")
@@ -1006,6 +1118,23 @@ def fit_glm(
     except (OSError, ValueError):
         last = None
     prior_dir = wd / "prior" if prior else None
+    if cells:
+        from .formula import fe_components
+
+        # the FEs' raw columns too (one value a code: no more cells), as FE values label levels by them
+        raw = [c for t in f.fe_terms for c in fe_components(t.base) if c in ds.columns]
+        # the partition's columns only for block halving (every FE nested: they split no cell)
+        part = [c for c in (ds.partition or ()) if c in ds.columns] if blocks else []
+        keys = [*fes, *raw, *xvars, *part]
+        fac = fit_kw.get("_factor")
+        if fac:  # the event-time cell column is made at load from the cohort and period
+            keys += [fac["cohort"], fac["period"]]
+        return _fit_glm_cells(
+            ds, formula, family, y, list(dict.fromkeys(keys)), prior, subset, wd, label, executor, fit_kw,
+            dict(cluster=cluster, vcov=vcov, tol=tol, maxiter=maxiter, beta_tol=beta_tol, separation=separation,
+                 keep_sidecars=keep_sidecars, halving=halving, adaptive_tol=adaptive_tol, fixef=fixef),
+            dict(record=record, publication=publication, redact=redact, record_level=record_level, purpose=purpose),
+        )  # fmt: skip
     for d in sides + ([prior_dir] if prior_dir else []):
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True)
@@ -1045,7 +1174,7 @@ def fit_glm(
         ir_dir.mkdir(parents=True)
     dead_local: dict[int, dict[str, np.ndarray]] = {}
     spec = {"family": family, "y": y, "vars": xvars, "fes": fes, "dead": dead, "mode": "scan",
-            "subset": subset, "local": local, "singletons": drop_singletons, "weights": prior,
+            "subset": subset, "local": local, "singletons": drop_singletons, "weights": prior, "cells": on_cells,
             "prior": str(prior_dir) if prior_dir else None,
             "lp_dir": str(lp_dir) if lp_dir else None, "ir_dir": str(ir_dir) if ir_dir else None}  # fmt: skip
 
@@ -1140,6 +1269,9 @@ def fit_glm(
     init = _run(executor, shard_glm_init, ds, lambda sid: spec_of(sid, wspec), prog, "glm_init",
                 "working columns")  # fmt: skip
     ll_sat = sum(r_["ll_saturated"] for r_ in init.values()) if not fam.binary else 0.0
+    # on cells: the rows' deviance is the cells' plus a constant (Poisson; 0 for a binary outcome)
+    dev0 = sum(r_.get("dev0", 0.0) for r_ in init.values())
+    n_cells = sum(r_.get("cells", r_["n"]) for r_ in init.values())  # rows fitted (cells on cells)
 
     zf = f"{Z} ~{rhs}|{fe_part}" if fe_part else f"{Z} ~{rhs}"
     import inspect
@@ -1173,16 +1305,20 @@ def fit_glm(
         strict = at_target and (not inner_tols or all(a <= b for a, b in zip(inner_tols[-1], tgt.values())))
         inner_tols.append((step_tol["fe_tol"], step_tol["iter_tol"]))
         kw = {k: v for k, v in fit_kw.items() if k not in step_tol}
+        cells_glm = None
+        if on_cells:  # separation settled the singletons in rows; N, df and HC1 count rows
+            kw["drop_singletons"] = False
+            cells_glm = {"n": CN, "w": CW, "s2": CS2, "s1": CS1, "p2": CP2, "y": y}
         with hush.on(rows=it > 1):
             r = fit(
                 ds, zf, weights=W, cluster=cluster, vcov=vcov, executor=executor, workdir=wd / "fit",
                 record=False, predict=wd / "pred", predict_keep=[y], label=f"{label}:it{it}",
                 _glm={"cols": (Z, W), "read": read, "write": write, "family": family, "y": y, "warm": _WARM,
-                      "plan": it == 1, "prior": spec["prior"]}, **step_tol, **kw,
+                      "plan": it == 1, "prior": spec["prior"], "cells": cells_glm}, **step_tol, **kw,
             )  # fmt: skip
         if adaptive_tol == "auto" and it == 1:
             adaptive_on = (r.options.get("crossing_cg") or {}).get("mode") == "pass"
-        dev = _deviance(write)
+        dev = _deviance(write) + dev0
         dev_full = dev
         # step halving (fixest, ppmlhdfe): a step that raises the deviance, or makes it
         # non-finite, goes halfway back toward the previous linear predictor until it doesn't
@@ -1197,7 +1333,7 @@ def fit_glm(
                      "prior": spec["prior"]}  # fmt: skip
             _run(executor, shard_glm_block_halve, ds, lambda sid, b=bspec: b, prog, f"blockhalve{it}",
                  f"it{it} step control")  # fmt: skip
-            dev = _deviance(write)
+            dev = _deviance(write) + dev0
             gst = [json.loads(p.read_text()) for p in sorted(write.glob("glm-*.json"))]
             nblk = sum(g.get("blocks_halved", 0) for g in gst)
             nscaled = sum(g.get("blocks_scaled", 0) for g in gst)
@@ -1223,7 +1359,7 @@ def fit_glm(
                      "diag": os.environ.get("DFEOLS_GLM_DIAG"), "tag": f"it{it:03d}_h{nh}"}  # fmt: skip
             _run(executor, shard_glm_halve, ds, lambda sid, h=hspec: h, prog, f"halve{it}_{nh}",
                  f"it{it} step halving {nh}")  # fmt: skip
-            dev = _deviance(write)
+            dev = _deviance(write) + dev0
         halvings.append(nh)
         block_halved.append(nblk)
         history.append(dev)
@@ -1314,8 +1450,8 @@ def fit_glm(
     if want_fixef:  # before the sidecars go: the FE part of the last eta is in them
         fixef_dir = (wd / "fixef") if fixef is True else Path(fixef)
         with hush.on(rows=False):  # its fit's header and plan: fit_glm says what it does
-            fixef_values, fixef_info = _fixef(ds, executor, prog, wd, write, y, fe_part, fixef_dir, label, r.N,
-                                              fit_kw)  # fmt: skip
+            fixef_values, fixef_info = _fixef(ds, executor, prog, wd, write, y, fe_part, fixef_dir, label,
+                                              n_cells if on_cells else r.N, fit_kw)  # fmt: skip
     if predict is not None:  # before the sidecars go: the converged eta and xb are in them
         pdir = Path(predict)
         pdir.mkdir(parents=True, exist_ok=True)
@@ -1377,7 +1513,7 @@ def fit_glm(
         "seconds": round(time.time() - t0, 2),
     }
     call = _glm_call(formula, family, cluster, vcov, tol, maxiter, beta_tol, separation_arg, halving, fixef,
-                     fit_kw)  # fmt: skip
+                     dict(fit_kw, **({"weights": prior} if prior else {})))  # fmt: skip
     r.run = dict(r.run or {}, call=call)
     if record:
         rpath = wd / "result.estrec.json" if record is True else Path(record)
@@ -1495,8 +1631,56 @@ def _glm_call(formula, family, cluster, vcov, tol, maxiter, beta_tol, separation
     return f"dfeols.fit_glm(ds, {', '.join(args)})"
 
 
-_CALL_KW = ("subset", "drop_singletons", "fe_tol", "fe_maxiter", "fe_method", "crossing_fe",
+_CALL_KW = ("weights", "cells", "subset", "drop_singletons", "fe_tol", "fe_maxiter", "fe_method", "crossing_fe",
             "max_dummy_levels", "collin_tol", "iter_tol", "iter_maxiter")  # fmt: skip
+
+
+def _fit_glm_cells(ds, formula, family, y, keys, prior, subset, wd, label, executor, fit_kw, args, rec):
+    """fit_glm(cells=True): one pass collapses the sample to its cells (shard_glm_cells), and
+    fit_glm runs on them with the cell's prior weight; separation and singletons, N, the df,
+    HC1, the deviance and the log-likelihood count the cells' rows, so the fit is the rows'."""
+    from . import record as _record
+    from .progress import Progress, fmt_td
+
+    t0 = time.time()
+    cdir = wd / "cells"
+    shutil.rmtree(cdir, ignore_errors=True)
+    (cdir / "data").mkdir(parents=True)
+    cspec = {"family": family, "y": y, "keys": keys, "weights": prior, "subset": subset, "out": str(cdir / "data")}
+    prog = Progress(wd, label=label, every=fit_kw.get("log_every", 30.0))
+    prog.quiet = True
+    res = _run(executor, shard_glm_cells, ds, lambda sid: cspec, prog, "cells", "cells")
+    tot = {k: sum(r[k] for r in res.values()) for k in ("cells", "rows", "read", "subset", "missing", "zero_weights")}
+    if not tot["rows"]:
+        raise ValueError(f"fit_glm {label}: no rows in the sample")
+    log.info("cells: %s rows in %s cells (%.1f rows a cell), %s", f"{tot['rows']:,}", f"{tot['cells']:,}",
+             tot["rows"] / max(tot["cells"], 1), fmt_td(time.time() - t0))  # fmt: skip
+    cds = _cells_dataset(ds, res, cdir, keys, y)
+    kw = {k: v for k, v in fit_kw.items() if k != "subset"}
+    r = fit_glm(cds, formula, family, executor=executor, workdir=wd, record=False, weights=CW, label=label,
+                _cells=True, **args, **kw)  # fmt: skip
+    # as on the rows: dropped after the separation check (its rows are options["glm"]["separated_rows"])
+    r.N_dropped = tot["rows"] - r.options["glm"]["separated_rows"] - r.N
+    r.options = dict(r.options, weights=prior, cells=True)
+    r.options["glm"] = dict(r.options["glm"], cells={"cells": tot["cells"], "rows": tot["rows"]},
+                            seconds=round(time.time() - t0, 2))  # fmt: skip
+    info = _record.run_info(ds, executor, started=t0, finished=time.time(), cpu_seconds=None)
+    call = _glm_call(formula, family, args["cluster"], args["vcov"], args["tol"], args["maxiter"],
+                     args["beta_tol"], args["separation"], args["halving"], args["fixef"],
+                     dict(fit_kw, cells=True, **({"weights": prior} if prior else {})))  # fmt: skip
+    r.run = dict(r.run or {}, **info, call=call)
+    r.run["sample"] = {"rows_input": tot["read"],
+                       "dropped": {k: tot[k] for k in ("subset", "missing", "zero_weights") if tot[k]}}  # fmt: skip
+    if rec["record"]:
+        rpath = wd / "result.estrec.json" if rec["record"] is True else Path(rec["record"])
+        try:
+            level = _record.record_level(rec["record_level"], executor)
+            r.write_estimation(rpath, publication=rec["publication"], redact=rec["redact"], level=level,
+                               purpose=rec["purpose"])  # fmt: skip
+            log.info("record: %s", rpath)
+        except Exception:
+            log.exception("fit_glm %s: writing the estimation record failed", label)
+    return r
 
 
 PATH_FILE = "glm_path.json"  # fit_glm's per-iteration path, in its workdir

@@ -1653,9 +1653,9 @@ def _fit_cells(
     acc2: dict = {}
     groups = [("", sol.lin)] + ([("fs_", sol.lin["fs"])] if sol.lin.get("fs") else [])
     for pre, g in groups:
-        r = _cells.meats(g, sol.lin["cols"], mY, a, clusters if crv else [])
+        r = _cells.meats(g, sol.lin["cols"], mY, a, clusters if crv else [], "hetero" in plan.vcov_types)
         acc2[pre + "rss"] = r["rss"]
-        acc2[pre + "hetero"] = None
+        acc2[pre + "hetero"] = r["hetero"]
         if crv:
             acc2[pre + "crv"] = r["crv"][0] + (r["crv"][1] - r["crv"][2] if plan.cluster2 else 0.0)
         else:
@@ -2117,7 +2117,8 @@ def fit(
         Fit from per-cell sums (`dfeols.cells`): one pass groups each shard's rows by every
         FE key and the cluster, and the coordinator solves on the cells, exactly. Pays when
         the data compress (DB1B's market table: 32x). OLS and IV (2SLS, LIML, Fuller); vcov
-        CRV1 (one- or two-way) and iid, not HC1 (it needs each row's residual).
+        CRV1 (one- or two-way) and iid, and HC1 when every regressor is constant within the
+        cells (else HC1 needs each row's residual, and is refused).
     label : str, optional
         Name of the fit in the log, `status.json` and the record. Default the spec id.
     log_every : float, default 30.0
@@ -2244,6 +2245,7 @@ def fit(
             sidecar_dir=str(_glm["read"]),
             sidecar_cols=tuple(_glm["cols"]),
             glm_warm=(str(_glm["read"]), str(_glm["write"])) if _glm.get("warm", True) else None,
+            cells_glm=_glm.get("cells"),
         )
     if subset is not None:
         plan = dataclasses.replace(plan, subset=subset)
@@ -2283,8 +2285,7 @@ def fit(
         bad = [v for v in plan.vcov_types if v not in _cells.VCOV]
         if bad:
             raise ValueError(
-                f"cells=True computes vcov {', '.join(_cells.VCOV)}; not {', '.join(bad)} "
-                "(HC1 needs each row's residual)"
+                f"cells=True computes vcov {', '.join(_cells.VCOV)}; not {', '.join(bad)}"
             )
         if not (plan.local_fes or plan.global_fes):
             raise ValueError("cells=True needs at least one fixed effect")
@@ -2476,6 +2477,7 @@ def fit(
             acc["ss_z"] = merge_centered(acc["ss_z"], r["sumw"], r["raw_s1"], r["raw_m2"])
             acc["ss_y"] = merge_centered(acc["ss_y"], r["sumw"], r["sum_wy"], r["m2_wy"])
             acc["n"] += r["n"]
+            acc["n_count"] = acc.get("n_count", 0) + r.get("n_count", 0)
             acc["rows_in"] += r["rows_in"]
             for key, v in r.get("load", {}).items():
                 acc["load"][key] = acc["load"].get(key, 0) + v
@@ -2644,6 +2646,8 @@ def fit(
 
         N = acc["n"]
         check_sample(N, acc["rows_in"], acc["load"])
+        if plan.cells_glm:  # fit_glm(cells=True): N, the df and the SEs' factors count rows
+            N = int(acc["n_count"])
         _references(plan, acc)
         if plan.crossing_iterate:
             plan.cg_checkpoint = str(wd / "cg_checkpoint.npz")

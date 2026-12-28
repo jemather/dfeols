@@ -1138,7 +1138,9 @@ def _glm_overlay(record: dict, r, ext: dict) -> None:
     num.update(
         algorithm="IRLS (iteratively reweighted least squares), each step a weighted fit with the FEs "
         f"absorbed: {inner.get('algorithm', 'none')}; step halving when the deviance rises "
-        f"({g.get('halving', 'global')})",
+        f"({g.get('halving', 'global')})"
+        + (f"; fit from {g['cells']['cells']:,} cells of {g['cells']['rows']:,} rows (one row a distinct value of "
+           "the FEs, cluster and regressors, with its rows' prior weight and mean outcome)" if g.get("cells") else ""),
         iterative=True,
         tolerance=g["tol"],
         max_iterations=g.get("maxiter"),
@@ -1153,7 +1155,9 @@ def _glm_overlay(record: dict, r, ext: dict) -> None:
     record["structures"]["numerics"] = {k_: v for k_, v in num.items() if v is not None}
 
     sp = record["specification"]
-    sp["weights"] = None
+    # fit_glm(weights=): prior weights (fixest's weights =); else the IRLS working weights, not the GLM's
+    pw = (r.options or {}).get("weights")
+    sp["weights"] = {"variable": pw, "type": "analytic"} if pw else None
     sp["offset"] = None
     dropped = sp["sample"].setdefault("dropped", {})
     if n_sep:  # the weighted fits see separated rows as missing (their working columns are null)

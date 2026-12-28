@@ -17,7 +17,8 @@ Worker memory scales with shard size, not total N.
 When the data compress (many rows per combination of every FE and the
 cluster), `fit(..., cells=True)` instead fits exactly from per-cell sums in
 one pass (10.3M DB1B rows in 329,000 cells: 9.8 s against 27 s): OLS and IV, with iid and
-one- or two-way CRV1 SEs.
+one- or two-way CRV1 SEs, and HC1 when the regressors are constant within the cells.
+`fit_glm(..., cells=True)` collapses rows with the same FEs, cluster and regressors instead.
 
 **Choosing the partition key.** Pick the key the most FEs are nested in.
 Unit × time: partition by unit (unit FE local, time as dummies). With

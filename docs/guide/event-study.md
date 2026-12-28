@@ -136,7 +136,7 @@ dummies in `extensions.dfeols.eventstudy`.
 
 - Cohort and period must be whole numbers. fixest's `bin`, `bin.c`, `bin.p` and `bin.rel` are
   not there; `eventstudy(window=)` bins the ends.
-- No IV part, and not with `cells=True`.
+- No IV part.
 - Not in sessions yet.
 
 ## Validation

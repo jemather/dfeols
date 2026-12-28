@@ -175,6 +175,11 @@ class Plan:
     # starts each shard's local demeaning from the previous iteration's solution and saves
     # its own for the next (_warm_start / _warm_save)
     glm_warm: tuple[str, str] | None = None
+    # fit_glm(cells=True): the cell data's columns {"n": rows in the cell, "w": its prior
+    # weight, "y": its mean outcome, "s2", "s1", "p2": sums of pw^2 y^2, pw^2 y and pw^2}, read with
+    # the rows. N counts rows (round 1's n_count), and round 2's hetero meat is the rows'
+    # (_cells_hetero), as if each cell were its rows
+    cells_glm: dict | None = None
     # fit(subset=...): a row condition on raw columns (expr.condition), applied before
     # listwise deletion; its columns are read only for it
     subset: str | None = None
@@ -317,6 +322,8 @@ def _load(
     if plan.weights:
         cols.add(plan.weights)
     cols.update(plan.row_key_cols)
+    if plan.cells_glm:
+        cols.update(plan.cells_glm.values())
     raw = set()
     if created:
         from .expr import columns as _expr_columns
@@ -1086,6 +1093,8 @@ def _round1(plan: Plan, shard_id: int, files: list[str], write_cache: bool):
         "global_present": gpresent,
         "converged": converged,
     }
+    if plan.cells_glm:  # the rows the cells stand for
+        out["n_count"] = int(df[plan.cells_glm["n"]].sum()) if n else 0
     chk = T.pop("_check", None)
     nfe = len(local_codes)
     # fereg's accuracy check of this shard's demeaning (demean.accuracy_check): the worst
@@ -1416,6 +1425,11 @@ def shard_cells(plan: Plan, shard_id: int, files: list[str]) -> dict:
         for j in range(p)
     ]
     pairs = [(i, j) for i in range(p) for j in range(i, p)]
+    # HC1 (cells.meats): the same deviations' sums with weight w^2, sum w^2 d and sum w^2 d d'
+    hc = "hetero" in plan.vcov_types
+    w2 = pl.col("w") * pl.col("w")
+    hc_aggs = [*[(w2 * pl.col(f"d{j}")).sum().alias(f"q{j}") for j in range(p)],
+               *[(w2 * pl.col(f"d{i}") * pl.col(f"d{j}")).sum().alias(f"e{i}_{j}") for i, j in pairs]] if hc else []  # fmt: skip
     cells = (
         frame.lazy()
         .with_columns(dev)
@@ -1426,6 +1440,7 @@ def shard_cells(plan: Plan, shard_id: int, files: list[str]) -> dict:
             (pl.col("w") * pl.col("w")).sum().alias("W2"),
             *[((pl.col(f"z{j}") * pl.col("w")).sum() / pl.col("w").sum()).alias(f"m{j}") for j in range(p)],
             *[(pl.col("w") * pl.col(f"d{i}") * pl.col(f"d{j}")).sum().alias(f"c{i}_{j}") for i, j in pairs],
+            *hc_aggs,
         )
         .collect()
     )
@@ -1441,6 +1456,8 @@ def shard_cells(plan: Plan, shard_id: int, files: list[str]) -> dict:
         "W2": cells["W2"].to_numpy(),
         "m": cells.select([f"m{j}" for j in range(p)]).to_numpy(),
         "c": cells.select([f"c{i}_{j}" for i, j in pairs]).to_numpy(),
+        **({"q1": cells.select([f"q{j}" for j in range(p)]).to_numpy(),
+            "q2": cells.select([f"e{i}_{j}" for i, j in pairs]).to_numpy()} if hc else {}),  # fmt: skip
         "timing": {"read": 0.0, "total": time.perf_counter() - t0, "maxrss_gb": _maxrss_gb()},
     }
 
@@ -1455,8 +1472,11 @@ def _apply(T: np.ndarray, H) -> np.ndarray:
     return T[:, H]
 
 
-def _meat(plan: Plan, X: np.ndarray, E: np.ndarray, w: np.ndarray, cl, out: dict, prefix: str = "") -> None:
-    """RSS and the meats of the equations in E's columns, with score regressors X (n x k)."""
+def _meat(
+    plan: Plan, X: np.ndarray, E: np.ndarray, w: np.ndarray, cl, out: dict, prefix: str = "", hw=None
+) -> None:
+    """RSS and the meats of the equations in E's columns, with score regressors X (n x k).
+    `hw` (fit_glm cells): each cell's hetero score size, in place of |w e| (one equation)."""
     m = E.shape[1]
     out[prefix + "rss"] = np.einsum("ij,ij,i->j", E, E, w)
     k = X.shape[1]
@@ -1504,7 +1524,11 @@ def _meat(plan: Plan, X: np.ndarray, E: np.ndarray, w: np.ndarray, cl, out: dict
         for j in range(m):
             s = Xb * (wb * E[idx, j])[:, None]
             if hetero:
-                meat_h[j] += s.T @ s
+                if hw is not None:
+                    sh = Xb * hw[idx][:, None]
+                    meat_h[j] += sh.T @ sh
+                else:
+                    meat_h[j] += s.T @ s
             if crv:
                 sg = np.add.reduceat(s, starts[c0:c1] - i0, axis=0)
                 if local:
@@ -1604,6 +1628,32 @@ def _write_prediction(plan: Plan, shard_id: int, files: list[str], lin: dict, E:
     pl.DataFrame(cols).write_parquet(tmp)
     os.replace(tmp, path)
     return n
+
+
+def _cells_hetero(plan: Plan, shard_id: int, files: list[str], w: np.ndarray, e: np.ndarray) -> np.ndarray:
+    """fit_glm(cells=True), HC1: each cell's score size sqrt(sum_i (w_i e_i)^2) over its rows.
+    A row's IRLS score is w_i e_i = pw_i (a y_i + b), with a = mu'/V at the step's eta and b
+    the same for every row of the cell, so the sum is a^2 S2 + 2 a b S1 + b^2 P2 (S2, S1, P2:
+    the cell's sums of pw^2 y^2, pw^2 y, pw^2), and b comes from the cell's own w e = P (a ybar
+    + b) (P its prior weight, ybar its weighted mean outcome)."""
+    from . import glm as _glm
+
+    g, c = plan.glm, plan.cells_glm
+    df = _prepare(plan, shard_id, files)[0]
+    if df.height != len(w):
+        raise RuntimeError(f"cells hetero: shard {shard_id} has {df.height} rows, round 2 had {len(w)}")
+    if not len(w):
+        return np.zeros(0)
+    eta = pl.read_parquet(sidecar_path(plan.sidecar_dir, shard_id), columns=[_glm.ETA])[_glm.ETA]
+    eta = eta.to_numpy().astype(np.float64)[df["__row"].to_numpy()]
+    fam = _glm.FAMILIES[g["family"]]
+    eta = np.clip(eta, *fam.eta_bounds)
+    a = fam.mu_eta(eta) / fam.variance(fam.linkinv(eta))
+    f64 = lambda k: df[c[k]].to_numpy().astype(np.float64)
+    P, ybar = f64("w"), f64("y")
+    b = w * e / P - a * ybar
+    q = a * a * f64("s2") + 2.0 * a * b * f64("s1") + b * b * f64("p2")
+    return np.sqrt(np.maximum(q, 0.0))
 
 
 def _write_glm_step(plan: Plan, shard_id: int, df, n0: int, eta: np.ndarray, xb: np.ndarray) -> int:
@@ -1763,14 +1813,17 @@ def shard_round2(plan: Plan, shard_id: int, files: list[str], lin: dict) -> dict
             t_p = time.perf_counter()
             out["predicted"] = _write_prediction(plan, shard_id, files, g, E)
             T["predict"] = time.perf_counter() - t_p
+        hw = None
+        if prefix == "" and plan.cells_glm and "hetero" in plan.vcov_types:
+            hw = _cells_hetero(plan, shard_id, files, w, E[:, 0])
         if plan.cluster2 is None or "CRV1" not in plan.vcov_types:  # no CRV1: no cluster sums
-            _meat(plan, X, E, w, cl if plan.cluster2 is None else cl[:, 0], out, prefix)
+            _meat(plan, X, E, w, cl if plan.cluster2 is None else cl[:, 0], out, prefix, hw)
             continue
         # two-way (Cameron, Gelbach and Miller): the meats of a, b and the intersection a&b
         # (codes a * levels_b + b, nested in the partition if either is), combined on the
         # coordinator as V_a + V_b - V_ab
         a, b = cl[:, 0], cl[:, 1]
-        _meat(plan, X, E, w, a, out, prefix)
+        _meat(plan, X, E, w, a, out, prefix, hw)
         crv_only = ("CRV1",)
         nb = SimpleNamespace(vcov_types=crv_only, cluster=plan.cluster2, cluster_local=plan.cluster2_local)
         _meat(nb, X, E, w, b, out, prefix + "c1_")
