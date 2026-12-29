@@ -63,7 +63,10 @@ def line(worker, seen: dict, loop_ago: float | None, top: int = 0) -> str:
         slow = getattr(worker.data, "slow", None)
         n_slow = len(slow) if slow is not None else 0
         in_mem = list((fast if fast is not None else worker.data).keys())
-        nb = sum(int(st.nbytes.get(k, 0) or 0) for k in in_mem)
+        # WorkerState.nbytes is one total (an int); a result's size is on its TaskState. Read
+        # as a dict it raised whenever the worker held anything, and the except below dropped
+        # this part from the line (Kilts 37319504: missing from 98% of the lines)
+        nb = sum(int(getattr(st.tasks.get(k), "nbytes", 0) or 0) for k in in_mem)
         parts.append(f"dask holds {_gb(nb)} GB in {len(in_mem)} results, {n_slow} spilled")
     except Exception:
         pass
