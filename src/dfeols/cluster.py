@@ -268,6 +268,17 @@ def _env_lines(p: Profile, cores: int, memory: str | None = None, worker: bool =
     # which on OSCER was 95% of a worker's .err (cellxgene H:L2, 36372921: 6521 messages, 26
     # over 30 s). Report only stalls long enough to matter; a profile's env can lower it.
     lines.append("export DASK_DISTRIBUTED__ADMIN__TICK__LIMIT=30s")
+    if worker:
+        # No spilling of results to disk. Dask spills past 70% of a worker's memory (and to
+        # 60% of it), pickling each result and writing it on the worker's event loop, with a
+        # gc.collect(): a shard's round-1 result is GBs, and dfeols sizes tasks to Dask's
+        # pause point (80%), so a 32 GB worker past 22.4 GB spilled during or after every
+        # large task. Kilts 37315824 (32 GB): event loop unresponsive p50 65 s, max 487 s,
+        # heartbeats missed, 157 workers closed by their nanny. Results are fetched as soon
+        # as they are done; a worker short of memory pauses instead (and a profile's env
+        # can turn spilling back on)
+        lines += ["export DASK_DISTRIBUTED__WORKER__MEMORY__TARGET=False",
+                  "export DASK_DISTRIBUTED__WORKER__MEMORY__SPILL=False"]
     lines += [f"export {k}={shlex.quote(str(v))}" for k, v in p.env.items()]
     return lines
 

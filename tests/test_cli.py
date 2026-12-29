@@ -175,3 +175,33 @@ def test_job_output_path_has_the_job_id():
     assert job_output_path(out, "Submitted batch job 36587807") == "/s/jobs/dfeols-36587807.out"
     assert job_output_path(out, "sbatch: warning: x\nSubmitted batch job 12\n") == "/s/jobs/dfeols-12.out"
     assert job_output_path(out, "") == "/s/jobs/dfeols-<jobid>.out"
+
+
+def test_worker_env_turns_off_dask_spilling(tmp_path):
+    """Dask spills results past 70% of a worker's memory on the worker's event loop; GB-sized
+    round-1 results so spilled stalled 32 GB workers for minutes (Kilts 37315824). Workers get
+    spilling off, the coordinator's job is left alone, and a profile's env still wins."""
+    import subprocess
+
+    from dfeols.cluster import _env_lines
+    from dfeols.site import Profile
+
+    def prof(env):
+        return Profile(name="t", scheduler="slurm", queue=None, account=None, project=None,
+                       scratch=str(tmp_path), prologue=[], interface=None, extra_directives=[],
+                       env=env, worker={}, coordinator={})
+
+    off = ["export DASK_DISTRIBUTED__WORKER__MEMORY__TARGET=False",
+           "export DASK_DISTRIBUTED__WORKER__MEMORY__SPILL=False"]
+    w = _env_lines(prof({}), 1, "32GB", worker=True)
+    assert all(x in w for x in off)
+    assert not any("MEMORY__SPILL" in x for x in _env_lines(prof({}), 1, "32GB"))
+    script = "\n".join(w + ["python -c \"import dask, distributed; "
+                            "print(dask.config.get('distributed.worker.memory.spill'), "
+                            "dask.config.get('distributed.worker.memory.target'))\""])
+    import sys
+    script = script.replace("python -c", f"{sys.executable} -c")
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+    assert out.stdout.split() == ["False", "False"]
+    back = _env_lines(prof({"DASK_DISTRIBUTED__WORKER__MEMORY__SPILL": "0.7"}), 1, "32GB", worker=True)
+    assert back.index("export DASK_DISTRIBUTED__WORKER__MEMORY__SPILL=0.7") > back.index(off[1])
