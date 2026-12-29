@@ -1161,6 +1161,124 @@ def pcg(
     return X, it, float(rel.max())
 
 
+# block_pcg: a new direction whose part outside the others is below this share of the largest
+# is left out of the step's block (pivoted QR on unit-norm columns)
+BLOCK_RANK_TOL = 1e-10
+# and eigenvalues of the block's p'Ap below this share of its largest count as zero
+BLOCK_PINV_TOL = 1e-12
+
+
+def _orthonormal(V: np.ndarray, rank_tol: float = BLOCK_RANK_TOL) -> np.ndarray:
+    """An orthonormal basis of V's columns, without the directions that are (numerically) in
+    the span of the others: Q of a column-pivoted QR, cut where |R_ii| falls below rank_tol of
+    |R_00|. Columns are scaled to unit norm first, so a small column is kept for its direction."""
+    import scipy.linalg as sl
+
+    if V.shape[1] == 0:
+        return V
+    nrm = np.linalg.norm(V, axis=0)
+    keep = nrm > 0
+    if not keep.any():
+        return V[:, :0]
+    V = V[:, keep] / nrm[keep]
+    Q, Rq, _ = sl.qr(V, mode="economic", pivoting=True, overwrite_a=True, check_finite=False)
+    d = np.abs(np.diag(Rq))
+    rank = int((d > rank_tol * d[0]).sum()) if d[0] > 0 else 0
+    return np.ascontiguousarray(Q[:, :rank])
+
+
+def block_pcg(
+    matvec,
+    R: np.ndarray,
+    precond,
+    act: np.ndarray,
+    tol: float,
+    maxiter: int,
+    on_step=None,
+    state: dict | None = None,
+    on_state=None,
+    scale: np.ndarray | None = None,
+    stall_steps: int = 0,
+    measure=None,
+):
+    """Preconditioned block CG for A X = R: pcg's problem, stopping rule and return values, but
+    the columns share one search space. Each step applies A once to a block of directions (one
+    pass, as pcg) and every unconverged column takes its best step in the whole block, not only
+    along its own direction. The directions a slowly converging column builds are then used by
+    all the others, which matters when a few directions of A are slow for many columns (Kilts
+    2017-2019, 171 columns, Jacobi: 40+ steps column by column).
+
+    The block: the preconditioned residuals of the unconverged columns, made A-conjugate to
+    the previous block and orthonormal (_orthonormal), without the directions that add nothing
+    new, so it is at most as wide as the unconverged columns and narrows as they converge:
+    `matvec` must take a block of any width up to R's. A converged column is frozen, as in pcg
+    (its iterate and residual no longer change, and its residual makes no new directions): the
+    recurrence stays valid because later residuals are still orthogonal to every earlier block.
+
+    The small systems (p'Ap, at most c x c) are solved through their eigenvalues, those below
+    BLOCK_PINV_TOL of the largest counted as zero: A is singular, and a direction along its
+    null space has p'Ap = 0.
+
+    `state` / `on_state`: as pcg, with p the next step's block (its width varies) and rz unused
+    (empty). A state written by pcg is not one of these: Checkpoint's method keeps them apart."""
+    P, c = R.shape
+    r0 = R * act[:, None]
+    bnorm = np.linalg.norm(r0, axis=0)
+    bnorm[bnorm == 0] = 1.0
+    if scale is not None:
+        bnorm = np.maximum(bnorm, ROUND_REL / tol * np.asarray(scale, float))
+
+    def _rel(r):
+        return measure(r) if measure is not None else np.linalg.norm(r, axis=0) / bnorm
+
+    if state is not None:
+        X, r, p, it = state["X"].copy(), state["r"].copy(), state["p"].copy(), int(state["it"])
+        rel = _rel(r)
+        done = rel <= tol
+    else:
+        X = np.zeros((P, c))
+        r = r0
+        it = 0
+        rel = _rel(r)
+        done = rel <= tol
+        p = _orthonormal(precond(r[:, ~done])) if not done.all() else np.zeros((P, 0))
+    best, best_it = float(rel.max()), it
+    while rel.max() > tol:
+        if it >= maxiter or (stall_steps and it - best_it >= stall_steps) or p.shape[1] == 0:
+            return X, it, float(rel.max())
+        it += 1
+        Ap = matvec(p)
+        W = p.T @ Ap
+        W = 0.5 * (W + W.T)
+        lam, V = np.linalg.eigh(W)
+        ok = lam > BLOCK_PINV_TOL * max(float(lam.max(initial=0.0)), 0.0)
+        Vk = V[:, ok] / lam[ok]  # W^+ = Vk V[:, ok]'
+        live = np.flatnonzero(~done)
+        al = Vk @ (V[:, ok].T @ (p.T @ r[:, live]))
+        X[:, live] += p @ al
+        r[:, live] -= Ap @ al
+        del al
+        rel = _rel(r)
+        done |= rel <= tol
+        if done.all():
+            p = np.zeros((P, 0))
+        else:
+            z = precond(r[:, ~done])
+            zn = np.linalg.norm(z, axis=0)
+            z /= np.where(zn > 0, zn, 1.0)
+            z -= p @ (Vk @ (V[:, ok].T @ (Ap.T @ z)))  # A-conjugate to this step's block
+            p = _orthonormal(z)
+            del z
+        del Ap
+        if rel.max() < best:
+            best, best_it = float(rel.max()), it
+        if on_state is not None:
+            on_state({"X": X, "r": r, "p": p, "rz": np.zeros(0), "it": it})
+        if on_step is not None:
+            on_step(it, rel)
+    return X, it, float(rel.max())
+
+
 # in Checkpoint's digest: a checkpoint resumes only under the pcg and preconditioners that wrote
 # it (GTEx g1 resumed pre-be311ff state under be311ff's pcg and stalled). Bump it whenever what
 # CG's state means changes

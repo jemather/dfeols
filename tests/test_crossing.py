@@ -692,3 +692,159 @@ def test_pcg_keep_best_returns_best_iterate():
     true1, rel1, best1, _ = run(True)
     assert last0 > 5 * best0 and true0 > 5 * best0  # without it: the drifted last iterate
     assert rel1 == pytest.approx(best1) and true1 == pytest.approx(best1, rel=1e-6)
+
+
+def _slow_gram(seed: int = 0):
+    """A = D'W Q D for one crossing FE with a few slow directions under Jacobi: groups of levels
+    that only a handful of rows connect (as stores open for part of a panel do)."""
+    rng = np.random.default_rng(seed)
+    levels, blocks = 240, 6
+    f = np.concatenate([rng.integers(b * 40, (b + 1) * 40, 600) for b in range(blocks)]
+                       + [rng.integers(0, levels, 12)])
+    g = np.concatenate([b * 30 + rng.integers(0, 30, 600) for b in range(blocks)]
+                       + [rng.integers(0, blocks * 30, 12)])
+    rows = len(f)
+    D = np.zeros((rows, levels))
+    D[np.arange(rows), f] = 1
+    L = np.zeros((rows, blocks * 30))
+    L[np.arange(rows), g] = 1
+    Q = np.eye(rows) - L @ np.linalg.pinv(L)
+    return D.T @ Q @ D
+
+
+def test_block_pcg_matches_pcg_in_fewer_steps():
+    # the same system and stopping rule: the same solution where it is used (through A), with
+    # columns of very different sizes, one a multiple of another and one empty
+    A = _slow_gram()
+    P = len(A)
+    rng = np.random.default_rng(1)
+    G = rng.standard_normal((P, 12)) * 10.0 ** rng.uniform(-4, 4, 12)
+    G[:, 1] = 2 * G[:, 0]
+    R = A @ G
+    R[:, 2] = 0
+    d = A.diagonal()
+    act = d > 1e-12 * d.max()
+    M = cx.make_precond("jacobi", d, np.array([0, P]))
+    widths = []
+
+    def mv(p):
+        widths.append(p.shape[1])
+        return A @ p
+
+    X0, it0, rel0 = cx.pcg(lambda p: A @ p, R, M, act, 1e-10, 2000)
+    X1, it1, rel1 = cx.block_pcg(mv, R, M, act, 1e-10, 2000)
+    assert rel0 <= 1e-10 and rel1 <= 1e-10
+    assert it1 < 0.7 * it0, (it0, it1)
+    bn = np.linalg.norm(R, axis=0)
+    bn[bn == 0] = 1.0
+    assert (np.linalg.norm(A @ X1 - R, axis=0) / bn).max() <= 2e-10  # the true residual, not the recurrence's
+    assert (np.linalg.norm(A @ (X1 - X0), axis=0) / bn).max() <= 3e-10
+    np.testing.assert_array_equal(X1[:, 2], 0.0)  # an empty column stays empty
+    assert widths[0] == 10  # 12 columns less the multiple and the empty one
+    assert max(widths) <= 10 and widths[-1] <= widths[0]  # never wider; narrows as columns converge
+
+
+def test_block_pcg_freezes_converged_columns():
+    # a column that converges early keeps the iterate it converged with (as pcg): the others'
+    # later steps don't move it
+    A = _slow_gram(3)
+    P = len(A)
+    d = A.diagonal()
+    act = d > 1e-12 * d.max()
+    M = cx.make_precond("jacobi", d, np.array([0, P]))
+    rng = np.random.default_rng(5)
+    R = A @ rng.standard_normal((P, 5))
+    snaps = {}
+
+    def on_step(it, rel):
+        for j in np.flatnonzero(rel <= 1e-9):
+            snaps.setdefault(int(j), it)
+
+    states = {}
+    X, it, rel = cx.block_pcg(lambda p: A @ p, R, M, act, 1e-9, 2000, on_step=on_step,
+                              on_state=lambda s: states.__setitem__(s["it"], s["X"].copy()))
+    assert rel <= 1e-9 and len(snaps) == 5
+    first = min(snaps, key=snaps.get)
+    assert snaps[first] < it  # one column was done before the last step
+    np.testing.assert_array_equal(states[snaps[first]][:, first], X[:, first])
+
+
+def test_block_pcg_resumes_from_a_checkpoint(tmp_path):
+    A = _slow_gram(2)
+    P = len(A)
+    R = A @ np.random.default_rng(2).standard_normal((P, 6))
+    d = A.diagonal()
+    act = d > 1e-12 * d.max()
+    M = cx.make_precond("jacobi", d, np.array([0, P]))
+    X0, it0, _ = cx.block_pcg(lambda p: A @ p, R, M, act, 1e-10, 500)
+    ck = cx.Checkpoint(tmp_path / "cg.npz", R, 1e-10, "jacobi+block")
+    X, it, rel = cx.block_pcg(lambda p: A @ p, R, M, act, 1e-10, 4, on_state=ck.save)
+    assert it == 4 and rel > 1e-10
+    state = ck.load()
+    assert int(state["it"]) == 4
+    X1, it1, _ = cx.block_pcg(lambda p: A @ p, R, M, act, 1e-10, 500, state=state)
+    assert it1 == it0
+    np.testing.assert_array_equal(X1, X0)  # the same steps, bit for bit
+    # pcg's checkpoints and block_pcg's don't mix: the method is in the digest
+    assert cx.Checkpoint(tmp_path / "cg.npz", R, 1e-10, "jacobi").load() is None
+
+
+def test_block_pcg_stops_at_the_rounding_level_and_on_a_stall():
+    A = _slow_gram(4)
+    P = len(A)
+    d = A.diagonal()
+    act = d > 1e-12 * d.max()
+    M = cx.make_precond("jacobi", d, np.array([0, P]))
+    R = A @ np.random.default_rng(6).standard_normal((P, 3))
+    # a column whose R is noise at the rounding level of its scale counts as converged at once
+    R[:, 1] *= 1e-16
+    scale = np.array([0.0, 1.0, 0.0]) * np.abs(R[:, 0]).max() * 1e3
+    X, it, rel = cx.block_pcg(lambda p: A @ p, R, M, act, 1e-8, 500, scale=scale)
+    assert rel <= 1e-8
+    np.testing.assert_array_equal(X[:, 1], 0.0)
+    # an unreachable tolerance: stops when no new low in stall_steps, well before maxiter
+    X, it, rel = cx.block_pcg(lambda p: A @ p, R, M, act, 1e-30, 5000, stall_steps=20)
+    assert it < 5000 and rel > 1e-30
+
+
+@pytest.mark.parametrize("dask", [False, True])
+def test_fit_with_block_cg_matches_the_default(tmp_path, monkeypatch, caplog, dask):
+    # DFEOLS_BLOCK_CG with a pass per step: the same coefficients and standard errors, no more
+    # steps, through the serial executor and through Dask's combine trees (narrower blocks)
+    import logging
+    import sys
+    from pathlib import Path
+
+    import polars as pl
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    import dfeols
+    from simdata import sim_panel
+
+    d = sim_panel().with_columns(cw=(pl.col("id_f") % 100) * 100 + pl.col("week"))
+    ds = dfeols.prep(d, shard_dir=tmp_path / "s", partition="id_a", fixed_effects=["spell", "cw"],
+                     clusters=["id_a"], target_rows=3000)
+    f = "eng + feat ~ posts | spell + cw"  # two outcomes and a regressor: three columns in CG
+    kw = dict(crossing_fe="iterate", level_space_gb=0, iter_tol=1e-11, log_every=1e9, cluster="id_a")
+
+    def run(wd):
+        if not dask:
+            return dfeols.fit(ds, f, workdir=str(tmp_path / wd), **kw)
+        distributed = pytest.importorskip("distributed")
+        from dfeols.executors import DaskExecutor
+
+        with distributed.LocalCluster(n_workers=2, threads_per_worker=1, dashboard_address=None) as lc, \
+                distributed.Client(lc) as c:
+            ex = DaskExecutor(c, max_workers=2, tick=0.1)
+            return dfeols.fit(ds, f, executor=ex, workdir=str(tmp_path / wd), **kw)
+
+    monkeypatch.delenv("DFEOLS_BLOCK_CG", raising=False)
+    base = run("a")
+    monkeypatch.setenv("DFEOLS_BLOCK_CG", "1")
+    with caplog.at_level(logging.INFO, logger="dfeols"):
+        blk = run("b")
+    assert any("block CG" in r.getMessage() for r in caplog.records)
+    np.testing.assert_allclose(np.asarray(blk.coef()), np.asarray(base.coef()), rtol=1e-8, atol=1e-10)
+    np.testing.assert_allclose(np.asarray(blk.vcov()), np.asarray(base.vcov()), rtol=1e-6, atol=1e-12)
+    assert blk.N == base.N
+    assert blk.options["crossing_cg"]["steps"] <= base.options["crossing_cg"]["steps"]

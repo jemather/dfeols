@@ -1375,7 +1375,7 @@ def _crossing_cg(
         log.debug("each CG step's sums in %d trees of level ranges", n_trees)
 
     def matvec_pass(p):
-        Ap = np.zeros((P, c))
+        Ap = np.zeros((P, p.shape[1]))  # block CG's blocks narrow as columns converge
 
         def on(tid, res, Ap=Ap):
             Ap[res["idx"]] += res["S"]
@@ -1442,8 +1442,16 @@ def _crossing_cg(
     # a pass per step can take hours: its state is kept after each step, and a rerun of the
     # same solve (same right-hand side, tolerance, preconditioner) resumes from it
     ck = state = None
+    # DFEOLS_BLOCK_CG: with a pass per step, the columns share one search space
+    # (crossing.block_pcg). Off by default while it is measured (Kilts, 2026-12-29); its
+    # checkpoints are its own
+    block = bool(os.environ.get("DFEOLS_BLOCK_CG")) and not level and c > 1
+    if block:
+        log.info("crossing-FE CG: block CG, the %d columns share their search directions "
+                 "(DFEOLS_BLOCK_CG)", c)
     if not level and getattr(plan, "cg_checkpoint", None):
-        ck = cx.Checkpoint(plan.cg_checkpoint, R, tol, method, every_s=CG_CHECKPOINT_EVERY_S)
+        ck = cx.Checkpoint(plan.cg_checkpoint, R, tol, method + ("+block" if block else ""),
+                           every_s=CG_CHECKPOINT_EVERY_S)
         hist_path = Path(ck.path).with_suffix(".hist.json")
         state = ck.load()
         if state is not None:
@@ -1482,7 +1490,7 @@ def _crossing_cg(
             state = t_state  # the winner's trial steps are kept
             hist.append(trial[method]["residual"])
     scale = _cg_scale(acc, diag, act, c)
-    X, it, rel = cx.pcg(
+    X, it, rel = (cx.block_pcg if block else cx.pcg)(
         mv,
         R,
         M,

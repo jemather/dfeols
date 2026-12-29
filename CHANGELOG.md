@@ -9,6 +9,21 @@ break the API).
 
 ### Added
 
+- Block CG for the crossing-FE solve with a pass per step, behind `DFEOLS_BLOCK_CG=1` (off by
+  default while it is measured): `crossing.block_pcg` solves all columns (regressors and
+  outcomes) in one shared search space, where `crossing.pcg` runs one CG per column in
+  lockstep. A step is still one pass; every unconverged column takes its best step in the whole
+  block of directions, so the directions one slow column builds serve the others. Same
+  stopping rule, frozen converged columns and checkpoint/resume as before (its checkpoints
+  are its own: the method in the digest gains `+block`). The block holds only directions that
+  add something (pivoted QR on unit columns), so it is at most as wide as the unconverged
+  columns and narrows as they converge, which also shortens the step's tasks. Kilts
+  (three-way panel, 171 columns, Jacobi the only preconditioner): one year took 8 steps, three
+  years 40+. On synthetic panels of that structure with stores present for part of the span,
+  Jacobi's 53-91 steps fall to 21-24 with 17 columns and 13-14 with 60; on a thin-assortment
+  panel 28 to 22 and 19. The gain depends on the columns outnumbering A's slow directions, so
+  it is not known for the full panel. Not used in level space (its steps are cheap).
+
 - `fit_glm` writes `glm_path.json` in its workdir after every iteration (atomically): the
   deviance and its change, the full step's deviance, b and how far it moved (on every step,
   shortened ones too), the step halvings, and with block halving which blocks were shortened:
