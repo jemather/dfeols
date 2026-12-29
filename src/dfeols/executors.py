@@ -1240,6 +1240,12 @@ class DaskExecutor:
         targs = {tid: args for tid, _rows, args in ordered}
         pos = {tid: i for i, (tid, _r, _a) in enumerate(ordered)}
         fworker: dict = {}  # future -> the worker the feeder gave it to
+        # finished, its result not yet fetched -> its worker. Its slot frees only once the
+        # coordinator has the result: freed at finish, the worker ran its next task beside
+        # results still waiting for a fetch (Kilts 37319504: round-1 results of GBs piled up
+        # while the coordinator took ~1 shard/s, 32 GB workers held ~14 GB of them, paused,
+        # then passed 95% and lost them; 818 restarts in 7.5 h)
+        unfetched: dict = {}
         key_to_tid: dict = {}
         pending: set = set()
         # copies of late tasks (_Feeder.stragglers): each attempt is (task, part) by its result
@@ -1316,6 +1322,8 @@ class DaskExecutor:
             if f in fworker:  # its worker's slot is free; its pace: as slow as it was
                 feeder.done(fworker.pop(f), tid)
                 feeder.observe(tid, time.monotonic() - handed[tid])
+            if f in unfetched:
+                feeder.done(unfetched.pop(f), tid)
             if f in copy_w:
                 busy[copy_w.pop(f)] -= 1
             for x in (f, *parts, m):
@@ -1488,17 +1496,21 @@ class DaskExecutor:
                         exc = f.exception()
                         raise RuntimeError(f"shard {tid} failed in {stage}: {exc!r}") from exc
                     settle(f)
-                    if f in fworker:  # its worker has room again
-                        feeder.done(fworker.pop(f), tid)
+                    if f in fworker:  # its worker has room again once its result is fetched
+                        unfetched[f] = fworker.pop(f)
                     if f in copy_w:
                         busy[copy_w.pop(f)] -= 1
                     fetcher.submit(fetch_one, f, tid)
                 if feeder is not None and done:
                     for tid, w in feeder.fill():
                         submit(tid, w)
+                freed = False
                 for f, tid, res, fetch_s, err in fetched:
                     if err is not None:
                         raise err
+                    if f in unfetched:  # the result is here: its worker's slot is free
+                        feeder.done(unfetched.pop(f), tid)
+                        freed = True
                     if f not in pending:
                         continue
                     if affinity and isinstance(res, dict) and "_worker" in res:
@@ -1526,6 +1538,9 @@ class DaskExecutor:
                     beat["n_done"] += 1
                     if not pending:
                         last_task = time.perf_counter()
+                if freed and feeder is not None:
+                    for tid, w in feeder.fill():
+                        submit(tid, w)
                 if time.monotonic() - t_status >= self.tick_s:  # scheduler queries: once a tick
                     t_status = time.monotonic()
                     if feeder is not None:  # workers that joined or left
