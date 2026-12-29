@@ -279,6 +279,8 @@ def _env_lines(p: Profile, cores: int, memory: str | None = None, worker: bool =
         # can turn spilling back on)
         lines += ["export DASK_DISTRIBUTED__WORKER__MEMORY__TARGET=False",
                   "export DASK_DISTRIBUTED__WORKER__MEMORY__SPILL=False"]
+        # a line of the worker's memory every minute in its .err (dfeols.memlog)
+        lines.append("export DFEOLS_MEMORY_LOG_S=60")
     lines += [f"export {k}={shlex.quote(str(v))}" for k, v in p.env.items()]
     return lines
 

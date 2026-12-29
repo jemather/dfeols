@@ -823,6 +823,9 @@ class DaskExecutor:
         retire_at_pass: bool = False,
     ):
         self.client = client
+        from .memlog import register
+
+        register(client)  # workers say their memory in their own logs (DFEOLS_MEMORY_LOG_S)
         self.max_workers = max_workers
         self.worker_memory = worker_memory
         self.retire_at_pass = retire_at_pass
