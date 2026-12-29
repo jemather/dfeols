@@ -247,6 +247,37 @@ def _nbytes(a) -> int:
 _RECOMPUTING = ("released", "waiting", "queued", "processing", "no-worker")
 
 
+async def _remove_workers(addrs, reason, dask_scheduler=None):
+    """On the scheduler: remove these workers (closing them), so what they held is computed
+    again elsewhere (DaskExecutor._evict_holders)."""
+    out = []
+    for a in addrs:
+        if a in dask_scheduler.workers:
+            sid = f"dfeols-{reason}-{time.time()}"
+            out.append(await dask_scheduler.remove_worker(a, stimulus_id=sid, close=True))
+    return out
+
+
+def _stall_states(keys, dask_scheduler=None):
+    """On the scheduler: the states of these keys ({state: count}) and its workers' load:
+    how many run nothing, their status ({status: count}) and the most tasks one holds
+    processing (DaskExecutor's stall note)."""
+    states: dict = {}
+    for k in keys:
+        ts = dask_scheduler.tasks.get(k)
+        st = ts.state if ts is not None else "forgotten"
+        states[st] = states.get(st, 0) + 1
+    status: dict = {}
+    idle = most = 0
+    for ws in dask_scheduler.workers.values():
+        n = len(ws.processing)
+        idle += n == 0
+        most = max(most, n)
+        status[str(ws.status.name)] = status.get(str(ws.status.name), 0) + 1
+    return {"states": states, "idle": idle, "workers": len(dask_scheduler.workers), "status": status,
+            "most": most}
+
+
 _NOT_THERE = object()  # _fetch_alone: no worker holds the key, or none gave it
 
 
@@ -775,6 +806,10 @@ class DaskExecutor:
     GATHER_TIMEOUT_S = float(os.environ.get("DFEOLS_GATHER_TIMEOUT_S", "900"))
     EMPTY_READS = 1  # readings of no workers in a row the feeder disbelieves after one with some
     FETCH_CANCEL_RETRIES = 3  # a finished result whose fetch Dask cancelled is asked for again this often
+    # a result in memory on a worker that does not hand it over in GATHER_TIMEOUT_S: its holders
+    # are removed and it is computed again, at most this often for one fetch (_evict_holders)
+    FETCH_EVICTIONS = 2
+    STALL_NOTE_S = float(os.environ.get("DFEOLS_STALL_NOTE_S", "600"))  # no shard back this long: say why
     SUMS_NOTE_S = 600.0  # a pass still summing its parts this long after its last task says so
     STRANDED_S = 30.0  # how often a pass looks for tasks stranded in no-worker (_release_stranded)
 
@@ -852,14 +887,16 @@ class DaskExecutor:
         with its worker and being computed again (state waiting, queued, processing or
         no-worker) is waited for as long as that takes: H L3 36407900 stopped in cg13 when a
         node's 2 workers went and one rest, behind 2,276 lost shards run again, took over 900 s."""
-        cancelled = 0
+        cancelled = evicted = 0
         if getattr(f, "status", None) == "finished" and hasattr(self.client, "rpc"):
             try:
                 got = self.client.sync(_fetch_alone, self.client, f.key,
                                        callback_timeout=self.GATHER_TIMEOUT_S)
             except TimeoutError:
                 if self._key_state(f.key) not in _RECOMPUTING:
-                    self._unfetched(f, what)
+                    if not (evicted < self.FETCH_EVICTIONS and self._evict_holders(f, what)):
+                        self._unfetched(f, what)
+                    evicted += 1
                 got = _NOT_THERE
             except Exception as e:  # noqa: BLE001 (a worker gone mid-read: Dask's own fetch below)
                 log.debug("%s: reading its result from its worker failed (%r); asking Dask", what, e)
@@ -874,6 +911,9 @@ class DaskExecutor:
                 if state in _RECOMPUTING:
                     log.info("%s: its result was lost with its worker; still waiting while it is "
                              "computed again (%s)", what, state)
+                    continue
+                if state == "memory" and evicted < self.FETCH_EVICTIONS and self._evict_holders(f, what):
+                    evicted += 1
                     continue
             except UnboundLocalError as e:
                 # Dask's sync() returns this when the wait it runs on the event loop is cancelled
@@ -890,6 +930,27 @@ class DaskExecutor:
                                 what, state)
                     continue
             self._unfetched(f, what)
+
+    def _evict_holders(self, f, what: str) -> bool:
+        """f's result sits in memory on workers that do not hand it over (Kilts 37306740: one
+        crash-looping, and the fetch's timeout failed round 1 after 6 h): remove them, so Dask
+        computes it again from its task. What else they held is computed again too, as for a
+        lost worker; a part already summed is not, since nothing asks for it. False if there
+        is no holder to remove."""
+        try:
+            where = sorted(self.client.who_has([f]).get(f.key, ()))
+        except Exception:  # noqa: BLE001 (then the fetch gives up as before)
+            where = []
+        if not where:
+            return False
+        log.warning("%s: its result did not arrive from %s in %.0f s; removing that worker so "
+                    "the result is computed again", what, ", ".join(where), self.GATHER_TIMEOUT_S)
+        try:
+            self.client.run_on_scheduler(_remove_workers, where, "unfetched")
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: removing %s failed (%r)", what, ", ".join(where), e)
+            return False
+        return True
 
     def _unfetched(self, f, what: str):
         """Raise the error for a finished result that could not be fetched (_fetch)."""
@@ -1296,12 +1357,62 @@ class DaskExecutor:
 
         fetcher = ThreadPoolExecutor(max(1, self.fetch_threads), thread_name_prefix="dfeols-fetch")
 
+        beat = {"loop": time.monotonic(), "done": time.monotonic(), "fetching": 0, "n_done": 0}
+        beat_lock = threading.Lock()
+
         def fetch_one(f, tid):  # in a fetch thread; the result comes back through doneq
             t = time.perf_counter()
+            with beat_lock:
+                beat["fetching"] += 1
             try:
                 doneq.put((f, tid, self._fetch(f, f"shard {tid} in {stage}"), time.perf_counter() - t, None))
             except BaseException as e:  # raised on the coordinator's thread
                 doneq.put((f, tid, None, 0.0, e))
+            finally:
+                with beat_lock:
+                    beat["fetching"] -= 1
+
+        stop_watch = threading.Event()
+
+        def watch():  # a thread of its own: says what a pass with no shard back waits on, even
+            # when the coordinator's own loop is what is stuck (Kilts 37306740: 50 min, no shard
+            # back, the workers idle and silent, nothing in the log to say why)
+            next_s = self.STALL_NOTE_S
+            while not stop_watch.wait(min(60.0, self.STALL_NOTE_S)):
+                quiet = time.monotonic() - beat["done"]
+                if quiet < next_s:
+                    if quiet < self.STALL_NOTE_S:
+                        next_s = self.STALL_NOTE_S
+                    continue
+                next_s += self.STALL_NOTE_S
+                try:  # pending changes under it on the coordinator's thread: a copy, or none
+                    keys = [f.key for f in tuple(pending)]
+                except RuntimeError:
+                    keys = []
+                try:
+                    sch = self.client.run_on_scheduler(_stall_states, keys)
+                except Exception as e:  # noqa: BLE001
+                    sch = {"error": repr(e)}
+                fed = (f", {len(feeder)} to hand out, {len(fworker)} handed to workers"
+                       if feeder is not None else "")
+                if "error" in sch:
+                    s_txt = f"the scheduler could not be asked ({sch['error']})"
+                else:
+                    s_txt = (
+                        "its tasks " + ", ".join(f"{n} {k}" for k, n in sorted(sch["states"].items()))
+                        + f"; {sch['idle']} of {sch['workers']} workers running nothing, at most "
+                        f"{sch['most']} on one ("
+                        + ", ".join(f"{n} {k}" for k, n in sorted(sch["status"].items())) + ")"
+                    )
+                log.warning(
+                    "%s: no shard back for %.0f min (%d of %d in, %d submitted and not back%s, %d "
+                    "fetch(es) running; the coordinator's loop last ran %.0f s ago): %s",
+                    stage, quiet / 60, beat["n_done"], n, len(pending), fed, beat["fetching"],
+                    time.monotonic() - beat["loop"], s_txt,
+                )
+
+        watcher = threading.Thread(target=watch, name="dfeols-stall-watch", daemon=True)
+        watcher.start()
 
         last_live, empty_reads = dict(threads), 0  # the feeder's last believed workers (EMPTY_READS)
         moved = False  # a task's state now on another worker than before: prune after
@@ -1311,6 +1422,7 @@ class DaskExecutor:
         t_strand = time.monotonic()
         try:
             while pending or (feeder is not None and len(feeder)) or (pool and not pool.finished()):
+                beat["loop"] = time.monotonic()
                 if local_help and feeder is None and self.slots()[0] == 0:
                     running = self._running_keys()
                     cand = [
@@ -1329,6 +1441,8 @@ class DaskExecutor:
                         timing = res.get("timing", {})
                         progress.task_done(stage, tid, timing.get("total", 0.0), res.get("timing"))
                         progress.tick()
+                        beat["done"] = time.monotonic()
+                        beat["n_done"] += 1
                         continue
                 got = []
                 try:
@@ -1405,6 +1519,8 @@ class DaskExecutor:
                     diag.task(tid, res.get("timing"), fetch_s, t_end - t_on)
                     pending.discard(f)
                     f.release()
+                    beat["done"] = time.monotonic()
+                    beat["n_done"] += 1
                     if not pending:
                         last_task = time.perf_counter()
                 if time.monotonic() - t_status >= self.tick_s:  # scheduler queries: once a tick
@@ -1454,6 +1570,7 @@ class DaskExecutor:
                 progress.tick()
                 diag.tick(backlog)
         finally:
+            stop_watch.set()
             fetcher.shutdown(wait=False, cancel_futures=True)
         if affinity_prune is not None and moved:
             try:

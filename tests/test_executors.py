@@ -771,6 +771,7 @@ def test_a_stuck_fetch_does_not_cancel_the_others(monkeypatch):
         ex = DaskExecutor(c, max_workers=2)
         ex.GATHER_TIMEOUT_S = 2.0
         ex.FETCH_CANCEL_RETRIES = 0
+        ex.FETCH_EVICTIONS = 0  # the stuck worker stays (test_a_result_its_worker_will_not_hand_over...)
 
         def one(i):
             time.sleep(0.02 * i)
@@ -1729,3 +1730,94 @@ def _slow_task(i):
 
     time.sleep(0.05)
     return {"timing": {"total": 0.05}}
+
+
+def test_a_result_its_worker_will_not_hand_over_is_computed_again(monkeypatch, caplog):
+    """Kilts 37306740: a result in memory on a crash-looping worker did not arrive in the
+    fetch limit, and the pass failed after 6 h. Its holder is removed and Dask computes it
+    again; the fetch then gets it."""
+    import asyncio
+
+    distributed = pytest.importorskip("distributed")
+    import distributed.worker as dw
+
+    with (
+        caplog.at_level("WARNING", logger="dfeols"),
+        distributed.LocalCluster(n_workers=2, threads_per_worker=1, dashboard_address=None) as lc,
+        distributed.Client(lc) as c,
+    ):
+        stuck, _ok = sorted(c.scheduler_info()["workers"])
+        f = c.submit(lambda: 42, workers=[stuck], allow_other_workers=True, pure=False)
+        distributed.wait(f)
+        real = dw.get_data_from_worker
+
+        async def slow(rpc, keys, worker, *a, **k):
+            if worker == stuck:
+                await asyncio.sleep(60)
+            return await real(rpc, keys, worker, *a, **k)
+
+        monkeypatch.setattr(dw, "get_data_from_worker", slow)
+        ex = DaskExecutor(c, max_workers=2)
+        ex.GATHER_TIMEOUT_S = 2.0
+        assert ex._fetch(f, "shard 0 in s") == 42
+        assert stuck not in c.scheduler_info()["workers"]
+    assert "removing that worker so the result is computed again" in caplog.text
+
+
+def test_a_result_that_never_arrives_still_stops_after_the_evictions():
+    """Removing its holders is tried FETCH_EVICTIONS times; then the fetch fails as before."""
+    from dfeols import executors as exm
+
+    class _F:
+        key = "k"
+
+        def result(self, timeout=None):
+            raise TimeoutError
+
+    class _C:
+        removed = 0
+
+        def run_on_scheduler(self, fn, *a):
+            if fn is exm._remove_workers:
+                _C.removed += 1
+                return ["OK"]
+            return "memory"
+
+        def who_has(self, fs):
+            return {"k": ("tcp://w:1",)}
+
+    ex = DaskExecutor(_C(), max_workers=1)
+    ex.GATHER_TIMEOUT_S = 0.01
+    with pytest.raises(RuntimeError, match="could not be fetched from tcp://w:1"):
+        ex._fetch(_F(), "shard 0 in s")
+    assert _C.removed == ex.FETCH_EVICTIONS
+
+
+def _sleepy_task(i):
+    import time
+
+    time.sleep(3.0 if i == 0 else 0.01)
+    return {"timing": {"total": 0.01}}
+
+
+def test_a_pass_with_no_shard_back_says_what_it_waits_on(caplog):
+    """Kilts 37306740: 50 min with no shard back and the workers idle, and nothing in the log
+    said why. A thread of its own says, after STALL_NOTE_S, the tasks' scheduler states, the
+    workers running nothing, and when the coordinator's loop last ran."""
+    import logging
+
+    distributed = pytest.importorskip("distributed")
+    prog = Progress(None, label="t", every=1e9)
+    prog.add_stage("s", {0: 1})
+    prog.start("s")
+    with (
+        caplog.at_level(logging.WARNING, logger="dfeols"),
+        distributed.LocalCluster(n_workers=2, threads_per_worker=1, dashboard_address=None) as lc,
+        distributed.Client(lc) as c,
+    ):
+        ex = DaskExecutor(c, max_workers=2, tick=0.05)
+        ex.STALL_NOTE_S = 1.0
+        ex.run(_sleepy_task, [(0, 1, (0,))], lambda tid, r: None, prog, "s", affinity="fit")
+    line = next(r.getMessage() for r in caplog.records if "no shard back for" in r.getMessage())
+    assert "1 processing" in line and "1 of 2 workers running nothing" in line
+    assert "the coordinator's loop last ran" in line
