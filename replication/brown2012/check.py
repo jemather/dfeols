@@ -3,6 +3,11 @@
 (Tables_2_to_5.do column 7) by the within estimator, first differences and lpm_dthazard's IV,
 school-clustered SEs; compared with the published numbers (3 decimals). docs/brown2012.md.
 
+The IV column is F&T's construction: one instrument per regressor, so age 53's instrument is
+dropped with its dummy. lpm_dthazard keeps that instrument (overidentified; the reference age is
+then a pure normalisation, docs/design/hazard.md), so the paper's IV is fitted here on the
+hazard sample without it, and lpm_dthazard's own IV is printed beside it.
+
     python check.py build/brown2012/sample.parquet <workdir>
 """
 
@@ -114,7 +119,14 @@ def main(src: str, workdir: str):
     fd = dfeols.fit(
         sds, "retire ~ " + " + ".join(fd_terms), cluster="schoolcode", workdir=str(wd / "fd"), log_every=1e9
     )
-    fits = {"wi": wi, "fd": fd, "iv": h.iv}
+    # F&T's IV: lpm_dthazard's fit without the instruments of levels seen only as predecessors
+    extra = h.options["extra_instruments"]
+    head, zs = h.options["fit_formula"].rsplit(" ~ ", 1)
+    ft_f = f"{head} ~ {' + '.join(z for z in zs.split(' + ') if z not in extra)}"
+    ft = dfeols.fit(
+        sds, ft_f, cluster="schoolcode", vcov=h.iv.vcov_default, workdir=str(wd / "iv_ft"), log_every=1e9
+    )
+    fits = {"wi": wi, "fd": fd, "iv": ft}
     # F&T ran the IV with ivreg2 (their fn. 17), whose default cluster SEs omit fixest's (and
     # Stata reg's) (N-1)/(N-K) factor; compare the IV SEs on that convention
     n_iv, k_iv = h.iv.N, len(h.iv.coefnames)
@@ -168,7 +180,28 @@ def main(src: str, workdir: str):
         )
     print(json.dumps(counts))
     print("excluded levels:", h.iv.run["dthazard"]["excluded_levels"], "sample:", h.sample)
-    out = {"ok": bool(ok), "rows": rows, "counts": counts, "sample": h.sample, "warnings": h.warnings}
+    # lpm_dthazard's IV (extra instruments kept) beside the paper's
+    print(f"\nlpm_dthazard IV (extra instruments {extra}) vs F&T's IV, same SE convention")
+    print(f"{'row':<24}{'dfeols':>9}{'se':>8}{'F&T':>9}{'se':>8}")
+    kept = []
+    for row in PUB:
+        n = name(row, "iv")
+        if n not in h.iv.coefnames or n not in ft.coefnames:
+            continue
+        i, k = h.iv.coefnames.index(n), ft.coefnames.index(n)
+        b, se = float(h.iv.coef()[i]), float(np.sqrt(h.iv.vcov()[i, i])) * se_scale["iv"]
+        fb, fse = float(ft.coef()[k]), float(np.sqrt(ft.vcov()[k, k])) * se_scale["iv"]
+        kept.append({"row": row, "coef": b, "se": se, "coef_ft": fb, "se_ft": fse})
+        print(f"{row:<24}{b:>9.4f}{se:>8.4f}{fb:>9.4f}{fse:>8.4f}")
+    out = {
+        "ok": bool(ok),
+        "rows": rows,
+        "counts": counts,
+        "sample": h.sample,
+        "warnings": h.warnings,
+        "iv_extra_instruments": extra,
+        "iv_dfeols_vs_ft": kept,
+    }
     (wd / "summary.json").write_text(json.dumps(out, indent=1, default=float))
     print(f"IV SEs on ivreg2's convention (x {se_scale['iv']:.6f})")
     print("ALL MATCH THE PUBLISHED DIGITS" if ok else "SOME DIFFER")

@@ -2,7 +2,9 @@
 
 The reference sample is built here independently (pandas, per-unit shifts) and fitted by
 pyfixest's IV; dfeols must match it, count every dropped row by reason, and keep the
-algebra of the paper (b_FD = G b_IV exactly, just identified)."""
+algebra of the paper (b_FD = G b_IV exactly, just identified), except that an i() level seen
+only as a predecessor keeps its instrument (overidentified; the references are then a pure
+normalisation)."""
 
 import math
 import sys
@@ -508,7 +510,8 @@ def test_fd_and_ols_records_and_estimates_files(ds, tmp_path):
         assert rec["specification"]["sample"]["dropped"]["first_periods"] > 0
         hz = rec["extensions"]["dfeols"]["dthazard"]
         assert hz["main_record"] == "result.estrec.json" and hz["role"] in ("first_differences", "pooled_ols")
-        pars = [p for p in rec["parameters"] if "component" not in p]
+        # D1_t_1 (wave 1, seen only as a predecessor) is in FD but spanned: dropped as collinear
+        pars = [p for p in rec["parameters"] if "component" not in p and "dropped" not in p]
         assert [p["term"] for p in pars] == list(r.coefnames)
         np.testing.assert_allclose([p["estimate"] for p in pars], r.coef(), rtol=1e-12)
     e = pl.read_csv(tmp_path / "estimates.csv")
@@ -526,3 +529,90 @@ def test_fd_and_ols_records_and_estimates_files(ds, tmp_path):
     assert "x1" in s and "t::3" not in s and "i() coefficients, not shown" in s
     assert "first stage G" in s and str(tmp_path / "estimates.csv") in s
     assert "t::3" in h.summary(full=True)
+
+
+def tenure_panel(n=1500, T=12, seed=0):
+    """Spells with tenure (level 0 only in a spell's first period, so never in the sample) and a
+    cumulative-exposure category cf that moves with x: the setting where dropping tenure 0's
+    instrument made the estimates depend on the reference (fpp, 2026-12-30)."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for s_ in range(n):
+        a, xc = s_ % 20, 0.0
+        for t in range(T):
+            x = rng.random() * (1 + 0.5 * (a % 3))
+            xc += x
+            ten, cf = min(t, 7), min(int(xc / 1.2), 5)
+            y = int(rng.random() < 0.02 + 0.03 * x * (1 + 0.1 * ten - 0.05 * cf) + 0.005 * a / 20)
+            rows.append((s_, t, a, x, ten, cf, y))
+            if y:
+                break
+    return pl.DataFrame(rows, schema=["spell", "week", "grp", "x", "ten", "cf", "y"], orient="row")
+
+
+@pytest.fixture(scope="module")
+def ten_ds(tmp_path_factory):
+    return dfeols.prep(
+        tenure_panel(),
+        shard_dir=tmp_path_factory.mktemp("ten"),
+        partition="spell",
+        fixed_effects=["grp", "ten", "cf"],
+        clusters=["grp"],
+        target_rows=5000,
+    )
+
+
+def _hz(ds, f, wd):
+    h = lpm_dthazard(
+        ds, f, unit="spell", time="week", cluster="grp", workdir=wd, compare=False, log_every=1e9
+    )
+    return h, dict(zip(h.iv.coefnames, h.iv.coef()))
+
+
+def test_reference_is_a_normalisation_with_two_sets(ten_ds, tmp_path):
+    """x:i(ten) + x:i(cf, ref=r): tenure 0's instrument is kept, so moving cf's reference
+    only relabels (the cf 3-2 contrast is the same both ways; F&T's rule gave -0.023 vs -0.026)."""
+    fml = "y ~ x:i(ten) + x:i(cf, ref={}) | grp + ten + cf"
+    h2, b2 = _hz(ten_ds, fml.format(2), tmp_path / "a")
+    _, b3 = _hz(ten_ds, fml.format(3), tmp_path / "b")
+    assert b2["cf::3:x"] == pytest.approx(-b3["cf::2:x"], rel=1e-9)
+    for lv in range(1, 8):
+        # moving the reference adds a constant to the ten slopes and takes it from the cf slopes
+        assert b2[f"ten::{lv}:x"] + b2["cf::0:x"] == pytest.approx(
+            b3[f"ten::{lv}:x"] + b3["cf::0:x"], abs=1e-10
+        )
+    assert h2.options["extra_instruments"] == ["D1_ten_0_x_x"]
+    assert (
+        "D1_ten_0_x_x" in h2.iv.iv["instruments"] and len(h2.iv.iv["instruments"]) == len(h2.iv.coefnames) + 1
+    )
+    assert any("kept as extra instruments" in w for w in h2.warnings)
+    assert "extra: D1_ten_0_x_x" in h2.summary(full=True)
+
+
+def test_reference_is_a_normalisation_with_one_set(ten_ds, tmp_path):
+    """x + i(ten, ref=r): even one dummy set depended on its reference under F&T's rule."""
+    _, b1 = _hz(ten_ds, "y ~ x + i(ten, ref=1) | grp + cf", tmp_path / "a")
+    _, b5 = _hz(ten_ds, "y ~ x + i(ten, ref=5) | grp + cf", tmp_path / "b")
+    assert b1["x"] == pytest.approx(b5["x"], rel=1e-9)
+    assert b1["ten::3"] - b1["ten::2"] == pytest.approx(b5["ten::3"] - b5["ten::2"], abs=1e-10)
+    assert b1["ten::5"] == pytest.approx(-b5["ten::1"], rel=1e-9)
+
+
+def test_extra_instrument_equals_explicit_2sls(ten_ds, tmp_path):
+    """The IV is fit's 2SLS with the extra instrument written out; F&T's just-identified fit
+    (without it) differs here, which is why it is kept."""
+    h, b = _hz(ten_ds, "y ~ x + i(ten, ref=1) | grp + cf", tmp_path / "h")
+    sds = dfeols.Dataset.open(h.dataset)
+    own = [f"D1_ten_{lv}" for lv in range(2, 8)]
+    endog = "x + i(ten, ref=1)"
+    kw = dict(cluster="grp", vcov="CRV1", log_every=1e9, record=False)
+    assert h.options["extra_instruments"] == ["D1_ten_0"]
+    r = dfeols.fit(
+        sds, f"y ~ 1 | grp + cf | {endog} ~ D1_x + {' + '.join(own)} + D1_ten_0", workdir=tmp_path / "r", **kw
+    )
+    np.testing.assert_allclose(h.iv.coef(), r.coef(), rtol=1e-10)
+    np.testing.assert_allclose(h.iv.vcov(), r.vcov(), rtol=1e-8)
+    ft = dfeols.fit(
+        sds, f"y ~ 1 | grp + cf | {endog} ~ D1_x + {' + '.join(own)}", workdir=tmp_path / "f", **kw
+    )
+    assert np.max(np.abs(ft.coef() - h.iv.coef())) > 1e-6

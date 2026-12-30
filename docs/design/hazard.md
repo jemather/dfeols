@@ -106,7 +106,8 @@ columns), so refits and sessions don't rebuild.
   `i(c)`, `i(c, ref=)` and `x:i(c)` terms (Ted 2026-11-08: needed): estimated on the levels
   present in the sample, each dummy instrumented by Δ^j of itself; levels that never occur in
   the sample (the youngest age, seen only in first periods) get no coefficient and are listed
-  as `excluded_levels`, as the paper drops age 53
+  as `excluded_levels`, as the paper drops age 53. Their instruments are kept (2026-12-30,
+  below)
 - `diff=j` (default 1)
 - `levels=[...]`: regressors assumed uncorrelated with a_i in levels, so instrumented by
   themselves (default none). Optional; useful for regressors with no within variation.
@@ -124,6 +125,28 @@ user docs describe each rule in full. The paper does the same (2 rows, Table 3 n
 **Comparison estimators (decided 2026-11-08).** b_FD (the reduced form), the first-stage
 matrix G and pooled OLS on the same sample are reported alongside b_IV by default: they
 come from the same pass.
+
+## Levels seen only as predecessors (Ted 2026-12-30)
+
+A level of an `i()` term that occurs only in a unit's first j periods (the youngest age, tenure
+0) is never in the sample: its dummy, or x times it, is zero in every sample row, so G has a
+zero column and its coefficient is not identified. F&T (p. 17 and p. 20, Brown & Laschever's
+age 53) drop the dummy and, keeping one instrument per regressor, its instrument with it. But
+the instrument Δ^j D_L is not zero: it is −D_L(t−1), nonzero in the rows after the level. It
+is valid under the paper's own assumption (a_i uncorrelated with Δx; in the original spec Δx
+includes it), and dropping it makes the estimate depend on the reference levels. Across all
+levels, the dummies' differences sum to zero (pure dummies) or to Δx (x:i(c)); without Δ^j D_L
+the remaining instruments no longer do, so which further instrument goes with `ref=` changes
+the instrument space: another just-identified IV, not a reparametrisation. Seen on synthetic
+data (x:i(ten) + x:i(cf, ref=r): the cf 3−2 contrast −0.0232 vs −0.0257) and on D8 (ref 55 vs
+60: the 60−55 age effect 0.060 vs 0.071, the incentive coefficients up to 0.011 apart).
+
+dfeols keeps Δ^j D_L for every such level that is nonzero somewhere in the sample, after the
+one-per-regressor instruments (`extra_instruments` in the record). The IV is then 2SLS,
+overidentified by one per such level, and invariant to the references (to 1e-15). The cost:
+b_IV is no longer exactly G⁻¹ b_FD, and a full set without a reference (x:i(ten) alone), which
+was unambiguous under F&T's rule, also changes. An extra instrument already spanned by the
+others (D8's year 1999) changes nothing. D8 runs F&T's construction too, to match Table 3.
 
 ## Validation plan
 

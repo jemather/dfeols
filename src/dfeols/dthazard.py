@@ -207,6 +207,11 @@ def _build_task(paths: list[str], out_file: str, spec: dict) -> dict:
     out["units"] = int(kept[unit].n_unique()) if kept.height else 0
     out["rows"] = kept.height
     out["cat_levels"] = {c: kept[c].drop_nulls().unique().to_list() for c in spec["cats"]}
+    # rows where each instrument column is nonzero: a level absent from the sample keeps its
+    # instrument only if it is nonzero somewhere (it occurs as a predecessor)
+    names = spec["instruments_kept"]
+    nz = kept.select([(pl.col(c) != 0).sum().alias(c) for c in names]).row(0) if kept.height and names else ()
+    out["inst_nonzero"] = {c: int(v or 0) for c, v in zip(names, nz)} if nz else dict.fromkeys(names, 0)
     if kept.height:
         keep_cols = list(dict.fromkeys([*spec["write"], *spec["instruments_kept"]]))
         tmp = out_file + ".tmp"
@@ -292,6 +297,8 @@ class HazardResult:
         return {k: str(v) for k, v in out.items()}
 
     def _instrument_of(self, inverse: bool = False) -> dict:
+        """Each regressor's own instrument (its Δ^j); the extra instruments of levels absent
+        from the sample come after these and belong to no regressor."""
         iv = self.iv.iv
         m = dict(zip(iv["endogenous"], iv["instruments"]))
         return {z: e for e, z in m.items()} if inverse else m
@@ -373,7 +380,8 @@ class HazardResult:
             f"  formula      {o['formula']}",
             f"  unit, time   {o['unit']}, {o['time']}    differences j = {o['diff']}",
             "  instruments  "
-            + ", ".join(f"{e} <- {z}" for e, z in zip(self.iv.iv["endogenous"], self.iv.iv["instruments"])),
+            + ", ".join(f"{e} <- {z}" for e, z in zip(self.iv.iv["endogenous"], self.iv.iv["instruments"]))
+            + (f"; extra: {', '.join(o['extra_instruments'])}" if o.get("extra_instruments") else ""),
             "",
             "Sample (rows of the prepared data -> estimation sample)",
             f"  rows in the data                 {s['rows_input']:>14,}",
@@ -476,8 +484,10 @@ def lpm_dthazard(
         estimated on the levels present in the sample (minus `ref=`, or the first level):
         each dummy is instrumented by its own j-th difference. Levels that never occur in the
         sample (e.g. the youngest age, seen only in a unit's first period) get no
-        coefficient and are reported (`excluded_levels`), as the paper drops age 53.
-        Absorbing such a variable as a FE instead gives the same other coefficients. A FE
+        coefficient and are reported (`excluded_levels`), as the paper drops age 53; unlike
+        the paper, their differences (nonzero where the level is the predecessor) are kept
+        as extra instruments, so the IV is then overidentified (2SLS) and the choice of
+        reference levels is a pure normalisation (docs/design/hazard.md). A FE
         involving `unit` is refused: that is the within estimator, which is biased here.
     unit : str
         The spell (unit) identifier.
@@ -653,8 +663,15 @@ def lpm_dthazard(
 
     # i() terms: fit expands them from the levels present in the sample (sorted, as
     # category_levels does), dropping ref= or the first; instrument exactly those levels
+    # A level absent from the sample (seen only as a predecessor, e.g. the youngest age) has no
+    # coefficient, its dummy being zero in every sample row, but its difference is not zero
+    # and is a valid instrument under the same assumption as the others. It is kept, after the
+    # one-per-regressor instruments: dropping it makes the estimates depend on the reference
+    # levels (docs/design/hazard.md, "Levels seen only as predecessors"). Samples built before
+    # the nonzero counts were recorded keep every candidate (fit drops collinear ones).
     sample_levels = {c: info["cat_levels"][c] for c in cats}
-    instruments, excluded = [], {}
+    nonzero = info.get("inst_nonzero")
+    instruments, extra, excluded = [], [], {}
     for i in instrumented:
         t = f.terms[i]
         cols = [(lv, name) for ti, lv, name in inst_cols if ti == i]
@@ -671,11 +688,20 @@ def lpm_dthazard(
         by_level = dict(cols)
         instruments += [by_level[lv] for lv in est]
         gone = [lv for lv in parent_levels[t.cat] if lv not in present]
+        kept_z = [by_level[lv] for lv in gone if nonzero is None or nonzero.get(by_level[lv], 0)]
+        extra += kept_z
         if gone:
             excluded[labels[i]] = gone
             msg = (
                 f"{labels[i]}: level(s) {gone} never occur in the estimation sample (e.g. the youngest age, "
-                "seen only in a unit's first period), so they get no coefficient (the paper drops them too)"
+                "seen only in a unit's first period), so they get no coefficient"
+                + (
+                    f"; their differences ({', '.join(kept_z)}) are kept as extra instruments, so the IV is "
+                    "overidentified and the reference levels are a pure normalisation (Farbmacher and "
+                    "Tauchmann drop them, which makes the estimates depend on the reference)"
+                    if kept_z
+                    else ""
+                )
             )
             warnings.append(msg)
             log.warning("lpm_dthazard: %s", msg)
@@ -683,6 +709,7 @@ def lpm_dthazard(
             msg = f"{labels[i]}: reference level is {present[0]!r}, the first level in the sample"
             warnings.append(msg)
             log.warning("lpm_dthazard: %s", msg)
+    instruments += extra
     endog = [labels[i] for i in instrumented]
     exog = list(levels) or ["1"]
     fe_part = f" | {' + '.join(f.fes)}" if f.fes else ""
@@ -713,6 +740,7 @@ def lpm_dthazard(
         "weights": weights,
         "compare": compare,
         "fit_formula": main_f,
+        "extra_instruments": extra,
         "sample_key": key,
         **fit_options,
     }
@@ -754,6 +782,7 @@ def lpm_dthazard(
         "drop_reasons": {k: DROP_REASONS[k] for k in sample["dropped"]},
         "fe_checks": fe_checks,
         "excluded_levels": {k: [str(v) for v in vs] for k, vs in excluded.items()},
+        "extra_instruments": extra,
         "G": G,
         "fit_formula": main_f,
         "sample_key": key,
@@ -1028,6 +1057,10 @@ def _build_sample(ds: Dataset, spec: dict, out: Path, executor, label: str) -> b
                 "cat_levels": {
                     c: sorted({lv for r in results.values() for lv in r["cat_levels"].get(c, [])})
                     for c in spec["cats"]
+                },
+                "inst_nonzero": {
+                    c: sum(r["inst_nonzero"].get(c, 0) for r in results.values())
+                    for c in spec["instruments_kept"]
                 },
             },
         )
