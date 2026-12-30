@@ -839,22 +839,48 @@ def _restart_guard(cl, limit: int = 3, window: float = 1800.0, node_of=_slurm_no
 
 
 def queue_wait(waits: list[float], prior: float, pending: float = 0.0) -> float:
-    """The queue wait to plan for: the longest of the last 20 (submit to connect; `prior` until
-    one is seen), or the age of the oldest worker still waiting if longer. A wait in progress
-    counts: H L1 (OSCER 36391325, 2026-11-23) kept planning for the 14 min it had seen while its
-    replacements waited 16 min to 3 h, and the pool fell to 6 of 40 for an hour."""
-    return max(max(waits[-20:]) if waits else prior, pending)
+    """The queue wait to plan for: the median of the last 20 (submit to connect; `prior` until
+    one is seen), or the age of the oldest worker still waiting if longer (`pending`). A wait in
+    progress counts: H L1 (OSCER 36391325, 2026-11-23) kept planning for the 14 min it had seen
+    while its replacements waited 16 min to 3 h, and the pool fell to 6 of 40 for an hour.
+
+    The median, not the longest: one job that waits hours (OSCER does that to about one in ten)
+    set the lead for every worker for the next 20 arrivals, so replacements came long before
+    the workers they replaced were due and those were retired early (`over_limit`), each one's
+    replacement asked for an hour too soon in turn: Kilts 37334710 (2026-12-29) retired 331
+    workers in 7 h from a pool of 60, about 76 min into lives of 2 h 24 min to 3 h, and ran 69
+    of 60 for most of each pass. The 1.25 x and 5 min in `queue_lead` cover the spread."""
+    if waits:
+        recent = sorted(waits[-20:])
+        k = len(recent)
+        seen = recent[k // 2] if k % 2 else 0.5 * (recent[k // 2 - 1] + recent[k // 2])
+    else:
+        seen = prior
+    return max(seen, pending)
+
+
+def waiting_for(planned: dict, connected: dict, now: float) -> float:
+    """Age of the oldest worker job still in the queue that no job planned with it or later has
+    overtaken (0 if none): `planned` {name: time first planned} of the jobs not yet connected,
+    `connected` {name: time first planned} of those that have. A job that another overtook is stuck
+    behind something of its own, not a measure of the queue a new job faces: counting it (Kilts
+    37334710) held the lead at half a lifetime for hours while replacements came in minutes."""
+    last = max(connected.values(), default=None)
+    ages = [now - t for t in planned.values() if last is None or t > last]
+    return max(ages, default=0.0)
 
 
 def queue_lead(waits: list[float], prior: float, life: float, pending: float = 0.0) -> float:
     """Seconds before a worker's retirement to ask for its replacement: 1.25 x `queue_wait` plus
-    5 min, at most half a worker's lifetime. The longest, since waits vary a lot (OSCER: 5-16 min
-    for the first pool, 30-50 min for replacements) and asking early only costs some overlap."""
+    5 min, at most half a worker's lifetime. Asking early is not free: a replacement that comes
+    early retires the worker it replaces at the next pass (`over_limit`), cutting its life short
+    and costing a job start and a cold CG cache; one that comes late leaves the pool one short."""
     return min(1.25 * queue_wait(waits, prior, pending) + 300.0, life / 2)
 
 
 def retiring(connected: dict, now: float, life: float, stagger: float, lead: float,
-             work_left: float | None, grace: float = 600.0, early_by: float = 0.0) -> set:
+             work_left: float | None, grace: float = 600.0, early_by: float = 0.0,
+             ends: dict | None = None) -> set:
     """Names of connected workers (name -> time first seen) that retire at their lifetime within
     `lead` s and that the work outlasts: replacements to ask for now.
 
@@ -862,10 +888,17 @@ def retiring(connected: dict, now: float, life: float, stagger: float, lead: flo
     counts from `lead` before the earliest until `grace` after the latest (then it is late, and
     adaptive scaling treats any extra as surplus). `work_left` None (no run reporting) counts as
     work to come. `early_by`: workers may retire up to this much sooner (the executor's
-    retire_at_pass retires them before a pass of about this length, not during it)."""
+    retire_at_pass retires them before a pass of about this length, not during it). `ends`:
+    {name: time its lifetime ends}, for the workers whose own lifetime is known (the executor
+    asks them before each pass): those count from it, not from the earliest the window allows,
+    which was up to 2 x stagger (36 min of a 3-h life) early."""
     out = set()
+    ends = ends or {}
     for n, t0 in connected.items():
-        early, late = t0 + life - stagger - early_by, t0 + life + stagger + grace
+        if n in ends:
+            early, late = ends[n] - early_by, ends[n] + grace
+        else:
+            early, late = t0 + life - stagger - early_by, t0 + life + stagger + grace
         if early - lead <= now <= late and (work_left is None or work_left > max(early - now, 0) + 300):
             out.add(n)
     return out
@@ -946,15 +979,16 @@ def _replace_ahead(cl, max_workers: int, prior_wait: float, clock=time.time,
             # retired, when no job had waited over 60, and asked for 20 ahead, half a lifetime
             # early; queued jobs aren't withdrawn while a fit holds the pool, so the pool ran
             # 60 of 40
-            waiting = [now - st["planned"][x] for x in plan - seen if x in st["planned"] and x not in st["seen"]]
-            pending = max(waiting, default=0.0)
+            waiting = {x: st["planned"][x] for x in plan - seen if x in st["planned"] and x not in st["seen"]}
+            came = {x: st["planned"][x] for x in st["seen"] if x in st["planned"]}
+            pending = waiting_for(waiting, came, now)
             lead = queue_lead(st["waits"], prior_wait, life, pending)
             cap = spares_cap(max_workers, max_spares, queue_wait(st["waits"], prior_wait, pending))
             # retire_at_pass retires a worker before a pass its lifetime would end in: up to a
             # pass sooner, and never for a pass over a quarter of its life (DaskExecutor)
             early_by = min(1.25 * float(getattr(cl, "dfeols_pass_seconds", 0.0) or 0.0), 0.25 * life)
             due = retiring({x: st["seen"][x] for x in seen if x in st["seen"]}, now, life, stagger, lead,
-                           work_left, early_by=early_by)
+                           work_left, early_by=early_by, ends=getattr(cl, "dfeols_worker_ends", None))
             brake = braked(st["waits"], quick_wait, pending=pending)
             if brake != st["braked"]:
                 # it flips every few minutes while queue waits hover near quick_wait (fpp cbin
@@ -981,12 +1015,16 @@ def _replace_ahead(cl, max_workers: int, prior_wait: float, clock=time.time,
                 ceil.observe(now, len(seen))
                 target, extra = ceil.clip(n, extra, len(plan), len(due))
             if extra > st["extra"]:
-                # routine on a long fit (36606965: every few minutes): debug, like the others
-                # that manage the pool; the rows' workers column shows the result
-                log.debug("cluster: %d worker(s) retire within %.0f min; asking for %d replacement(s) now, "
-                         "%d ahead in all (at most %d; queue waits so far up to %.0f min, oldest waiting %.0f min)",
+                # routine on a long fit (36606965: every few minutes): in the pool log at most
+                # every QUEUE_NOTE_S, so a run shows what set its lead (37334710 could not)
+                quiet = now - st.get("ask_said", -QUEUE_NOTE_S) < QUEUE_NOTE_S
+                if not quiet:
+                    st["ask_said"] = now
+                (log.debug if quiet else pool_log.info)(
+                    "%d worker(s) retire within %.0f min: asking for %d replacement(s) now, %d ahead "
+                    "in all (at most %d; median queue wait %.0f min, oldest still waiting %.0f min)",
                          len(due), lead / 60, extra - st["extra"], extra, cap,
-                         max(st["waits"], default=prior_wait) / 60, pending / 60)
+                         queue_wait(st["waits"], prior_wait) / 60, pending / 60)
             st["extra"] = extra
             return target
         except Exception as e:  # noqa: BLE001 (never take adaptive scaling down)
@@ -1114,8 +1152,10 @@ def _pool_keep(cl, interval: float, floor: float, cap: float, prior_wait: float,
         if not ra:
             return floor
         now = clock()
-        waiting = [now - t for x, t in ra.get("planned", {}).items() if x not in ra.get("seen", {})]
-        return keep_seconds(ra.get("waits", []), prior_wait, max(waiting, default=0.0), floor, cap)
+        planned, seen = ra.get("planned", {}), ra.get("seen", {})
+        waiting = {x: t for x, t in planned.items() if x not in seen}
+        came = {x: t for x, t in planned.items() if x in seen}
+        return keep_seconds(ra.get("waits", []), prior_wait, waiting_for(waiting, came, now), floor, cap)
 
     async def recommendations(target: int) -> dict:
         try:

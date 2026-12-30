@@ -13,7 +13,9 @@ LIFE, STAG = 3 * 3600.0, 300.0
 
 def test_queue_lead_uses_seen_waits_with_prior_and_cap():
     assert queue_lead([], prior=1800, life=LIFE) == 1.25 * 1800 + 300
-    assert queue_lead([600.0] * 4 + [3000.0], prior=1800, life=LIFE) == 1.25 * 3000 + 300
+    # the median of the recent waits: one long one doesn't set the lead (Kilts 37334710)
+    assert queue_lead([600.0] * 4 + [3000.0], prior=1800, life=LIFE) == 1.25 * 600 + 300
+    assert queue_lead([600.0, 1200.0], prior=1800, life=LIFE) == 1.25 * 900 + 300
     assert queue_lead([20000.0], prior=1800, life=LIFE) == LIFE / 2
 
 
@@ -278,3 +280,61 @@ def test_retiring_counts_workers_retired_up_to_a_pass_early():
     assert retiring(w, early - lead - early_by - 1, LIFE, STAG, lead, None, early_by=early_by) == set()
     assert retiring(w, early - lead - early_by + 1, LIFE, STAG, lead, None, early_by=early_by) == {"a"}
     assert retiring(w, early - lead - early_by + 1, LIFE, STAG, lead, None) == set()
+
+
+def test_a_job_overtaken_in_the_queue_is_not_the_queue_wait():
+    """Kilts 37334710 (2026-12-29): one job stuck in the queue held the lead at half a lifetime
+    while later replacements came in minutes, and the pool retired 331 workers in 7 h of 60."""
+    from dfeols.cluster import waiting_for
+
+    assert waiting_for({}, {}, 100.0) == 0.0
+    assert waiting_for({"a": 0.0}, {}, 3600.0) == 3600.0  # nothing came since: it counts
+    # b was planned after a and has connected: a is stuck, not the queue
+    assert waiting_for({"a": 0.0}, {"b": 600.0}, 3600.0) == 0.0
+    assert waiting_for({"a": 0.0}, {"b": 0.0}, 3600.0) == 0.0  # planned together: b came, a is stuck
+    # c, planned after b, is still waiting: it counts, a doesn't
+    assert waiting_for({"a": 0.0, "c": 900.0}, {"b": 600.0}, 3600.0) == 2700.0
+
+
+def test_retiring_counts_from_a_workers_own_end_when_known():
+    t0, lead = 0.0, 1800.0
+    w = {"a": t0, "b": t0}
+    end = t0 + LIFE + STAG - 60  # a retires near the window's far end
+    early = t0 + LIFE - STAG
+    # by the window both are due; by its own end, a isn't yet
+    assert retiring(w, early - lead + 1, LIFE, STAG, lead, None) == {"a", "b"}
+    assert retiring(w, early - lead + 1, LIFE, STAG, lead, None, ends={"a": end}) == {"b"}
+    assert retiring(w, end - lead + 1, LIFE, STAG, lead, None, ends={"a": end}) == {"a", "b"}
+    assert retiring(w, end + 601, LIFE, STAG, lead, None, ends={"a": end}) == {"b"}  # b may yet retire
+
+
+def test_a_stuck_job_does_not_pull_every_replacement_forward(monkeypatch):
+    monkeypatch.setattr(progress, "WORK_LEFT", None)
+    now = [0.0]
+    ad = FakeAdaptive(target=40)
+    cl = SimpleNamespace(_adaptive=ad, dfeols_lifetime=(LIFE, STAG))
+    cmod._replace_ahead(cl, max_workers=40, prior_wait=1800, clock=lambda: now[0])
+    tgt = lambda: asyncio.run(ad.safe_target())  # noqa: E731
+    old = _pool(40, 0)
+    ad.plan = set(old) | {"stuck"}
+    tgt()
+    now[0] = 300.0
+    ad.observed = set(old)  # all but one came in 5 min
+    tgt()
+    now[0] = 2 * 3600.0  # the stuck one has waited 2 h
+    tgt()
+    st = cl.dfeols_replace_ahead
+    assert queue_lead(st["waits"], 1800, LIFE) == 1.25 * 300 + 300
+    assert st["cap"] == spares_cap(40, wait=300.0)
+
+
+def test_the_executor_tells_replace_ahead_each_workers_end(monkeypatch):
+    from dfeols.executors import DaskExecutor
+
+    ex = DaskExecutor.__new__(DaskExecutor)
+    ex.cluster = SimpleNamespace(dfeols_worker_ends={"gone": 1.0})
+    ex.client = SimpleNamespace(scheduler_info=lambda n_workers=-1: {
+        "workers": {"tcp://a": {"name": "w1"}, "tcp://b": {"name": "w2"}}})
+    monkeypatch.setattr("dfeols.executors.time.time", lambda: 1000.0)
+    ex._share_ends({"tcp://a": (600.0, 9000.0)})
+    assert ex.cluster.dfeols_worker_ends == {"w1": 1600.0}

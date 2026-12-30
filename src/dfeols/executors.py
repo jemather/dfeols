@@ -1013,6 +1013,7 @@ class DaskExecutor:
             log.debug("%s: cannot ask the workers for their lifetimes: %r", stage, e)
             return []
         lives = {w: v for w, v in every.items() if v is not None}
+        self._share_ends(lives)
         due = due_to_retire(lives, expect, max_fraction=self.retire_max_fraction)
         if due:
             log.debug(  # routine: before most passes of a long fit (36606965)
@@ -1038,6 +1039,30 @@ class DaskExecutor:
             log.warning("%s: retiring workers before the pass failed: %r", stage, e)
             return []
         return due
+
+    def _share_ends(self, lives: dict) -> None:
+        """Tell replace-ahead when each worker's own lifetime ends (cluster.dfeols_worker_ends,
+        {worker name: epoch s}), so it asks for a replacement a lead before that rather than
+        before the earliest its retirement window allows (cluster.retiring)."""
+        cl = getattr(self, "cluster", None)
+        if cl is None or not lives:
+            return
+        try:
+            try:
+                info = self.client.scheduler_info(n_workers=-1)
+            except TypeError:  # older distributed
+                info = self.client.scheduler_info()
+            names = {a: d.get("name") for a, d in info.get("workers", {}).items()}
+        except Exception as e:  # noqa: BLE001 (housekeeping: replace-ahead uses the window)
+            log.debug("cannot name the workers for replace-ahead: %r", e)
+            return
+        now = time.time()
+        ends = dict(getattr(cl, "dfeols_worker_ends", None) or {})
+        for a, (left, _life) in lives.items():
+            if names.get(a) is not None:
+                ends[names[a]] = now + left
+        keep = set(names.values())  # forget workers that have left
+        cl.dfeols_worker_ends = {n: t for n, t in ends.items() if n in keep}
 
     def _pool_limit(self) -> tuple[int | None, str]:
         """(most workers a pass should start with, what sets it): max_workers, or the IO
