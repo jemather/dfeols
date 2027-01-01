@@ -1456,9 +1456,10 @@ def _crossing_cg(
         n_done = int((rel <= tol).sum())
         # short: it follows a status line that is already wide. No step number: the stage
         # title names the step running, and this is the residual the one before it left
-        cols = f", {n_done}/{len(rel)} cols done" if len(rel) > 1 else ""
-        prog.note = f"residual {rel.max():.1e} (to {tol:g}){cols}" + (
-            f", ~{left} more steps" if left is not None else ""
+        # (the row stays near the ~115 characters set in d04526a, a Kilts-sized one included)
+        cols = f", {n_done}/{len(rel)} done" if len(rel) > 1 else ""
+        prog.note = f"resid {rel.max():.1e} (to {tol:g}){cols}" + (
+            f", ~{left} steps" if left is not None else ""
         )
         # a printed row each time the residual reaches a new power of ten, else the live line
         prog.mark = str(int(np.floor(np.log10(max(min(hist), 1e-300)))))

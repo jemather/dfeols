@@ -43,7 +43,7 @@ widths for the whole fit:
 ```
 run           stage                 shards    rows  workers    rows/s   stage left  all left    done at  at 40 workers
 4f6470f8bd9d  demean + X'X        1417/3209   44.2%    27/40    11.81M      0:05:03         -          -        0:03:13
-4f6470f8bd9d  FE solve step 12     716/3209   22.3%    31/40   113.24M      0:00:44   1:01:22      10:37        0:00:34  residual 3.1e-02 (to 1e-08), ~48 more steps
+4f6470f8bd9d  FE solve step 12     716/3209   22.3%    31/40   113.24M      0:00:44   1:01:22      10:37        0:00:34  resid 3.1e-02 (to 1e-08), ~48 steps
 ```
 
 The column header is printed again at each new stage (the CG steps count as one, and so do

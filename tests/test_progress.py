@@ -714,3 +714,18 @@ def test_cg_step_line_counts_the_columns_done(tmp_path, caplog):
     done = [re.search(r"(\d+) of (\d+) columns done", m) for m in steps]
     assert all(done), steps
     assert all(m.group(2) == "3" and 0 <= int(m.group(1)) <= 3 for m in done), steps  # eng, feat, posts
+
+
+def test_cg_row_with_note_stays_short():
+    """A CG row at Kilts size (27,139 shards, 150 workers, 171 columns) with its residual note
+    keeps near the ~115 characters of d04526a: the note once took it to ~150."""
+    from dfeols.progress import status_line
+
+    snap = {"stages": [{"stage": "cg12", "title": "FE solve step 12", "tasks": 27139, "tasks_done": 9082,
+                        "pct_rows": 47.0, "rows_per_sec_per_worker": 8e4, "rows_per_sec": 5.23e6,
+                        "eta_seconds": 2750, "finished": False}],
+            "workers": 65, "max_workers": 150, "label": "kilts", "finish_time": None,
+            "note": "resid 3.0e-01 (to 1e-08), 170/171 done, ~48 steps"}
+    line = status_line(snap)
+    assert line.endswith(snap["note"]) and "  " + snap["note"] in line
+    assert len(line) <= 120, (len(line), line)
