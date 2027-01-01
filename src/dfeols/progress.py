@@ -822,7 +822,10 @@ _WIDTH = {"rows": 6, "rows/s": 7, "left": 11, "done at": 7}
 
 def _render(snap: dict, header: bool) -> str:
     out = []
-    for h, v, al in _columns(snap):
+    cols = _columns(snap)
+    if not header and snap.get("note") and not cols[-1][1]:
+        cols = cols[:-1]  # a blank 'done at' would only widen the gap before the note
+    for h, v, al in cols:
         w = max(len(h), _WIDTH.get(h, 0), 0 if h == "left" else len(v))
         if not header and h == "left" and len(v) > w:  # "waiting for workers": no times
             out.append(v)
