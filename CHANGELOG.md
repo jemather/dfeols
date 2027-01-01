@@ -376,6 +376,15 @@ break the API).
 
 ### Changed
 
+- With a pass per step, a large direction block reaches the workers as a file in the run
+  folder (`<workdir>/cg_block/`), of which each step task reads only its shard's rows
+  (`crossing.BlockFile`), instead of as an argument every worker holds whole. Blocks of
+  0.25 GB or more go this way (`DFEOLS_CG_BLOCK_FILE_GB` sets the size, `off` keeps the old
+  path); the file is written once a step and removed after it. On the full Kilts fit
+  (37406857: 3.2M crossing levels x 171 columns) the block was 4.4 GB on each 32 GB worker and
+  outside the step's memory budget, and a worker that restarted lost its copy, which Dask
+  rebuilt on other workers until they held several and passed their limit in turn. The run
+  folder must be visible to the workers, as it already is for the singleton masks.
 - Limitations page brought up to date: `fit_glm`'s unsupported options and separation
   checks, `did2s` / `did_imputation` limits, event-study estimators, design-based and
   permutation inference.

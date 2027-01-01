@@ -848,3 +848,107 @@ def test_fit_with_block_cg_matches_the_default(tmp_path, monkeypatch, caplog, da
     np.testing.assert_allclose(np.asarray(blk.vcov()), np.asarray(base.vcov()), rtol=1e-6, atol=1e-12)
     assert blk.N == base.N
     assert blk.options["crossing_cg"]["steps"] <= base.options["crossing_cg"]["steps"]
+
+
+def test_block_file_rows_match_the_array(tmp_path):
+    # a task's rows of the step's block, read from the file in stretches: sorted or not, with
+    # gaps wider than a read, a read of one row, and no rows at all
+    rng = np.random.default_rng(11)
+    P, c = 5000, 7
+    p = rng.standard_normal((P, c))
+    bf = cx.BlockFile.write(tmp_path / "cg_block" / "p.bin", p[:, ::1])
+    assert not list((tmp_path / "cg_block").glob("*.tmp"))
+    idx = np.unique(np.r_[rng.integers(0, 300, 80), rng.integers(4000, P, 200), 0, P - 1])
+    for read_bytes in (1, 8 * c * 64, 1 << 30):
+        np.testing.assert_array_equal(bf.rows(idx, read_bytes), p[idx])
+    shuffled = rng.permutation(np.r_[idx, idx[:5]])  # unsorted, with repeats
+    np.testing.assert_array_equal(bf.rows(shuffled, 8 * c * 64), p[shuffled])
+    assert bf.rows(np.zeros(0, dtype=np.int64)).shape == (0, c)
+    with pytest.raises(IndexError):
+        bf.rows(np.array([P]))
+    short = cx.BlockFile(bf.path, (P + 1, c))  # a file that is not this block's
+    with pytest.raises(OSError, match="holds"):
+        short.rows(idx)
+
+
+def test_block_file_threshold_from_the_environment(monkeypatch):
+    monkeypatch.delenv("DFEOLS_CG_BLOCK_FILE_GB", raising=False)
+    assert cx.block_file_bytes() == cx.BLOCK_FILE_GB * 1e9
+    monkeypatch.setenv("DFEOLS_CG_BLOCK_FILE_GB", "2")
+    assert cx.block_file_bytes() == 2e9
+    monkeypatch.setenv("DFEOLS_CG_BLOCK_FILE_GB", "off")
+    assert cx.block_file_bytes() == float("inf")
+
+
+def test_shard_matvec_reads_its_rows_of_a_block_file(tmp_path, monkeypatch):
+    # the step from the file is the step from the array, bit for bit
+    from dfeols import worker as wk
+
+    monkeypatch.setattr(wk, "_ITER_CACHE", type(wk._ITER_CACHE)())
+    rng = np.random.default_rng(5)
+    n, P, c = 500, 3000, 4
+    cols = np.concatenate([rng.integers(0, 1000, n), 2000 + rng.integers(0, 600, n)])
+    Dm = sp.csr_matrix((np.ones(2 * n), (np.tile(np.arange(n), 2), cols)), shape=(n, P))
+    plan = wk.Plan.__new__(wk.Plan)
+    plan.iter_token, plan.iter_cache_bytes = "t", 10**9
+    plan.fe_tol, plan.fe_maxiter, plan.fe_method = 1e-12, 1000, "map"
+    wk._iter_store(plan, 0, [wk.densify(rng.integers(0, 40, n))[0]], Dm, rng.random(n) + 0.5)
+    p = rng.standard_normal((P, c))
+    a = wk.shard_matvec(plan, 0, [], p)
+    b = wk.shard_matvec(plan, 0, [], cx.BlockFile.write(tmp_path / "p.bin", p))
+    np.testing.assert_array_equal(a["idx"], b["idx"])
+    np.testing.assert_array_equal(a["S"], b["S"])
+
+
+@pytest.mark.parametrize("dask", [False, True])
+@pytest.mark.parametrize("block", [False, True])
+def test_fit_with_the_step_block_in_a_file_matches(tmp_path, monkeypatch, caplog, dask, block):
+    # a pass per step with each step's block read from a file in the run folder: the same fit
+    # as with the block sent to the workers, for the column solver and block CG, and no block
+    # left behind
+    import logging
+    import sys
+    from pathlib import Path
+
+    import polars as pl
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    import dfeols
+    from simdata import sim_panel
+
+    d = sim_panel().with_columns(cw=(pl.col("id_f") % 100) * 100 + pl.col("week"))
+    ds = dfeols.prep(d, shard_dir=tmp_path / "s", partition="id_a", fixed_effects=["spell", "cw"],
+                     clusters=["id_a"], target_rows=3000)
+    f = "eng + feat ~ posts | spell + cw"
+    kw = dict(crossing_fe="iterate", level_space_gb=0, iter_tol=1e-11, log_every=1e9, cluster="id_a")
+    if block:
+        monkeypatch.setenv("DFEOLS_BLOCK_CG", "1")
+    else:
+        monkeypatch.delenv("DFEOLS_BLOCK_CG", raising=False)
+
+    def run(wd):
+        if not dask:
+            return dfeols.fit(ds, f, workdir=str(tmp_path / wd), **kw)
+        distributed = pytest.importorskip("distributed")
+        from dfeols.executors import DaskExecutor
+
+        with distributed.LocalCluster(n_workers=2, threads_per_worker=1, dashboard_address=None) as lc, \
+                distributed.Client(lc) as c:
+            ex = DaskExecutor(c, max_workers=2, tick=0.1)
+            return dfeols.fit(ds, f, executor=ex, workdir=str(tmp_path / wd), **kw)
+
+    monkeypatch.setenv("DFEOLS_CG_BLOCK_FILE_GB", "off")
+    with caplog.at_level(logging.INFO, logger="dfeols"):
+        base = run("a")
+    assert not any("as a file" in r.getMessage() for r in caplog.records)
+    assert not (tmp_path / "a" / "cg_block").exists()
+    caplog.clear()
+    monkeypatch.setenv("DFEOLS_CG_BLOCK_FILE_GB", "0")
+    with caplog.at_level(logging.INFO, logger="dfeols"):
+        filed = run("b")
+    assert sum("as a file" in r.getMessage() for r in caplog.records) == 1
+    assert not list((tmp_path / "b" / "cg_block").glob("*"))
+    # the same rows of the same block; the last bit can differ with the arrays' alignment
+    np.testing.assert_allclose(np.asarray(filed.coef()), np.asarray(base.coef()), rtol=1e-12, atol=0)
+    np.testing.assert_allclose(np.asarray(filed.vcov()), np.asarray(base.vcov()), rtol=1e-10, atol=0)
+    assert filed.options["crossing_cg"]["steps"] == base.options["crossing_cg"]["steps"]

@@ -1374,8 +1374,27 @@ def _crossing_cg(
     if n_trees > 1 and not level:
         log.debug("each CG step's sums in %d trees of level ranges", n_trees)
 
+    # a large block goes to the workers as a file in the run folder, of which each task reads
+    # its shard's rows (crossing.BlockFile), not as an argument every worker holds whole
+    block_dir = Path(plan.cg_checkpoint).parent / "cg_block" if getattr(plan, "cg_checkpoint", None) else None
+    block_run = uuid.uuid4().hex[:8]
+    if block_dir is not None and block_dir.is_dir():
+        for old in block_dir.glob("p-*.bin*"):  # a run that died mid-step left its block
+            old.unlink(missing_ok=True)
+    by_file = {"said": False}
+
     def matvec_pass(p):
         Ap = np.zeros((P, p.shape[1]))  # block CG's blocks narrow as columns converge
+        p_arg, p_path = p, None
+        if block_dir is not None and p.nbytes >= cx.block_file_bytes():
+            p_path = block_dir / f"p-{block_run}-{step['it'] + 1}.bin"
+            t_w = time.time()
+            p_arg = cx.BlockFile.write(p_path, p)
+            if not by_file["said"]:
+                by_file["said"] = True
+                log.info("crossing-FE CG: each step's block (%.1f GB here) goes to the workers as a file in "
+                         "%s (written in %.0f s); a task reads its shard's rows of it "
+                         "(DFEOLS_CG_BLOCK_FILE_GB)", p.nbytes / 1e9, block_dir, time.time() - t_w)
 
         def on(tid, res, Ap=Ap):
             Ap[res["idx"]] += res["S"]
@@ -1386,7 +1405,7 @@ def _crossing_cg(
                     Ap[t[0]] += t[1]
 
         name = f"cg{step['it'] + 1}"
-        tasks = [(s["id"], rows[s["id"]], (plan, s["id"], ds.shard_paths(s), p)) for s in ds.shards]
+        tasks = [(s["id"], rows[s["id"]], (plan, s["id"], ds.shard_paths(s), p_arg)) for s in ds.shards]
         # each step keeps its ETA (settle=False)
         title = f"FE solve step {step['it'] + 1}"
         prog.add_stage(name, rows, before="round2", title=title, settle=False)
@@ -1403,9 +1422,15 @@ def _crossing_cg(
                 trees=n_trees,
                 **_durable_cg_sums(plan, P, n_trees),
             )
-            executor.run(shard_matvec, tasks, lambda tid, res: None, prog, name, reduce=red, **affinity)
+            run = functools.partial(executor.run, shard_matvec, tasks, lambda tid, res: None, prog, name,
+                                    reduce=red, **affinity)
         else:
-            executor.run(shard_matvec, tasks, on, prog, name, **affinity)
+            run = functools.partial(executor.run, shard_matvec, tasks, on, prog, name, **affinity)
+        try:
+            run()
+        finally:
+            if p_path is not None:
+                p_path.unlink(missing_ok=True)
         prog.task_gb, prog.task_gb_of = gb_round, None
         prog.finish(name, log=False)
         return Ap

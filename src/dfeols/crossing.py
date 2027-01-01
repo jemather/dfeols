@@ -1279,6 +1279,86 @@ def block_pcg(
     return X, it, float(rel.max())
 
 
+# A pass-per-step solve's direction block as a file (estimate._crossing_cg). Every step task
+# needs the block's rows at its shard's levels. Sent as a task argument, each worker held the
+# whole block (P x c doubles) beside its shard: Kilts 37406857, 3.2M levels x 171 columns,
+# 4.4 GB on each 32 GB worker and outside the step's memory budget; and a worker that
+# restarted lost its copy, which Dask rebuilt on another worker, so the survivors held 4-6
+# copies and went over their limit in turn (126 restarts in 25 min, the step never finished).
+# From a file in the run folder a task reads its own rows, a chunk at a time, and nothing is
+# held between tasks, moved at a retirement or lost with a worker.
+BLOCK_FILE_GB = 0.25  # blocks this large go by file (DFEOLS_CG_BLOCK_FILE_GB; "off": never)
+BLOCK_READ_BYTES = 32 << 20  # a task reads this much of the file at a time (no faster when larger)
+
+
+def block_file_bytes() -> float:
+    """The size from which a step's block goes to the workers as a file (inf: never)."""
+    env = os.environ.get("DFEOLS_CG_BLOCK_FILE_GB", "").strip().lower()
+    if env in ("off", "no", "false"):
+        return float("inf")
+    return (float(env) if env else BLOCK_FILE_GB) * 1e9
+
+
+class BlockFile:
+    """A P x c block of doubles in a file: what a step task gets in place of the array."""
+
+    def __init__(self, path: str, shape: tuple):
+        self.path, self.shape = str(path), (int(shape[0]), int(shape[1]))
+
+    @classmethod
+    def write(cls, path, p: np.ndarray) -> BlockFile:
+        """Write p (whole, then renamed into place, so no task reads a partial file)."""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, "wb") as f:
+            np.ascontiguousarray(p, dtype=np.float64).tofile(f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return cls(path, p.shape)
+
+    def rows(self, idx: np.ndarray, read_bytes: int = BLOCK_READ_BYTES) -> np.ndarray:
+        """The block's rows idx (p[idx]), reading only the stretches of the file that hold
+        them, at most read_bytes at a time."""
+        P, c = self.shape
+        idx = np.asarray(idx, dtype=np.int64)
+        out = np.empty((len(idx), c))
+        if not len(idx) or not c:
+            return out
+        order = None
+        if len(idx) > 1 and (np.diff(idx) < 0).any():
+            order = np.argsort(idx, kind="stable")
+            idx = idx[order]
+        if idx[0] < 0 or idx[-1] >= P:
+            raise IndexError(f"rows {int(idx[0])}..{int(idx[-1])} of a block of {P}")
+        size = os.path.getsize(self.path)
+        if size != P * c * 8:
+            raise OSError(f"{self.path} holds {size} bytes, not the {P} x {c} block's {P * c * 8}")
+        got = out if order is None else np.empty_like(out)
+        per = max(int(read_bytes) // (8 * c), 1)  # rows a read
+        buf = np.empty((min(per, int(idx[-1]) - int(idx[0]) + 1), c))  # one buffer, read into
+        with open(self.path, "rb", buffering=0) as f:
+            j = 0
+            while j < len(idx):
+                lo = int(idx[j])
+                k = int(np.searchsorted(idx, lo + per, side="left"))
+                n = int(idx[k - 1]) - lo + 1
+                f.seek(lo * c * 8)
+                view = memoryview(buf[:n]).cast("B")
+                done = 0
+                while done < len(view):
+                    r = f.readinto(view[done:])
+                    if not r:
+                        raise OSError(f"{self.path}: short read at row {lo}")
+                    done += r
+                np.take(buf, idx[j:k] - lo, axis=0, out=got[j:k])
+                j = k
+        if order is not None:
+            out[order] = got
+        return out
+
+
 # in Checkpoint's digest: a checkpoint resumes only under the pcg and preconditioners that wrote
 # it (GTEx g1 resumed pre-be311ff state under be311ff's pcg and stalled). Bump it whenever what
 # CG's state means changes

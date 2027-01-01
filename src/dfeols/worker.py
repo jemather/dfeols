@@ -46,7 +46,7 @@ import numpy as np
 import polars as pl
 from numba import njit
 
-from .crossing import FAN_IN, NNZ_BYTES, sorted_unique
+from .crossing import FAN_IN, NNZ_BYTES, BlockFile, sorted_unique
 from .demean import col_blocks, demean, densify, drop_singletons, weighted_ss
 from .formula import Formula, Term
 from .linalg import shard_centered_ss, weighted_cross
@@ -1489,9 +1489,10 @@ def _iter_store(plan: Plan, shard_id: int, local_codes, Dm, w) -> tuple:
     return entry, False
 
 
-def shard_matvec(plan: Plan, shard_id: int, files: list[str], p: np.ndarray) -> dict:
-    """One CG step on this shard: D'W Q D p (P x c) for the broadcast block p,
-    returned on the levels the shard has (idx)."""
+def shard_matvec(plan: Plan, shard_id: int, files: list[str], p: np.ndarray | BlockFile) -> dict:
+    """One CG step on this shard: D'W Q D p (P x c) for the step's block p, returned on the
+    levels the shard has (idx). p is the array, or the file holding it (crossing.BlockFile),
+    of which only the shard's rows are read."""
     t0 = time.perf_counter()
     key = (plan.iter_token, shard_id)
     with _ITER_LOCK:  # check and read at once: another thread may evict it in between
@@ -1502,7 +1503,9 @@ def shard_matvec(plan: Plan, shard_id: int, files: list[str], p: np.ndarray) -> 
         entry, kept = _iter_store(plan, shard_id, local_codes, _global_matrix(df, plan, df.height)[0], w)
     local_codes, G, w, idx, _ = entry
     t_read = time.perf_counter() - t0
-    U = _codes_matvec(G, np.ascontiguousarray(p[idx], dtype=np.float64))
+    pr = p.rows(idx) if isinstance(p, BlockFile) else np.ascontiguousarray(p[idx], dtype=np.float64)
+    U = _codes_matvec(G, pr)
+    del pr
     if local_codes and len(w):
         U = demean(U, local_codes, w, plan.fe_tol, plan.fe_maxiter, plan.fe_method, overwrite_x=True)[0]
     if U.flags.writeable and U.flags.c_contiguous:  # the step's own array: weighted in place
