@@ -1266,6 +1266,18 @@ class PoolCeiling:
         self.samples: list[dict] = []
         self.window: dict | None = None
         self.run = None
+        # workers a parked pass runs on (DaskExecutor sets it for the pass, None after): the
+        # samples then count those, not every worker connected
+        self.active: int | None = None
+
+    def parks(self, kind: str) -> int | None:
+        """Workers a pass of `kind` (progress.stage_kind) runs on while the ceiling holds: the
+        ceiling (at least min_workers) for the pass type it was measured on; None for any other
+        type, or with no ceiling. The rest stay connected and idle for the other stages
+        (DaskExecutor parking), which may still gain from more workers."""
+        if self.ceiling is None or not self.saturated or self.saturated[0] != kind:
+            return None
+        return max(int(self.ceiling), self.min_workers)
 
     # --- samples -----------------------------------------------------------
     def observe(self, now: float, workers: int) -> None:
@@ -1284,7 +1296,7 @@ class PoolCeiling:
             self.window = {"kind": kind, "t0": ps["t"], "rows0": rows, "tasks0": tasks, "t": ps["t"],
                            "rows": rows, "tasks": tasks, "obs": [], "busy": 0}
             w = self.window
-        w["obs"].append(int(workers))
+        w["obs"].append(min(int(workers), self.active) if self.active else int(workers))
         w["busy"] += ps.get("queued", 0) > 0
         w["t"], w["rows"], w["tasks"] = ps["t"], rows, tasks
         if w["t"] - w["t0"] < self.window_s:
@@ -1325,9 +1337,10 @@ class PoolCeiling:
             return
         c, a, b = best
         pool_log.info("IO ceiling %d workers: in %s, %.0f workers gave %.1fM rows/s and %.0f gave %.1fM "
-                 "(%.0f%%+ more workers, under %.0f%% more rows/s); workers retiring above %d aren't replaced",
+                 "(%.0f%%+ more workers, under %.0f%% more rows/s); %s passes run on %d workers, the rest "
+                 "wait for other stages; workers retiring above %d aren't replaced",
                  c, s["kind"], a["workers"], a["rate"] / 1e6, b["workers"], b["rate"] / 1e6,
-                 100 * self.larger, 100 * self.gain, c)
+                 100 * self.larger, 100 * self.gain, s["kind"], c, c)
         self.ceiling, self.saturated = c, (s["kind"], max(a["rate"], b["rate"]))
 
     # --- the target ----------------------------------------------------------

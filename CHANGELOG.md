@@ -9,6 +9,15 @@ break the API).
 
 ### Added
 
+- Worker parking under the IO ceiling (Ted: park, don't cancel). Once the ceiling is set, passes
+  of the type it was measured on (CG steps) run on ceiling-many workers: those of the last such
+  pass still connected, then those with the most lifetime left. Their tasks are pinned to their
+  worker so work stealing can't move them to the idle ones, and a pinned task whose worker
+  left may run anywhere (`_release_stranded`). The other workers stay connected for the stages
+  that gain from more workers (round 1, residuals). Before a pass only workers over
+  `max_workers` are retired, no longer those over the ceiling (part of f8c8d5b). The ceiling's
+  samples count the active workers, so its lift test still works while parked. OSCER 37006892:
+  CG at 12 workers gave 37.3M rows/s and at 15, 32.9M.
 - `fit` warns before its first pass when the site may purge the shards before it ends: where
   the profile sets `scratch_purge_days` (OSCER: 14) and the shards are on the same filesystem
   as its `scratch`, the oldest shard file's write date plus the purge days is compared with now

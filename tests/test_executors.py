@@ -1,6 +1,7 @@
 """Executors: the combine tree (Reduce) on Dask and in-process."""
 
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -903,20 +904,35 @@ def test_over_limit_retires_those_nearest_their_end():
     assert over_limit({"x": None, "y": (100.0, life)}, 1) == ["y"]
 
 
-def test_pool_limit_is_max_workers_or_a_lower_io_ceiling():
-    from types import SimpleNamespace
+def test_pool_limit_is_max_workers_an_io_ceiling_parks_instead():
+    """Workers over the IO ceiling are parked, not retired (Ted 2027-01-02)."""
+    from dfeols.cluster import PoolCeiling
 
     ex = DaskExecutor(None, max_workers=12)
     assert ex._pool_limit() == (12, "max_workers")
-    ex.cluster = SimpleNamespace(dfeols_pool_ceiling=SimpleNamespace(ceiling=None, min_workers=1))
+    ceil = PoolCeiling()
+    ex.cluster = SimpleNamespace(dfeols_pool_ceiling=ceil)
+    ceil.ceiling, ceil.saturated = 8, ("cg", 30e6)
     assert ex._pool_limit() == (12, "max_workers")
-    ex.cluster.dfeols_pool_ceiling.ceiling = 20
-    assert ex._pool_limit() == (12, "max_workers")
-    ex.cluster.dfeols_pool_ceiling.ceiling = 8
-    assert ex._pool_limit() == (8, "IO ceiling")
-    ex.cluster.dfeols_pool_ceiling.min_workers = 10
-    assert ex._pool_limit() == (10, "IO ceiling")
+    assert ex._parking("cg3") == 8 and ex._parking("round1") is None and ex._parking("round2") is None
+    ceil.min_workers = 10
+    assert ex._parking("cg4") == 10
+    ceil.ceiling, ceil.saturated = None, None
+    assert ex._parking("cg5") is None
     assert DaskExecutor(None)._pool_limit() == (None, "max_workers")
+    assert DaskExecutor(None)._parking("cg1") is None
+
+
+def test_parked_workers_are_the_same_pass_to_pass_and_those_with_most_life():
+    ex = DaskExecutor(None, max_workers=12)
+    ex._life = {"a": 100.0, "b": 900.0, "c": 500.0, "d": 50.0}
+    th = {w: 2 for w in "abcd"}
+    assert sorted(ex._active(th, 2)) == ["b", "c"]
+    ex._life["e"] = 1000.0  # a replacement joins with a full life: the active two stay
+    assert sorted(ex._active({**th, "e": 2}, 2)) == ["b", "c"]
+    # c leaves: the parked worker with the most life left takes its place
+    assert sorted(ex._active({w: 2 for w in "abde"}, 2)) == ["b", "e"]
+    assert ex._active(th, None) == th and ex._active(th, 4) == th and ex._active(th, 9) == th
 
 
 def _run_with_workers(n_workers: int, max_workers: int, ceiling: int | None = None, retire: bool = True) -> int:
@@ -934,7 +950,11 @@ def _run_with_workers(n_workers: int, max_workers: int, ceiling: int | None = No
         distributed.Client(lc) as c,
     ):
         ex = DaskExecutor(c, max_workers=max_workers, tick=0.05, retire_at_pass=retire)
-        ex.cluster = SimpleNamespace(dfeols_pool_ceiling=SimpleNamespace(ceiling=ceiling, min_workers=1))
+        from dfeols.cluster import PoolCeiling
+
+        ceil = PoolCeiling()
+        ceil.ceiling, ceil.saturated = ceiling, (("cg", 1e6) if ceiling else None)
+        ex.cluster = SimpleNamespace(dfeols_pool_ceiling=ceil)
         ex.run(_task, [(i, 1, (i,)) for i in range(4)], lambda t, r: seen.append(t), prog, "cg1")
         left = len(c.scheduler_info()["workers"])
     assert sorted(seen) == list(range(4))
@@ -945,9 +965,99 @@ def test_run_retires_workers_over_max_workers_before_the_pass():
     """37006892: max 12, 15-18 workers ran CG because replacements arrived before the workers
     they replace reached their lifetime. The surplus now retires before the next pass."""
     assert _run_with_workers(3, max_workers=2) == 2
-    assert _run_with_workers(3, max_workers=2, ceiling=1) == 1
+    assert _run_with_workers(3, max_workers=2, ceiling=1) == 2  # over the ceiling: parked, not retired
     assert _run_with_workers(3, max_workers=3) == 3
     assert _run_with_workers(3, max_workers=2, retire=False) == 3
+
+
+def _parked_run(stages, ceiling=1, n_workers=3, n=12):
+    """Run passes with affinity on a LocalCluster of n_workers under an IO ceiling measured on
+    CG steps; {stage: set of workers its tasks ran on}, workers connected after, the log."""
+    import logging
+
+    distributed = pytest.importorskip("distributed")
+    from dfeols.cluster import PoolCeiling
+
+    used, caught = {}, []
+
+    class H(logging.Handler):
+        def emit(self, r):
+            caught.append(r.getMessage())
+
+    h = H()
+    logging.getLogger("dfeols").addHandler(h)
+    try:
+        with (
+            distributed.LocalCluster(n_workers=n_workers, threads_per_worker=1, dashboard_address=None) as lc,
+            distributed.Client(lc) as c,
+        ):
+            ex = DaskExecutor(c, max_workers=n_workers, tick=0.05)
+            ceil = PoolCeiling()
+            ceil.ceiling, ceil.saturated = ceiling, ("cg", 1e6)
+            ex.cluster = SimpleNamespace(dfeols_pool_ceiling=ceil)
+            for st in stages:
+                prog = Progress(None, label="t", every=1e9)
+                prog.add_stage(st, {i: 1 for i in range(n)})
+                prog.start(st)
+                got = {}
+                ex.run(_where_slow, [(i, 1, (i,)) for i in range(n)], lambda t, r, g=got: g.setdefault(t, r),
+                       prog, st, affinity="fit")
+                assert sorted(got) == list(range(n))
+                used[st] = {r["w"] for r in got.values()}
+                assert ceil.active is None  # reset after the pass
+            left = len(c.scheduler_info()["workers"])
+    finally:
+        logging.getLogger("dfeols").removeHandler(h)
+    return used, left, caught
+
+
+def _where_slow(i):
+    import time as _t
+
+    from distributed import get_worker
+
+    _t.sleep(0.05)
+    return {"w": get_worker().address, "timing": {"total": 0.05}}
+
+
+def test_a_saturated_pass_type_runs_on_the_ceiling_and_the_others_on_every_worker():
+    """Parking (Ted 2027-01-02): CG steps, where the IO ceiling was measured, run on ceiling-many
+    workers, the same ones step to step; round 1 and round 2 run on all; nobody is retired."""
+    used, left, caught = _parked_run(["round1", "cg1", "cg2", "round2"], ceiling=1)
+    assert len(used["cg1"]) == 1 and used["cg2"] == used["cg1"]
+    assert len(used["round1"]) == 3 and len(used["round2"]) == 3
+    assert left == 3
+    assert any("IO ceiling: cg passes run on 1 of 3 workers; 2 wait for the other stages" in m for m in caught)
+
+
+def test_release_stranded_frees_a_parked_pass_task_whose_worker_left():
+    from types import SimpleNamespace as NS
+
+    from dfeols.executors import _release_stranded
+
+    t = NS(key="dfeols-cg3-t-ab12-7", loose_restrictions=False, worker_restrictions={"w-old"})
+    other = NS(key="someone-else", loose_restrictions=False, worker_restrictions={"w-old"})
+    sent = {}
+    sched = NS(running={"w-new"}, workers={"w-new": object()}, unrunnable=[t, other],
+               transitions=lambda recs, stimulus_id: sent.update(recs))
+    assert _release_stranded(sched) == ["dfeols-cg3-t-ab12-7"]
+    assert t.loose_restrictions and not other.loose_restrictions
+
+
+def test_ceiling_samples_count_the_workers_a_parked_pass_runs_on():
+    from dfeols.cluster import PoolCeiling
+
+    ps = {"t": 0.0, "run": "r", "kinds": {"cg": (0, 0)}, "stage": "cg", "queued": 5}
+    ceil = PoolCeiling(window_s=60.0, passes=lambda: ps)
+    ceil.active = 12  # 15 connected, the parked pass runs on 12
+    ceil.observe(0.0, 15)
+    for k in range(1, 8):
+        ps.update(t=10.0 * k, kinds={"cg": (10_000_000 * k, 10 * k)})
+        ceil.observe(10.0 * k, 15)
+    assert ceil.samples and ceil.samples[-1]["workers"] == 12
+    assert ceil.parks("cg") is None  # no ceiling set yet
+    ceil.ceiling, ceil.saturated = 12, ("cg", 1e6)
+    assert ceil.parks("cg") == 12 and ceil.parks("round1") is None
 
 
 def test_life_left_reads_the_workers_lifetime():

@@ -312,6 +312,9 @@ def _sync_cancelled(e: BaseException) -> bool:
     return code.co_name == "sync" and code.co_filename.replace("\\", "/").endswith("distributed/utils.py")
 
 
+PINNED_PREFIX = "dfeols-"  # the executor's task keys; a parked pass pins them (_release_stranded)
+
+
 def _task_state(key, dask_scheduler=None):
     """On the scheduler: the state of a key, None if it is unknown (DaskExecutor._key_state)."""
     ts = dask_scheduler.tasks.get(key)
@@ -331,13 +334,16 @@ def _release_stranded(dask_scheduler=None) -> list:
     s = dask_scheduler
     if not s.running:
         return []
-    keys = [
-        ts.key
-        for ts in list(s.unrunnable)
-        if ts.loose_restrictions
-        and ts.worker_restrictions
-        and not any(a in s.workers for a in ts.worker_restrictions)
-    ]
+    keys = []
+    for ts in list(s.unrunnable):
+        if not ts.worker_restrictions or any(a in s.workers for a in ts.worker_restrictions):
+            continue
+        if not ts.loose_restrictions and str(ts.key).startswith(PINNED_PREFIX):
+            # a parked pass pins its tasks to their worker (DaskExecutor parking); that worker
+            # left: the task may run anywhere now
+            ts.loose_restrictions = True
+        if ts.loose_restrictions:
+            keys.append(ts.key)
     if keys:
         s.transitions({k: "processing" for k in keys}, stimulus_id=f"dfeols-release-stranded-{time.time()}")
     return [str(k) for k in keys]
@@ -794,8 +800,9 @@ class DaskExecutor:
         the others, and those transfers stalled the receivers until the scheduler dropped
         them with their results (2026-11-27: of 30 OSCER runs, every lost result followed a
         dropped worker, most within 30 min of a lifetime retirement). Also retires the
-        workers over max_workers, or over the IO ceiling, nearest their end first
-        (`over_limit`: replacements asked for ahead that arrived early). `dfeols.executor`
+        workers over max_workers, nearest their end first (`over_limit`: replacements asked
+        for ahead that arrived early). Workers over the IO ceiling are parked instead
+        (`_parking`). `dfeols.executor`
         turns it on for batch-system workers (the profile's `retire_at_pass`).
     """
 
@@ -853,6 +860,9 @@ class DaskExecutor:
         # first of the two to finish counts (_Feeder.stragglers). 0 turns copies off
         self.copy_after_s = float(os.environ.get("DFEOLS_COPY_AFTER_S", "30"))
         self.copy_factor = float(os.environ.get("DFEOLS_COPY_FACTOR", "4"))
+        self._life: dict = {}  # worker address -> seconds of lifetime left, at the last pass start
+        self._park_set: list = []  # the workers a parked pass type runs on, kept pass to pass
+        self._park_said: tuple | None = None
 
     def keep_pool(self, open_ended: bool = True):
         """Context manager: keep this executor's workers while the block runs, between its
@@ -1013,6 +1023,7 @@ class DaskExecutor:
             log.debug("%s: cannot ask the workers for their lifetimes: %r", stage, e)
             return []
         lives = {w: v for w, v in every.items() if v is not None}
+        self._life = {w: v[0] for w, v in lives.items()}
         self._share_ends(lives)
         due = due_to_retire(lives, expect, max_fraction=self.retire_max_fraction)
         if due:
@@ -1065,16 +1076,43 @@ class DaskExecutor:
         cl.dfeols_worker_ends = {n: t for n, t in ends.items() if n in keep}
 
     def _pool_limit(self) -> tuple[int | None, str]:
-        """(most workers a pass should start with, what sets it): max_workers, or the IO
-        ceiling (cluster.PoolCeiling) while one is set and lower; (None, "") without either."""
-        limit, why = self.max_workers, "max_workers"
+        """(most workers a pass should start with, what sets it): max_workers; None without it.
+        Workers over the IO ceiling are not retired but parked (`_parking`): passes of the type it
+        was measured on run on ceiling-many, and the others, which may gain from more workers,
+        on all (Ted 2027-01-02: park, don't cancel)."""
+        return self.max_workers, "max_workers"
+
+    def _parking(self, stage: str) -> int | None:
+        """Workers a pass of `stage` runs on while an IO ceiling holds for its pass type
+        (cluster.PoolCeiling.parks), else None (every worker)."""
+        from .progress import stage_kind
+
         ceil = getattr(getattr(self, "cluster", None), "dfeols_pool_ceiling", None)
-        c = getattr(ceil, "ceiling", None)
-        if c is not None:
-            c = max(int(c), int(getattr(ceil, "min_workers", 1)))
-            if limit is None or c < limit:
-                limit, why = c, "IO ceiling"
-        return limit, why
+        try:
+            return ceil.parks(stage_kind(stage)) if ceil is not None else None
+        except Exception:  # noqa: BLE001 (parking is an economy; the pass runs on all)
+            return None
+
+    def _active(self, threads: dict, k: int | None) -> dict:
+        """The workers a parked pass hands tasks to: k of the connected ones, the same as the
+        last parked pass where they are still connected (their CG caches and shard copies),
+        topped up by those with the most lifetime left (the ones nearest their end wait, and
+        retire from the idle side). All of them with k None or k >= connected."""
+        if k is None or len(threads) <= k:
+            return threads
+        keep = [w for w in self._park_set if w in threads][:k]
+        rest = sorted((w for w in threads if w not in keep), key=lambda w: (-self._life.get(w, 0.0), w))
+        self._park_set = keep + rest[: k - len(keep)]
+        return {w: threads[w] for w in self._park_set}
+
+    def _say_parked(self, stage: str, active: int, connected: int) -> None:
+        if (active, connected) == self._park_said:
+            return
+        self._park_said = (active, connected)
+        from .progress import stage_kind
+
+        log.info("%s: IO ceiling: %s passes run on %d of %d workers; %d wait for the other stages",
+                 stage, stage_kind(stage), active, connected, connected - active)
 
     def _pass_done(self, stage: str, seconds: float) -> None:
         """Remember how long a pass of this type took, for the next one's retirements and for
@@ -1221,6 +1259,18 @@ class DaskExecutor:
         # Placements and paces are this run's own, and no late copies (these tasks write files)
         fed = bool(affinity) or (not local_help and bool(self._shared_ids(ordered)))
         threads = self._threads() if fed else {}
+        # parked: a pass of the type the IO ceiling saturated runs on ceiling-many workers; the
+        # others stay idle for the stages that gain from them. Its tasks are pinned to their
+        # worker (no work stealing onto the idle ones; _release_stranded frees them if it leaves)
+        k_park = self._parking(stage) if fed and not local_help else None
+        ceil = getattr(getattr(self, "cluster", None), "dfeols_pool_ceiling", None)
+        if k_park is not None:
+            n_conn = len(threads)
+            threads = self._active(threads, k_park)
+            if n_conn > len(threads):
+                self._say_parked(stage, len(threads), n_conn)
+        if ceil is not None:  # the ceiling's samples count the workers this pass runs on
+            ceil.active = k_park
         rates = self._rates if affinity else {}
         # fed with no worker connected yet: the feeder starts empty and hands tasks out as
         # workers join (the tick's feeder.workers), rather than submitting every task, part and
@@ -1290,7 +1340,7 @@ class DaskExecutor:
         def submit(tid, w=None, copy=False):
             args = targs[tid]
             key = f"dfeols-{stage}-{progress.label}-{run_id}-{tid}" + ("-copy" if copy else "")
-            place = {"workers": [w], "allow_other_workers": True} if w else {}
+            place = {"workers": [w], "allow_other_workers": k_park is None} if w else {}
             sargs = [arg(a, w) for a in args]
             m = f = self.client.submit(
                 *run_fn(*sargs), key=key, priority=n - pos[tid], retries=self.retries, pure=False,
@@ -1583,6 +1633,11 @@ class DaskExecutor:
                                       "row); keeping the last %d", stage, empty_reads,
                                       self.EMPTY_READS + 1, len(last_live))
                             live = last_live
+                        if k_park is not None:  # a worker that left: a parked one takes its place
+                            n_conn = len(live)
+                            live = self._active(live, k_park)
+                            if n_conn > len(live):
+                                self._say_parked(stage, len(live), n_conn)
                         feeder.workers(live)
                         for tid, w in feeder.fill():
                             submit(tid, w)
@@ -1644,6 +1699,8 @@ class DaskExecutor:
                 time.perf_counter() - (last_task or time.perf_counter()),
             )
         self._pass_done(stage, time.monotonic() - t_pass)
+        if ceil is not None:
+            ceil.active = None
 
     MAX_DURABLE_ROUNDS = 4  # a pass plus reruns of shards whose sums were lost
 
