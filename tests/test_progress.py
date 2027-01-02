@@ -716,37 +716,66 @@ def test_cg_step_line_counts_the_columns_done(tmp_path, caplog):
     assert all(m.group(2) == "3" and 0 <= int(m.group(1)) <= 3 for m in done), steps  # eng, feat, posts
 
 
-def test_cg_row_with_note_stays_short():
-    """A CG row at Kilts size (27,139 shards, 150 workers, 171 columns) with its residual note
-    keeps near the ~115 characters of d04526a: the note once took it to ~150."""
-    from dfeols.progress import status_header, status_line
-
-    snap = {"stages": [{"stage": "cg12", "title": "FE solve step 12", "tasks": 27139, "tasks_done": 9082,
+def _kilts_cg_snap(parked=0):
+    return {"stages": [{"stage": "cg12", "title": "FE solve step 12", "tasks": 27139, "tasks_done": 9082,
                         "pct_rows": 47.0, "rows_per_sec_per_worker": 8e4, "rows_per_sec": 5.23e6,
                         "eta_seconds": 2750, "finished": False}],
-            "workers": 65, "max_workers": 150, "label": "kilts", "finish_time": None,
-            "note": "3.0e-01, 170/171 done, ~48 steps", "note_header": "residual (to 1e-08)"}
-    line, hdr = status_line(snap), status_header(snap)
-    assert line.endswith("  " + snap["note"]) and "1e-08" not in line  # the tolerance is in the header
-    assert hdr.endswith("  residual (to 1e-08)") and hdr.index("residual") == line.index("3.0e-01")
-    assert len(line) <= 115 and len(hdr) <= 115, (line, hdr)
+            "workers": 40, "max_workers": 150, "parked": parked, "label": "kilts", "finish_time": None,
+            "note": "", "note_cols": [["residual", "to 1e-08", "3.0e-01"], ["columns", "done", "170/171"],
+                                      ["steps", "to go", "~48"]]}
+
+
+def _ends_under(hdr_line: str, label: str, line: str) -> bool:
+    end = hdr_line.index(label) + len(label)
+    return line[end - 1] != " " and (len(line) == end or line[end] == " ")
+
+
+def test_cg_row_columns_sit_under_a_two_line_header():
+    """The CG solve's residual, columns done and steps to go are columns of their own, under a
+    two-line header whose top line names the group and carries the tolerance's label (Ted
+    2027-01-02). A Kilts-sized row keeps under the ~115 characters of d04526a."""
+    from dfeols.progress import status_header, status_line
+
+    snap = _kilts_cg_snap()
+    top, sub = status_header(snap).split("\n")
+    line = status_line(snap)
+    assert "1e-08" in sub and "1e-08" not in line
+    for group, label in (("residual", "to 1e-08"), ("columns", "done"), ("steps", "to go")):
+        assert _ends_under(top, group, line) and _ends_under(sub, label, line), (top, sub, line)
+    assert line.endswith("3.0e-01  170/171    ~48")
+    assert max(len(line), len(top), len(sub)) <= 115, (top, sub, line)
+    snap["note"] = "slow: shard 73 running since 20:58"  # free text still goes at the end
+    assert status_line(snap).endswith("~48  slow: shard 73 running since 20:58")
+    snap["note_cols"] = []  # no group: a one-line header, as before
+    assert "\n" not in status_header(snap)
+
+
+def test_a_two_line_header_is_one_record_its_second_line_under_the_timestamp():
+    """Only the header's top line has a timestamp; the second is indented to line up."""
+    import logging
+
+    from dfeols.progress import IndentFormatter
+
+    fmt = IndentFormatter("%(asctime)s %(message)s", "%H:%M:%S")
+    rec = logging.LogRecord("dfeols", logging.INFO, __file__, 1, "  top\nstage", None, None)
+    rec.dfeols_indent = True
+    first, second = fmt.format(rec).split("\n")
+    assert first.endswith(" top") and second == " " * (len(first) - len("  top")) + "stage"
+    plain = logging.LogRecord("dfeols", logging.INFO, __file__, 1, "a\n  - b", None, None)
+    assert fmt.format(plain).split("\n")[1] == "  - b"  # other messages as they were
 
 
 def test_workers_column_reads_active_requested_parked_while_any_are_parked():
     """Parking (fa02810): a CG pass over the IO ceiling runs on some workers and leaves the
-    rest idle: the column reads active/requested/parked while any are (Ted 2027-01-02)."""
+    rest idle: 'workers' on the top line over act/req/prk while any are (Ted 2027-01-02)."""
     from dfeols.progress import status_header, status_line
 
-    snap = {"stages": [{"stage": "cg12", "title": "FE solve step 12", "tasks": 27139, "tasks_done": 9082,
-                        "pct_rows": 47.0, "rows_per_sec_per_worker": 8e4, "rows_per_sec": 5.23e6,
-                        "eta_seconds": 2750, "finished": False}],
-            "workers": 40, "max_workers": 150, "parked": 110, "label": "kilts", "finish_time": None,
-            "note": "3.0e-01, 170/171 done, ~48 steps", "note_header": "residual (to 1e-08)"}
-    line, hdr = status_line(snap), status_header(snap)
-    assert "workers (act/req/prk)" in hdr and " 40/150/110 " in line
-    end = hdr.index("(act/req/prk)") + len("(act/req/prk)")
-    assert line[end - 1] == "0" and line[end] == " "  # the value ends under its header
-    assert len(line) <= 120 and len(hdr) <= 120, (line, hdr)
+    snap = _kilts_cg_snap(parked=110)
+    top, sub = status_header(snap).split("\n")
+    line = status_line(snap)
+    assert " 40/150/110 " in line and _ends_under(sub, "act/req/prk", line) and _ends_under(top, "workers", line)
+    assert max(len(line), len(top), len(sub)) <= 115, (top, sub, line)
     snap["parked"] = 0
-    hdr, line = status_header(snap), status_line(snap)
-    assert "prk" not in hdr and "  workers  " in hdr and " 40/150 " in line and "/110" not in line
+    top, sub = status_header(snap).split("\n")
+    line = status_line(snap)
+    assert "prk" not in sub and "workers" not in top and "  workers  " in sub and " 40/150 " in line

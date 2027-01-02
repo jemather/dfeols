@@ -61,9 +61,10 @@ __version__ = "0.9.0"
 
 _log = _logging.getLogger("dfeols")
 if not _log.handlers:
+    from .progress import IndentFormatter as _IndentFormatter
     from .progress import LiveAwareHandler as _LiveAwareHandler
 
     _h = _LiveAwareHandler()
-    _h.setFormatter(_logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S"))
+    _h.setFormatter(_IndentFormatter("%(asctime)s %(message)s", "%H:%M:%S"))
     _log.addHandler(_h)
     _log.setLevel(_logging.INFO)

@@ -144,6 +144,20 @@ def _clear_live():
             pass
 
 
+class IndentFormatter(logging.Formatter):
+    """A record marked dfeols_indent (a two-line progress header) has its later lines indented
+    by the width of what the format put before the message (the timestamp), so they line up
+    under the first line with no timestamp of their own (Ted 2027-01-02)."""
+
+    def format(self, record):
+        s = super().format(record)
+        msg = record.getMessage()
+        if getattr(record, "dfeols_indent", False) and "\n" in msg and s.endswith(msg):
+            lead = len(s) - len(msg)
+            s = s[:lead] + msg.replace("\n", "\n" + " " * lead)
+        return s
+
+
 class LiveAwareHandler(logging.StreamHandler):
     def emit(self, record):
         global _live
@@ -326,8 +340,9 @@ class Progress:
         self.running: dict[str, set[int]] = {}
         self.history: list[dict] = []  # (time, progress, ETA) per tick
         self.note = ""  # appended to the log line, e.g. the CG step and residual
-        # the note's column header, for what stays fixed over a stage (CG: the tolerance)
-        self.note_header = ""
+        # columns of the stage's own after the fixed ones, (group, label, value) each, e.g. the
+        # CG solve's residual (to its tolerance), columns done and steps to go
+        self.note_cols: list[tuple[str, str, str]] = []
         # what decides a new printed row in place of the note, when the note changes too often
         # (CG: the power of ten the residual has reached, not each step's residual)
         self.mark: str | None = None
@@ -511,7 +526,7 @@ class Progress:
             "finish_time": _clock(now + total_eta) if total_known else None,
             "more_stages": bool(self.more),
             "note": "  ".join(x for x in (self.note, self._tail_note(now)) if x),
-            "note_header": self.note_header if self.note else "",
+            "note_cols": [list(c) for c in self.note_cols],
             "mark": self.mark,
         }
 
@@ -637,7 +652,8 @@ class Progress:
         if self._header(hdr) or new_stage:
             if new_stage:
                 self._header.restart(hdr)
-            log.info(hdr, extra={"dfeols_run": self.label})
+            # one record: a two-line header's second line goes under the first, no timestamp
+            log.info(hdr, extra={"dfeols_run": self.label, "dfeols_indent": True})
         log.info(self.line(snap), extra={"dfeols_run": self.label})
 
 
@@ -815,8 +831,8 @@ def _columns(snap: dict) -> list[tuple[str, str, str]]:
     # ones idle: then the column reads active/requested/parked (Ted 2027-01-02), else as before
     # (the header prints again when it changes)
     pk = snap.get("parked") or 0
-    if pk:
-        cols.append(("workers (act/req/prk)", f"{snap['workers']:>{ww}}/{mx or '-'}/{pk}", ">"))
+    if pk:  # 'workers' on the header's top line, over 'act/req/prk'
+        cols.append(("act/req/prk", f"{snap['workers']:>{ww}}/{mx or '-'}/{pk}", ">", "workers"))
     else:
         cols.append(("workers", f"{snap['workers']:>{ww}}/{mx}" if mx else f"{snap['workers']}", ">"))
     cols += [
@@ -840,23 +856,30 @@ _WIDTH = {"rows": 6, "rows/s": 7, "left": 11, "done at": 7}
 
 
 def _render(snap: dict, header: bool) -> str:
-    out = []
+    """A status row, or its header: one line, or two when a column has a group name for the
+    top line (workers over act/req/prk, residual over its tolerance). Columns are (label,
+    value, align[, group])."""
     cols = _columns(snap)
-    nh = snap.get("note_header") or ""
-    if (snap.get("note_header") if header else snap.get("note")) and not cols[-1][1]:
-        cols = cols[:-1]  # a blank 'done at' would only widen the gap before the note
-    for h, v, al in cols:
-        w = max(len(h), _WIDTH.get(h, 0), 0 if h == "left" else len(v))
+    extra = [(lab, val, ">", grp) for grp, lab, val in snap.get("note_cols") or []]
+    if (extra or (not header and snap.get("note"))) and not cols[-1][1]:
+        cols = cols[:-1]  # a blank 'done at' would only widen the gap before what follows
+    top, out = [], []
+    for c in cols + extra:
+        h, v, al = c[:3]
+        g = c[3] if len(c) > 3 else ""
+        w = max(len(h), len(g), _WIDTH.get(h, 0), 0 if h == "left" and not g else len(v))
         if not header and h == "left" and len(v) > w:  # "waiting for workers": no times
             out.append(v)
             break
         out.append(f"{(h if header else v):{al}{w}}")
+        top.append(f"{g:>{w}}")
     line = "  ".join(out)
-    if header and nh:
-        line += f"  {nh}"
-    elif not header and snap.get("note"):
+    if not header and snap.get("note"):  # free text (a pass's slow last tasks, fit_glm's)
         line += f"  {snap['note']}"
-    return line.rstrip()
+    line = line.rstrip()
+    if header and any(t.strip() for t in top):
+        line = "  ".join(top).rstrip() + "\n" + line
+    return line
 
 
 def status_line(snap: dict) -> str:

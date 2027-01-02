@@ -1454,15 +1454,14 @@ def _crossing_cg(
         # how many columns are done: frozen ones still ride every pass, so the spread says
         # what a block without them would save
         n_done = int((rel <= tol).sum())
-        # short: it follows a status line that is already wide. No step number: the stage
-        # title names the step running, and this is the residual the one before it left
-        # (the row stays under the ~115 characters set in d04526a, a Kilts-sized one included)
-        cols = f", {n_done}/{len(rel)} done" if len(rel) > 1 else ""
-        # the tolerance, fixed for the solve, is the note's header (Ted 2027-01-01)
-        prog.note_header = f"residual (to {tol:g})"
-        prog.note = f"{rel.max():.1e}{cols}" + (
-            f", ~{left} steps" if left is not None else ""
-        )
+        # columns of their own (Ted 2027-01-02): the residual the last step left under its
+        # tolerance (fixed for the solve, so in the header), columns done, steps to go. No
+        # step number: the stage title names the step running
+        w = len(str(len(rel)))
+        prog.note_cols = [("residual", f"to {tol:g}", f"{rel.max():.1e}")]
+        if len(rel) > 1:
+            prog.note_cols.append(("columns", "done", f"{n_done:>{w}}/{len(rel)}"))
+        prog.note_cols.append(("steps", "to go", f"~{left}" if left is not None else "-"))
         # a printed row each time the residual reaches a new power of ten, else the live line
         prog.mark = str(int(np.floor(np.log10(max(min(hist), 1e-300)))))
         if it == 1 or it % (100 if level else 10) == 0:
@@ -1542,7 +1541,7 @@ def _crossing_cg(
             ck.flush()  # the latest state, converged or not, is on disk
             if rel <= tol:
                 acc["cg_checkpoint"] = ck
-    prog.note, prog.note_header, prog.extra_eta, prog.more = "", "", None, more
+    prog.note, prog.note_cols, prog.extra_eta, prog.more = "", [], None, more
     if rel > tol and it < maxiter:
         raise RuntimeError(
             f"fit {label}: crossing-FE CG stalled at step {it}: its largest relative residual "

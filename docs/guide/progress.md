@@ -41,10 +41,19 @@ absorbed the same FEs on the same data. Then a row per milestone, in columns tha
 widths for the whole fit:
 
 ```
-run           stage                 shards    rows  workers    rows/s   stage left  all left    done at  at 40 workers
-4f6470f8bd9d  demean + X'X        1417/3209   44.2%    27/40    11.81M      0:05:03         -          -        0:03:13
-4f6470f8bd9d  FE solve step 12     716/3209   22.3%    31/40   113.24M      0:00:44   1:01:22      10:37        0:00:34  3.1e-02, ~48 steps
+stage                  shards    rows  workers   rows/s         left  done at
+demean + X'X        1417/3209   44.2%    27/40   11.81M      0:05:03
+                                                                 residual  columns  steps
+stage                  shards    rows  workers   rows/s         left  to 1e-08     done  to go
+FE solve step 12     716/3209   22.3%    31/40  113.24M      0:00:44   3.1e-02    12/14    ~48
 ```
+
+The CG solve's steps add columns of their own: the largest residual the last step left, under
+its tolerance; how many of the right-hand sides are done; and the steps to go, once the
+residual's fall gives an estimate. Their header has a second line for the group names; only
+its first line carries the log's timestamp. When a pass runs on fewer workers than are
+connected (parking, over the IO ceiling), the workers column reads `act/req/prk` (active,
+requested, parked) under `workers`: `40/150/110`.
 
 The column header is printed again at each new stage (the CG steps count as one, and so do
 the singleton passes), so the rows after a one-off line such as the solver's choice have
