@@ -1456,9 +1456,11 @@ def _crossing_cg(
         n_done = int((rel <= tol).sum())
         # short: it follows a status line that is already wide. No step number: the stage
         # title names the step running, and this is the residual the one before it left
-        # (the row stays near the ~115 characters set in d04526a, a Kilts-sized one included)
+        # (the row stays under the ~115 characters set in d04526a, a Kilts-sized one included)
         cols = f", {n_done}/{len(rel)} done" if len(rel) > 1 else ""
-        prog.note = f"resid {rel.max():.1e} (to {tol:g}){cols}" + (
+        # the tolerance, fixed for the solve, is the note's header (Ted 2027-01-01)
+        prog.note_header = f"residual (to {tol:g})"
+        prog.note = f"{rel.max():.1e}{cols}" + (
             f", ~{left} steps" if left is not None else ""
         )
         # a printed row each time the residual reaches a new power of ten, else the live line
@@ -1540,7 +1542,7 @@ def _crossing_cg(
             ck.flush()  # the latest state, converged or not, is on disk
             if rel <= tol:
                 acc["cg_checkpoint"] = ck
-    prog.note, prog.extra_eta, prog.more = "", None, more
+    prog.note, prog.note_header, prog.extra_eta, prog.more = "", "", None, more
     if rel > tol and it < maxiter:
         raise RuntimeError(
             f"fit {label}: crossing-FE CG stalled at step {it}: its largest relative residual "

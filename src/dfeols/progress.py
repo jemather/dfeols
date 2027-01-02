@@ -324,6 +324,8 @@ class Progress:
         self.running: dict[str, set[int]] = {}
         self.history: list[dict] = []  # (time, progress, ETA) per tick
         self.note = ""  # appended to the log line, e.g. the CG step and residual
+        # the note's column header, for what stays fixed over a stage (CG: the tolerance)
+        self.note_header = ""
         # what decides a new printed row in place of the note, when the note changes too often
         # (CG: the power of ten the residual has reached, not each step's residual)
         self.mark: str | None = None
@@ -503,6 +505,7 @@ class Progress:
             "finish_time": _clock(now + total_eta) if total_known else None,
             "more_stages": bool(self.more),
             "note": "  ".join(x for x in (self.note, self._tail_note(now)) if x),
+            "note_header": self.note_header if self.note else "",
             "mark": self.mark,
         }
 
@@ -823,7 +826,8 @@ _WIDTH = {"rows": 6, "rows/s": 7, "left": 11, "done at": 7}
 def _render(snap: dict, header: bool) -> str:
     out = []
     cols = _columns(snap)
-    if not header and snap.get("note") and not cols[-1][1]:
+    nh = snap.get("note_header") or ""
+    if (snap.get("note_header") if header else snap.get("note")) and not cols[-1][1]:
         cols = cols[:-1]  # a blank 'done at' would only widen the gap before the note
     for h, v, al in cols:
         w = max(len(h), _WIDTH.get(h, 0), 0 if h == "left" else len(v))
@@ -832,7 +836,9 @@ def _render(snap: dict, header: bool) -> str:
             break
         out.append(f"{(h if header else v):{al}{w}}")
     line = "  ".join(out)
-    if not header and snap.get("note"):
+    if header and nh:
+        line += f"  {nh}"
+    elif not header and snap.get("note"):
         line += f"  {snap['note']}"
     return line.rstrip()
 
