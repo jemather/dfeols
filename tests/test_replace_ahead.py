@@ -16,7 +16,31 @@ def test_queue_lead_uses_seen_waits_with_prior_and_cap():
     # the median of the recent waits: one long one doesn't set the lead (Kilts 37334710)
     assert queue_lead([600.0] * 4 + [3000.0], prior=1800, life=LIFE) == 1.25 * 600 + 300
     assert queue_lead([600.0, 1200.0], prior=1800, life=LIFE) == 1.25 * 900 + 300
-    assert queue_lead([20000.0], prior=1800, life=LIFE) == LIFE / 2
+    assert queue_lead([20000.0], prior=1800, life=LIFE) == 0.75 * LIFE
+    assert queue_lead([20000.0], prior=1800, life=LIFE, cap=0.5) == LIFE / 2
+
+
+def test_a_long_wait_with_a_short_life_asks_three_quarters_of_it_ahead():
+    # Kilts 37443764: 8 h workers (7 h life), median waits 3.5 h: the lead was held at half a life
+    life = 7 * 3600.0
+    assert queue_lead([3.5 * 3600] * 5, prior=1800, life=life) == 1.25 * 3.5 * 3600 + 300  # 4.5 h
+    assert queue_lead([3.5 * 3600] * 5, prior=1800, life=life, cap=0.5) == life / 2  # was 3.5 h
+    # a 4.5 h median wait now meets the cap
+    assert queue_lead([4.5 * 3600] * 5, prior=1800, life=life) == 0.75 * life
+
+
+def test_replace_ahead_holds_the_lead_at_its_cap(monkeypatch):
+    monkeypatch.setattr(progress, "WORK_LEFT", None)
+    for cap in (0.75, 0.6):
+        now = [0.0]
+        ad = FakeAdaptive(target=4)
+        cl = SimpleNamespace(_adaptive=ad, dfeols_lifetime=(LIFE, STAG))
+        cmod._replace_ahead(cl, max_workers=4, prior_wait=1800, clock=lambda: now[0], lead_cap=cap)
+        ad.plan = _pool(4, 0)
+        asyncio.run(ad.safe_target())
+        now[0] = 6 * 3600.0  # none has connected after 6 h in the queue
+        asyncio.run(ad.safe_target())
+        assert cl.dfeols_replace_ahead["lead"] == cap * LIFE
 
 
 def test_retiring_window_and_work_left():

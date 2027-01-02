@@ -530,7 +530,8 @@ def executor(
         if w.get("replace_ahead", True):
             _replace_ahead(cl, w["max_workers"], 60 * float(w.get("queue_wait_minutes", 30)),
                            max_spares=w.get("replace_ahead_max"),
-                           quick_wait=60 * float(w.get("quick_wait_minutes", 3)))
+                           quick_wait=60 * float(w.get("quick_wait_minutes", 3)),
+                           lead_cap=float(w.get("replace_ahead_lead_cap", 0.75)))
         if w.get("io_ceiling", True):
             _pool_ceiling(cl, w)
         if w.get("keep_with_queue", True):
@@ -885,12 +886,20 @@ def waiting_for(planned: dict, connected: dict, now: float) -> float:
     return max(ages, default=0.0)
 
 
-def queue_lead(waits: list[float], prior: float, life: float, pending: float = 0.0) -> float:
+def queue_lead(waits: list[float], prior: float, life: float, pending: float = 0.0,
+               cap: float = 0.75) -> float:
     """Seconds before a worker's retirement to ask for its replacement: 1.25 x `queue_wait` plus
-    5 min, at most half a worker's lifetime. Asking early is not free: a replacement that comes
+    5 min, at most `cap` x a worker's lifetime. Asking early is not free: a replacement that comes
     early retires the worker it replaces at the next pass (`over_limit`), cutting its life short
-    and costing a job start and a cold CG cache; one that comes late leaves the pool one short."""
-    return min(1.25 * queue_wait(waits, prior, pending) + 300.0, life / 2)
+    and costing a job start and a cold CG cache; one that comes late leaves the pool one short.
+
+    The cap was half a lifetime until 2027-01-02. It binds only when the wait is over about 0.4
+    of a life, which is when the pool runs short: Kilts 37443764 (median waits up to 4.5 h)
+    held the lead at 94 min and its pool fell from about 104 of 150 to 49. Simulated (150
+    workers, 8 h, 3.5 h median wait), 0.75 kept a mean pool of 149 (min 120) against 136 (min 96),
+    for about 6% of worker-hours cut short. The median wait (`queue_wait`), not the cap, is what
+    stops one long wait pulling every replacement forward."""
+    return min(1.25 * queue_wait(waits, prior, pending) + 300.0, float(cap) * life)
 
 
 def retiring(connected: dict, now: float, life: float, stagger: float, lead: float,
@@ -946,7 +955,8 @@ def braked(waits: list[float], quick: float, k: int = 2, pending: float = 0.0) -
 
 
 def _replace_ahead(cl, max_workers: int, prior_wait: float, clock=time.time,
-                   max_spares: int | None = None, quick_wait: float = 180.0) -> None:
+                   max_spares: int | None = None, quick_wait: float = 180.0,
+                   lead_cap: float = 0.75) -> None:
     """Add, to adaptive scaling's target, one worker for each worker about to retire at its
     lifetime while the work outlasts it, so the replacement waits in the queue while the old
     worker still runs; at most `spares_cap` at once, and none while the last two queue waits
@@ -997,7 +1007,8 @@ def _replace_ahead(cl, max_workers: int, prior_wait: float, clock=time.time,
             waiting = {x: st["planned"][x] for x in plan - seen if x in st["planned"] and x not in st["seen"]}
             came = {x: st["planned"][x] for x in st["seen"] if x in st["planned"]}
             pending = waiting_for(waiting, came, now)
-            lead = queue_lead(st["waits"], prior_wait, life, pending)
+            lead = queue_lead(st["waits"], prior_wait, life, pending, lead_cap)
+            st["lead"] = lead
             cap = spares_cap(max_workers, max_spares, queue_wait(st["waits"], prior_wait, pending))
             # retire_at_pass retires a worker before a pass its lifetime would end in: up to a
             # pass sooner, and never for a pass over a quarter of its life (DaskExecutor)

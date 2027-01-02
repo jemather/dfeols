@@ -82,6 +82,9 @@ DEFAULTS = {
         # most replacements asked for ahead at once (None: 10% of max_workers, at least 1); a pool
         # that started together comes due at once (H L2, 2026-11-21: 40 asked, 79 workers for 2 h)
         "replace_ahead_max": None,
+        # ask at most this fraction of a worker's lifetime ahead (was 0.5 to 2027-01-02: Kilts
+        # 37443764's replacements waited up to 4.5 h, held to half a life ahead, and the pool halved)
+        "replace_ahead_lead_cap": 0.75,
         # none asked for ahead while the last 2 queue waits were within this: workers start at once
         "quick_wait_minutes": 3,
         # workers retire over lifetime minus up to 2 x this (None: 10% of the lifetime, at
@@ -191,6 +194,7 @@ queue_wait_minutes = 30        # the queue wait assumed until one is seen
 keep_with_queue = true         # keep idle workers 1.25 x the queue wait (idle_minutes to keep_cap_minutes); never withdraw queued ones mid-fit
 keep_cap_minutes = 60          # the longest an idle worker is kept
 # replace_ahead_max = 4        # most replacements asked for ahead at once (default 10% of max_workers, at least 1)
+# replace_ahead_lead_cap = 0.75 # ask at most this fraction of a worker's lifetime before it retires
 quick_wait_minutes = 3         # none asked for ahead while the last 2 queue waits were within this
 # retire_spread_minutes = 60    # workers retire over this x 2 before their lifetime (default 10% of it)
 # retire_spread_fraction = 0.4  # or: lifetimes drawn over the last 40% of it (60-100%; at most 0.5)
