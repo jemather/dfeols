@@ -730,3 +730,22 @@ def test_cg_row_with_note_stays_short():
     assert line.endswith("  " + snap["note"]) and "1e-08" not in line  # the tolerance is in the header
     assert hdr.endswith("  residual (to 1e-08)") and hdr.index("residual") == line.index("3.0e-01")
     assert len(line) <= 115 and len(hdr) <= 115, (line, hdr)
+
+
+def test_parked_workers_get_a_column_while_there_are_some():
+    """Parking (fa02810): a CG pass over the IO ceiling runs on some workers and leaves the
+    rest idle. 'workers' counts the ones it runs on; 'parked' the idle ones, only while any are."""
+    from dfeols.progress import status_header, status_line
+
+    snap = {"stages": [{"stage": "cg12", "title": "FE solve step 12", "tasks": 27139, "tasks_done": 9082,
+                        "pct_rows": 47.0, "rows_per_sec_per_worker": 8e4, "rows_per_sec": 5.23e6,
+                        "eta_seconds": 2750, "finished": False}],
+            "workers": 40, "max_workers": 150, "parked": 110, "label": "kilts", "finish_time": None,
+            "note": "3.0e-01, 170/171 done, ~48 steps", "note_header": "residual (to 1e-08)"}
+    line, hdr = status_line(snap), status_header(snap)
+    assert "workers  parked" in hdr and " 40/150     110 " in line
+    end = hdr.index("parked") + len("parked")
+    assert line[end - 1] == "0" and line[end] == " "  # the count ends under its header
+    assert len(line) <= 115 and len(hdr) <= 115, (line, hdr)
+    snap["parked"] = 0
+    assert "parked" not in status_header(snap) and " 110 " not in status_line(snap)

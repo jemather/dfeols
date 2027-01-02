@@ -1264,10 +1264,12 @@ class DaskExecutor:
         # worker (no work stealing onto the idle ones; _release_stranded frees them if it leaves)
         k_park = self._parking(stage) if fed and not local_help else None
         ceil = getattr(getattr(self, "cluster", None), "dfeols_pool_ceiling", None)
+        parked = 0  # connected workers this pass leaves idle, for the progress rows
         if k_park is not None:
             n_conn = len(threads)
             threads = self._active(threads, k_park)
-            if n_conn > len(threads):
+            parked = n_conn - len(threads)
+            if parked:
                 self._say_parked(stage, len(threads), n_conn)
         if ceil is not None:  # the ceiling's samples count the workers this pass runs on
             ceil.active = k_park
@@ -1636,7 +1638,8 @@ class DaskExecutor:
                         if k_park is not None:  # a worker that left: a parked one takes its place
                             n_conn = len(live)
                             live = self._active(live, k_park)
-                            if n_conn > len(live):
+                            parked = n_conn - len(live)
+                            if parked:
                                 self._say_parked(stage, len(live), n_conn)
                         feeder.workers(live)
                         for tid, w in feeder.fill():
@@ -1655,7 +1658,7 @@ class DaskExecutor:
                         s, mx = len(live), self.max_workers
                     else:
                         s, mx = self.slots()
-                    progress.set_slots(s, mx)
+                    progress.set_slots(s, mx, parked)
                     progress.running[stage] = {key_to_tid[k] for k in self._running_keys() if k in key_to_tid}
                 if time.monotonic() - t_strand >= self.STRANDED_S:
                     t_strand = time.monotonic()

@@ -970,7 +970,7 @@ def test_run_retires_workers_over_max_workers_before_the_pass():
     assert _run_with_workers(3, max_workers=2, retire=False) == 3
 
 
-def _parked_run(stages, ceiling=1, n_workers=3, n=12):
+def _parked_run(stages, ceiling=1, n_workers=3, n=12, parked=None):
     """Run passes with affinity on a LocalCluster of n_workers under an IO ceiling measured on
     CG steps; {stage: set of workers its tasks ran on}, workers connected after, the log."""
     import logging
@@ -1004,6 +1004,8 @@ def _parked_run(stages, ceiling=1, n_workers=3, n=12):
                        prog, st, affinity="fit")
                 assert sorted(got) == list(range(n))
                 used[st] = {r["w"] for r in got.values()}
+                if parked is not None:
+                    parked[st] = prog.parked  # as the pass's progress rows last showed it
                 assert ceil.active is None  # reset after the pass
             left = len(c.scheduler_info()["workers"])
     finally:
@@ -1023,7 +1025,9 @@ def _where_slow(i):
 def test_a_saturated_pass_type_runs_on_the_ceiling_and_the_others_on_every_worker():
     """Parking (Ted 2027-01-02): CG steps, where the IO ceiling was measured, run on ceiling-many
     workers, the same ones step to step; round 1 and round 2 run on all; nobody is retired."""
-    used, left, caught = _parked_run(["round1", "cg1", "cg2", "round2"], ceiling=1)
+    parked = {}
+    used, left, caught = _parked_run(["round1", "cg1", "cg2", "round2"], ceiling=1, parked=parked)
+    assert parked == {"round1": 0, "cg1": 2, "cg2": 2, "round2": 0}  # the progress rows' 'parked'
     assert len(used["cg1"]) == 1 and used["cg2"] == used["cg1"]
     assert len(used["round1"]) == 3 and len(used["round2"]) == 3
     assert left == 3

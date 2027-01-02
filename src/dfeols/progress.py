@@ -321,6 +321,8 @@ class Progress:
         self.round1_rate_prior: float | None = None  # round 1's rate from its checkpoint
         self.slots = 1
         self.max_slots: int | None = None
+        # connected workers a parked pass leaves idle (DaskExecutor parking): not in slots
+        self.parked = 0
         self.running: dict[str, set[int]] = {}
         self.history: list[dict] = []  # (time, progress, ETA) per tick
         self.note = ""  # appended to the log line, e.g. the CG step and residual
@@ -398,9 +400,12 @@ class Progress:
             self.stage2_prior_frac = float(min(max(frac, 0.05), 3.0))
         self.tick()
 
-    def set_slots(self, slots: int, max_slots: int | None = None):
+    def set_slots(self, slots: int, max_slots: int | None = None, parked: int = 0):
+        """Workers the pass runs on, the most the fit expects, and connected workers it leaves
+        parked (over the IO ceiling: they wait for the stages that gain from them)."""
         self.slots = max(int(slots), 0)
         self.max_slots = max_slots
+        self.parked = max(int(parked), 0)
 
     # --- estimates -------------------------------------------------------
     def _stage_eta(self, st: StageProgress, rate: float | None, slots: int):
@@ -500,6 +505,7 @@ class Progress:
             "elapsed_seconds": now - self.t0,
             "workers": self.slots,
             "max_workers": self.max_slots,
+            "parked": self.parked,
             "stages": stages,
             "eta_total_seconds": total_eta if total_known else None,
             "finish_time": _clock(now + total_eta) if total_known else None,
@@ -559,6 +565,7 @@ class Progress:
             {
                 "t": now - self.t0,
                 "workers": self.slots,
+                "parked": self.parked,
                 "frac_done": done_all / max(rows_all, 1),
                 "eta_total": snap["eta_total_seconds"],
             }
@@ -804,6 +811,12 @@ def _columns(snap: dict) -> list[tuple[str, str, str]]:
         ("shards", f"{cur['tasks_done']:>{wn}}/{cur['tasks']:<{wn}}", ">"),
         ("rows", f"{float(cur['pct_rows']):.1f}%", ">"),
         ("workers", f"{snap['workers']:>{ww}}/{mx}" if mx else f"{snap['workers']}", ">"),
+    ]
+    # connected workers a parked pass leaves idle: a column only while there are some (the
+    # header prints again when it comes and goes). 'workers' is the ones the pass runs on
+    if snap.get("parked"):
+        cols.append(("parked", f"{snap['parked']:>{ww}}", ">"))
+    cols += [
         ("rows/s", "-" if cur.get("settling") else _rows_per_sec(cur, snap["workers"]), ">"),
         ("left", stage_left, ">"),
         # the whole fit's finish clock, once every stage's time is known (blank before)
