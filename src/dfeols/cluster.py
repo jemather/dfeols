@@ -357,11 +357,24 @@ def worker_job_name() -> str:
     return "dfeols-worker"
 
 
-def retire_spread_seconds(life: float, minutes: float | None = None) -> int:
+def retire_spread_seconds(life: float, minutes: float | None = None,
+                          fraction: float | None = None) -> int:
     """Half-width of the window workers retire in (Dask's --lifetime-stagger): `minutes` if
-    given, else 10% of the lifetime, at least 5 min; never more than a quarter of it."""
-    s = 60 * float(minutes) if minutes is not None else max(0.1 * life, 300)
-    return int(min(s, life / 4))
+    given; else `fraction` / 2 of the lifetime, so lifetimes are drawn over the last `fraction`
+    of it (0.4: 60-100%); else 10% of the lifetime (80-100%), at least 5 min. Never more than a
+    quarter of it (50-100%).
+
+    A wide window breaks up a batch of workers that started together: Kilts 37443764
+    (2027-01-01) lost its first batch at once, ~104 workers to 49, at a 4 h walltime while
+    replacements waited 3-4.5 h. Each worker's own end is what replace-ahead and retire_at_pass
+    plan by (`retiring`'s ends, `due_to_retire`), so they follow any spread."""
+    if minutes is not None:
+        s = 60 * float(minutes)
+    elif fraction is not None:
+        s = float(fraction) * life / 2
+    else:
+        s = max(0.1 * life, 300)
+    return int(min(max(s, 0), life / 4))
 
 
 def allowed_failures(max_workers: int, n: int | None = None) -> int:
@@ -415,8 +428,10 @@ def make_cluster(p: Profile, log_directory: str | None = None):
     # Dask picks each worker's lifetime uniformly in center +/- stagger; the center sits a
     # stagger below `life`, so no worker outlives `life` (the walltime margin), and workers
     # that started together retire over a 2 x stagger window instead of all at once
-    stagger = retire_spread_seconds(life, w.get("retire_spread_minutes"))
+    stagger = retire_spread_seconds(life, w.get("retire_spread_minutes"), w.get("retire_spread_fraction"))
     center = life - stagger
+    pool_log.info("worker lifetimes drawn from %.0f to %.0f min of a %.0f min walltime",
+                  (center - stagger) / 60, life / 60, wall / 60)
     # tasks on a worker that leaves count against it; planned retirements and slow
     # connections are not the task's fault (OSCER H L2, 2026-11-20: KilledWorker after 4)
     kw.setdefault("scheduler_options", {})["allowed_failures"] = allowed_failures(

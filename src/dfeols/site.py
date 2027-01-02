@@ -87,6 +87,9 @@ DEFAULTS = {
         # workers retire over lifetime minus up to 2 x this (None: 10% of the lifetime, at
         # least 5 min), so a pool that started together doesn't retire together
         "retire_spread_minutes": None,
+        # or: draw lifetimes over the last this fraction of the lifetime (0.4: 60-100%; at most
+        # 0.5), so a batch that started together leaves over hours, not minutes
+        "retire_spread_fraction": None,
         # before each pass, retire the workers whose lifetime would end during it, so they leave
         # between passes holding almost nothing; one leaving mid-pass hands its results to the
         # others, and those transfers got receivers dropped with their results (2026-11-27: every
@@ -190,6 +193,7 @@ keep_cap_minutes = 60          # the longest an idle worker is kept
 # replace_ahead_max = 4        # most replacements asked for ahead at once (default 10% of max_workers, at least 1)
 quick_wait_minutes = 3         # none asked for ahead while the last 2 queue waits were within this
 # retire_spread_minutes = 60    # workers retire over this x 2 before their lifetime (default 10% of it)
+# retire_spread_fraction = 0.4  # or: lifetimes drawn over the last 40% of it (60-100%; at most 0.5)
 retire_at_pass = true          # retire workers between passes, before a pass their lifetime would end in
 restart_limit = 3              # cancel a worker job restarted this often in restart_window_minutes, avoid its node (0: off)
 restart_window_minutes = 30

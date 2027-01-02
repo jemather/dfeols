@@ -120,6 +120,10 @@ def test_retire_spread_and_allowed_failures(monkeypatch, tmp_path):
     assert cmod.allowed_failures(40) == 20  # fails on the 21st: half the pool plus one
     assert cmod.allowed_failures(2) == 3 and cmod.allowed_failures(40, 7) == 7
     assert cmod.retire_spread_seconds(3600, minutes=60) == 900  # at most a quarter
+    # a fraction: lifetimes over the last 40% of the life (Kilts 37443764: a batch left at once)
+    assert cmod.retire_spread_seconds(3 * 3600, fraction=0.4) == int(0.2 * 3 * 3600)
+    assert cmod.retire_spread_seconds(3 * 3600, fraction=0.9) == 3 * 3600 // 4
+    assert cmod.retire_spread_seconds(3 * 3600, minutes=10, fraction=0.4) == 600  # minutes first
     monkeypatch.setenv("DFEOLS_CONFIG", str(tmp_path / "none.toml"))
     p = replace(dfeols.profile("local", scratch=str(tmp_path)), scheduler="slurm", interface=None)
     p = p.with_overrides(walltime="12:00:00", retire_minutes=60)
@@ -138,6 +142,14 @@ def test_retire_spread_and_allowed_failures(monkeypatch, tmp_path):
     try:
         assert "--lifetime-stagger 600s" in cl.job_script()
         assert cl.scheduler.allowed_failures == 7
+    finally:
+        cl.close()
+    cl = cmod.make_cluster(p.with_overrides(retire_spread_fraction=0.4))
+    try:
+        js = cl.job_script()
+        center = float(re.search(r"--lifetime (\d+)s", js).group(1))
+        stag = float(re.search(r"--lifetime-stagger (\d+)s", js).group(1))
+        assert center + stag == 11 * 3600 and center - stag == 0.6 * 11 * 3600  # 60-100%
     finally:
         cl.close()
 
