@@ -732,9 +732,9 @@ def test_cg_row_with_note_stays_short():
     assert len(line) <= 115 and len(hdr) <= 115, (line, hdr)
 
 
-def test_parked_workers_get_a_column_while_there_are_some():
+def test_workers_column_reads_active_requested_parked_while_any_are_parked():
     """Parking (fa02810): a CG pass over the IO ceiling runs on some workers and leaves the
-    rest idle. 'workers' counts the ones it runs on; 'parked' the idle ones, only while any are."""
+    rest idle: the column reads active/requested/parked while any are (Ted 2027-01-02)."""
     from dfeols.progress import status_header, status_line
 
     snap = {"stages": [{"stage": "cg12", "title": "FE solve step 12", "tasks": 27139, "tasks_done": 9082,
@@ -743,9 +743,10 @@ def test_parked_workers_get_a_column_while_there_are_some():
             "workers": 40, "max_workers": 150, "parked": 110, "label": "kilts", "finish_time": None,
             "note": "3.0e-01, 170/171 done, ~48 steps", "note_header": "residual (to 1e-08)"}
     line, hdr = status_line(snap), status_header(snap)
-    assert "workers  parked" in hdr and " 40/150     110 " in line
-    end = hdr.index("parked") + len("parked")
-    assert line[end - 1] == "0" and line[end] == " "  # the count ends under its header
-    assert len(line) <= 115 and len(hdr) <= 115, (line, hdr)
+    assert "workers (act/req/prk)" in hdr and " 40/150/110 " in line
+    end = hdr.index("(act/req/prk)") + len("(act/req/prk)")
+    assert line[end - 1] == "0" and line[end] == " "  # the value ends under its header
+    assert len(line) <= 120 and len(hdr) <= 120, (line, hdr)
     snap["parked"] = 0
-    assert "parked" not in status_header(snap) and " 110 " not in status_line(snap)
+    hdr, line = status_header(snap), status_line(snap)
+    assert "prk" not in hdr and "  workers  " in hdr and " 40/150 " in line and "/110" not in line

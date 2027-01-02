@@ -810,12 +810,15 @@ def _columns(snap: dict) -> list[tuple[str, str, str]]:
         ("stage", f"{title:<{wname}}", "<"),
         ("shards", f"{cur['tasks_done']:>{wn}}/{cur['tasks']:<{wn}}", ">"),
         ("rows", f"{float(cur['pct_rows']):.1f}%", ">"),
-        ("workers", f"{snap['workers']:>{ww}}/{mx}" if mx else f"{snap['workers']}", ">"),
     ]
-    # connected workers a parked pass leaves idle: a column only while there are some (the
-    # header prints again when it comes and goes). 'workers' is the ones the pass runs on
-    if snap.get("parked"):
-        cols.append(("parked", f"{snap['parked']:>{ww}}", ">"))
+    # a parked pass (DaskExecutor parking) runs on some workers and leaves the other connected
+    # ones idle: then the column reads active/requested/parked (Ted 2027-01-02), else as before
+    # (the header prints again when it changes)
+    pk = snap.get("parked") or 0
+    if pk:
+        cols.append(("workers (act/req/prk)", f"{snap['workers']:>{ww}}/{mx or '-'}/{pk}", ">"))
+    else:
+        cols.append(("workers", f"{snap['workers']:>{ww}}/{mx}" if mx else f"{snap['workers']}", ">"))
     cols += [
         ("rows/s", "-" if cur.get("settling") else _rows_per_sec(cur, snap["workers"]), ">"),
         ("left", stage_left, ">"),
