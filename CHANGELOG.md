@@ -9,6 +9,12 @@ break the API).
 
 ### Added
 
+- `fit` warns before its first pass when the site may purge the shards before it ends: where
+  the profile sets `scratch_purge_days` (OSCER: 14) and the shards are on the same filesystem
+  as its `scratch`, the oldest shard file's write date plus the purge days is compared with now
+  plus the last fit of these FEs' wall time (timings record) and a day's slack. Once per
+  dataset in a process; a warning only. Elsewhere (no purge days, no scratch, data on
+  /ourdisk) nothing is checked. OSCER 36737422 (H L3) lost its shards at CG start.
 - Block CG for the crossing-FE solve with a pass per step, behind `DFEOLS_BLOCK_CG=1` (off by
   default while it is measured): `crossing.block_pcg` solves all columns (regressors and
   outcomes) in one shared search space, where `crossing.pcg` runs one CG per column in

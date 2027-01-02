@@ -1902,6 +1902,65 @@ def _plan_text(
     return plan_text(head if head is not None else "", out)  # under the fit's banner
 
 
+PURGE_SLACK_S = 86400.0  # warn a day early: queue waits and a slower run than the last
+_purge_warned: set = set()  # dataset roots already warned about in this process
+
+
+def _shards_purge_check(plan: Plan, ds: Dataset, executor, label: str, runs: list[dict] | None = None,
+                        now: float | None = None) -> str | None:
+    """Warn when the site may purge the shards before this fit ends (OSCER 36737422,
+    2026-12-10: H L3 lost its 21-day-old shards at CG start). Only where the profile sets
+    `scratch_purge_days` and the shards are on the same filesystem as its `scratch`; the purge
+    goes by when a file was written (reads don't renew it, rsync -t keeps the date), so the
+    oldest shard file counts, plus the last fit of these FEs' wall time (timings record) and a
+    day's slack. Once per dataset in a process. Returns the message, or None. Never fails a fit."""
+    try:
+        p = getattr(executor, "profile", None)
+        days = getattr(p, "scratch_purge_days", None)
+        scratch = getattr(p, "scratch", None)
+        if not days or not scratch or not Path(scratch).exists():
+            return None
+        root = Path(ds.root)
+        if root.stat().st_dev != Path(scratch).stat().st_dev:
+            return None  # not on the purged filesystem (e.g. /ourdisk)
+        key = (str(root.resolve()), float(days))
+        if key in _purge_warned:
+            return None
+        written = min(
+            (os.stat(root / f).st_mtime for sh in ds.shards for f in sh["files"]), default=None
+        )
+        if written is None:
+            return None
+        from . import timings
+
+        try:
+            runs = timings.history() if runs is None else runs
+            fe_key = _fe_key(plan, ds)
+            same = [e for e in runs if e.get("fe_key") == fe_key and e.get("seconds")]
+        except Exception:
+            same = []
+        expect = float(same[-1]["seconds"]) if same else 0.0
+        now = time.time() if now is None else now
+        purge = written + float(days) * 86400.0
+        if now + expect + PURGE_SLACK_S < purge:
+            return None
+        _purge_warned.add(key)
+        fmt = lambda t: time.strftime("%Y-%m-%d %H:%M", time.localtime(t))  # noqa: E731
+        age = (now - written) / 86400.0
+        run = (f"; the last fit of these FEs took {fmt_td(expect)}, so this one may end after it" if expect
+               else "")
+        when = "is past" if now >= purge else f"is ~{fmt(purge)}"
+        msg = (f"fit {label}: the oldest shard in {root} was written {fmt(written)} ({age:.1f} days ago); "
+               f"the site purges scratch files {days} days after they were written (profile "
+               f"{getattr(p, 'name', '?')!r}: scratch_purge_days), so their purge date {when}{run}. A fit that "
+               f"loses shards fails mid-run: copy them again from a permanent copy, or prep again, first")
+        log.warning("%s", msg)
+        return msg
+    except Exception:  # a hint; never fails the fit
+        log.debug("fit: shard purge check skipped", exc_info=True)
+        return None
+
+
 def _record_timing(res, plan, ds, executor, acc, sing, cells, f) -> None:
     """Append this run to the local record (timings.py) for the planner's estimates, and
     point to a session when the same FEs, data and weights were just absorbed for another
@@ -2447,6 +2506,7 @@ def fit(
     if cells:
         if not _glm:  # an IRLS step: fit_glm printed its plan
             log.info("%s", _plan_text(plan, ds, wd, label, iter_tol, executor, cells=True, columns=plan_cols))
+            _shards_purge_check(plan, ds, executor, label)
         cres = _fit_cells(
             plan,
             ds,
@@ -2478,6 +2538,7 @@ def fit(
             plan.keep_dir = str(wd / "singletons")
         if not _glm:  # an IRLS step: fit_glm printed its plan
             log.info("%s", _plan_text(plan, ds, wd, label, iter_tol, executor, columns=plan_cols))
+            _shards_purge_check(plan, ds, executor, label)
         if plan.drop_singletons and any(plan.fe_intercept(n) for n, *_ in plan.global_fes):
             sing = _drop_singletons(plan, ds, executor, prog, rows, label)
         prog.add_stage("round1", rows, title=TITLES["round1"])
